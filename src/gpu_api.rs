@@ -163,7 +163,7 @@ pub fn cstr_field(buf: &[u8]) -> String {
 /// `VkPhysicalDeviceProperties2` offset arithmetic is exactly the drift that the shared
 /// `win_setupapi` and `win_iftable` modules exist to prevent.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod dl {
+pub(crate) mod dl {
     use super::*;
 
     extern "C" {
@@ -212,7 +212,7 @@ mod dl {
 /// There is no `RTLD_LOCAL` equivalent to worry about — Windows does not have the global
 /// symbol namespace that flag exists to avoid polluting.
 #[cfg(target_os = "windows")]
-mod dl {
+pub(crate) mod dl {
     use super::*;
 
     /// Restricts `LoadLibraryExA` resolution to `%SystemRoot%\System32` so the current

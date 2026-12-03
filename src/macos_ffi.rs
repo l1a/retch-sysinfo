@@ -1301,9 +1301,9 @@ pub fn get_power_adapter_watts() -> Option<i64> {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFArrayGetTypeID() -> usize;
-    fn CFArrayGetCount(array: CFArrayRef) -> isize;
-    fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
+    pub fn CFArrayGetTypeID() -> usize;
+    pub fn CFArrayGetCount(array: CFArrayRef) -> isize;
+    pub fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
 }
 
 /// Opaque `CFArrayRef`.

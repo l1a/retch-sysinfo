@@ -223,6 +223,12 @@ pub struct SystemInfo {
     pub virtualization: Option<String>,
     /// Active OS security posture indicators (Secure Boot, SELinux/AppArmor, SIP/FileVault, HVCI/BitLocker).
     pub security: Option<String>,
+    /// Local date and time with timezone offset (e.g. "2026-12-03 09:11:28 -08:00").
+    pub datetime: Option<String>,
+    /// Top processes by CPU and memory usage (e.g. "firefox (4120) - 18.4% CPU, 1.2 GiB").
+    pub top: Vec<String>,
+    /// Hardware-accelerated video decode and encode codecs (Full mode).
+    pub codec: Option<String>,
 }
 
 /// Builds the `CpuRefreshKind` for a run, or `None` when no selected field needs the
@@ -507,6 +513,11 @@ impl SystemInfo {
         let want_tpm = should_collect("tpm");
         let want_virtualization = should_collect("virtualization") || should_collect("virt");
         let want_security = should_collect("security");
+        let want_datetime = should_collect("datetime")
+            || should_collect("date-time")
+            || should_collect("date time");
+        let want_top = should_collect("top");
+        let want_codec = should_collect("codec");
         let want_editor = should_collect("editor");
         let want_terminal = should_collect("terminal");
         let want_terminal_font = should_collect("terminal font")
@@ -879,6 +890,30 @@ impl SystemInfo {
                 crate::timing::timed("security", crate::security::detect_security)
             })
         });
+        let codec_handle = want_codec.then(|| {
+            std::thread::spawn(|| crate::timing::timed("codec", crate::codec::detect_codecs))
+        });
+        // Take the baseline process CPU sample concurrently before `scope` so `--long` and
+        // `--full` pay zero extra sleep wait; isolated `--fields top` tops up to
+        // `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (~200 ms) later.
+        let top_init_handle = want_top.then(|| {
+            std::thread::spawn(|| {
+                crate::timing::timed("top-init", || {
+                    let rk = sysinfo::ProcessRefreshKind::nothing()
+                        .with_cpu()
+                        .with_memory()
+                        .without_tasks();
+                    let sys = System::new_with_specifics(
+                        sysinfo::RefreshKind::nothing()
+                            .with_cpu(sysinfo::CpuRefreshKind::nothing())
+                            .with_processes(rk),
+                    )
+                    .ok();
+                    let t0 = std::time::Instant::now();
+                    (sys, t0, rk)
+                })
+            })
+        });
         let misc_long_handle = need_misc_long.then(|| {
             std::thread::spawn(move || {
                 let init_system = if want_init {
@@ -1222,6 +1257,7 @@ impl SystemInfo {
             (terminal, terminal_font, terminal_theme),
             (detected_wm, detected_desktop, wm_theme, wallpaper),
             security,
+            codec,
         ) = crate::timing::timed("scope", || {
             let mut wm_h = wm_handle;
             let mut dp_h = desktop_proc_handle;
@@ -1410,6 +1446,7 @@ impl SystemInfo {
                             )
                         }),
                     security_handle.and_then(|h| h.join().ok().flatten()),
+                    codec_handle.and_then(|h| h.join().ok().flatten()),
                 )
             })
         });
@@ -1569,6 +1606,57 @@ impl SystemInfo {
             (Vec::new(), Vec::new())
         };
 
+        let top = if let Some(handle) = top_init_handle {
+            crate::timing::timed("top", || {
+                let (sys_opt, t0, rk) = match handle.join() {
+                    Ok(v) => v,
+                    Err(_) => return Vec::new(),
+                };
+                let Some(mut top_sys) = sys_opt else {
+                    return Vec::new();
+                };
+                let floor =
+                    sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(5);
+                let elapsed = t0.elapsed();
+                if elapsed < floor {
+                    std::thread::sleep(floor - elapsed);
+                }
+                top_sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, rk);
+                let own_pid = std::process::id();
+                let entries: Vec<(String, u32, f32, u64)> = top_sys
+                    .processes()
+                    .iter()
+                    .filter_map(|(pid, proc)| {
+                        let raw_pid = pid.as_u32();
+                        if raw_pid == own_pid {
+                            return None;
+                        }
+                        let cpu = proc.cpu_usage();
+                        let mem = proc.memory();
+                        if cpu <= 0.0 && mem == 0 {
+                            return None;
+                        }
+                        let name = proc.name().to_string_lossy().into_owned();
+                        Some((name, raw_pid, cpu, mem))
+                    })
+                    .collect();
+                format_top_processes(&entries, 3)
+            })
+        } else {
+            Vec::new()
+        };
+
+        let datetime = if want_datetime {
+            crate::timing::timed("datetime", || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| format_local_datetime(d.as_secs()))
+            })
+        } else {
+            None
+        };
+
         let locale = if should_collect("locale") {
             std::env::var("LC_ALL")
                 .ok()
@@ -1711,6 +1799,9 @@ impl SystemInfo {
             terminal_theme,
             virtualization,
             security,
+            datetime,
+            top,
+            codec,
         })
     }
 }
@@ -4313,10 +4404,48 @@ fn civil_to_epoch_secs(
     Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec.min(59)))
 }
 
+/// Local calendar breakdown paired with the original Unix epoch seconds.
+struct LocalCivilTime {
+    epoch_secs: i64,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+}
+
+/// Formats a UTC `epoch_secs` and its local civil breakdown using configurable date-time
+/// (`"T"` or `" "`) and timezone-offset (`""` or `" "`) separators, returning `None` if fields
+/// are out of range or the derived UTC offset exceeds ±24 hours.
+fn format_local_offset_timestamp(
+    t: LocalCivilTime,
+    date_time_sep: &str,
+    offset_sep: &str,
+) -> Option<String> {
+    if !(0..=9999).contains(&t.year) {
+        return None;
+    }
+    let clamped_sec = t.sec.min(59);
+    let local_secs = civil_to_epoch_secs(t.year, t.month, t.day, t.hour, t.min, clamped_sec)?;
+    let offset_secs = local_secs.checked_sub(t.epoch_secs)?;
+    if offset_secs.abs() >= 86_400 {
+        return None;
+    }
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs_off = offset_secs.unsigned_abs();
+    let off_hours = abs_off / 3_600;
+    let off_mins = (abs_off / 60) % 60;
+    Some(format!(
+        "{:04}-{:02}-{:02}{date_time_sep}{:02}:{:02}:{clamped_sec:02}{offset_sep}{sign}{off_hours:02}:{off_mins:02}",
+        t.year, t.month, t.day, t.hour, t.min
+    ))
+}
+
 /// Formats a UTC `epoch_secs` and its local civil breakdown as ISO 8601
 /// (`YYYY-MM-DDTHH:MM:SS±HH:MM`), returning `None` if fields are out of range or the derived
 /// UTC offset exceeds ±24 hours.
-#[cfg(any(unix, target_os = "windows", test))]
+#[cfg(test)]
 fn format_local_iso8601(
     epoch_secs: i64,
     year: i32,
@@ -4326,31 +4455,28 @@ fn format_local_iso8601(
     min: u32,
     sec: u32,
 ) -> Option<String> {
-    if !(0..=9999).contains(&year) {
-        return None;
-    }
-    let clamped_sec = sec.min(59);
-    let local_secs = civil_to_epoch_secs(year, month, day, hour, min, clamped_sec)?;
-    let offset_secs = local_secs.checked_sub(epoch_secs)?;
-    if offset_secs.abs() >= 86_400 {
-        return None;
-    }
-    let sign = if offset_secs >= 0 { '+' } else { '-' };
-    let abs_off = offset_secs.unsigned_abs();
-    let off_hours = abs_off / 3_600;
-    let off_mins = (abs_off / 60) % 60;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{clamped_sec:02}{sign}{off_hours:02}:{off_mins:02}"
-    ))
+    format_local_offset_timestamp(
+        LocalCivilTime {
+            epoch_secs,
+            year,
+            month,
+            day,
+            hour,
+            min,
+            sec,
+        },
+        "T",
+        "",
+    )
 }
 
-/// Converts a Unix epoch `boot_timestamp` into an ISO 8601 local timestamp using the OS
-/// time zone database (`localtime_r` on Unix, `SystemTimeToTzSpecificLocalTime` on Windows).
-fn format_boot_time_opt(boot_timestamp: u64) -> Option<String> {
+/// Resolves local calendar components for `unix_secs` using the OS time zone database
+/// (`localtime_r` on Unix, `SystemTimeToTzSpecificLocalTime` on Windows).
+fn local_time_parts(unix_secs: u64) -> Option<LocalCivilTime> {
     #[cfg(unix)]
     {
-        let epoch_i64 = i64::try_from(boot_timestamp).ok()?;
-        let t = libc::time_t::try_from(boot_timestamp).ok()?;
+        let epoch_secs = i64::try_from(unix_secs).ok()?;
+        let t = libc::time_t::try_from(unix_secs).ok()?;
         // SAFETY: `libc::tm` is a C struct of integers and pointers for which an all-zero
         // bit pattern is valid prior to `localtime_r` initializing every field.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -4365,27 +4491,84 @@ fn format_boot_time_opt(boot_timestamp: u64) -> Option<String> {
         let hour = u32::try_from(tm.tm_hour).ok()?;
         let min = u32::try_from(tm.tm_min).ok()?;
         let sec = u32::try_from(tm.tm_sec).ok()?;
-        format_local_iso8601(epoch_i64, year, month, day, hour, min, sec)
+        Some(LocalCivilTime {
+            epoch_secs,
+            year,
+            month,
+            day,
+            hour,
+            min,
+            sec,
+        })
     }
     #[cfg(target_os = "windows")]
     {
-        let epoch_i64 = i64::try_from(boot_timestamp).ok()?;
-        let st = win_cpu::unix_secs_to_local_system_time(boot_timestamp)?;
-        format_local_iso8601(
-            epoch_i64,
-            i32::from(st.w_year),
-            u32::from(st.w_month),
-            u32::from(st.w_day),
-            u32::from(st.w_hour),
-            u32::from(st.w_minute),
-            u32::from(st.w_second),
-        )
+        let epoch_secs = i64::try_from(unix_secs).ok()?;
+        let st = win_cpu::unix_secs_to_local_system_time(unix_secs)?;
+        Some(LocalCivilTime {
+            epoch_secs,
+            year: i32::from(st.w_year),
+            month: u32::from(st.w_month),
+            day: u32::from(st.w_day),
+            hour: u32::from(st.w_hour),
+            min: u32::from(st.w_minute),
+            sec: u32::from(st.w_second),
+        })
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        let _ = boot_timestamp;
+        let _ = unix_secs;
         None
     }
+}
+
+/// Converts a Unix epoch `boot_timestamp` into an ISO 8601 local timestamp.
+fn format_boot_time_opt(boot_timestamp: u64) -> Option<String> {
+    format_local_offset_timestamp(local_time_parts(boot_timestamp)?, "T", "")
+}
+
+/// Formats `unix_secs` as local date and time (`YYYY-MM-DD HH:MM:SS ±HH:MM`).
+fn format_local_datetime(unix_secs: u64) -> Option<String> {
+    format_local_offset_timestamp(local_time_parts(unix_secs)?, " ", " ")
+}
+
+/// Formats process resident memory in binary IEC units (`GiB`, `MiB`, `KiB`, `B`).
+fn format_process_memory(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Sorts `(name, pid, cpu_percent, memory_bytes)` descending by CPU then memory (tie-breaking
+/// ascending by PID) and formats the top `limit` entries.
+fn format_top_processes(entries: &[(String, u32, f32, u64)], limit: usize) -> Vec<String> {
+    let mut ranked: Vec<&(String, u32, f32, u64)> = entries.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(name, pid, cpu, mem)| {
+            let clean_cpu = if cpu.is_finite() { cpu.max(0.0) } else { 0.0 };
+            format!(
+                "{name} ({pid}) - {clean_cpu:.1}% CPU, {}",
+                format_process_memory(*mem)
+            )
+        })
+        .collect()
 }
 
 /// Formats a Unix epoch `boot_timestamp` as local ISO 8601 (`YYYY-MM-DDTHH:MM:SS±HH:MM`),
@@ -5712,5 +5895,38 @@ CPU part\t: 0xd0c
 ";
         assert_eq!(parse_linux_cpuinfo(arm64), Some((None, 2, Some(2))));
         assert_eq!(parse_linux_cpuinfo(""), None);
+    }
+
+    #[test]
+    fn test_format_local_datetime_layout() {
+        let formatted = format_local_datetime(1_700_000_000).unwrap();
+        // Expect `YYYY-MM-DD HH:MM:SS ±HH:MM` (26 chars).
+        assert_eq!(formatted.len(), 26, "unexpected format: {formatted}");
+        assert_eq!(&formatted[10..11], " ", "missing space: {formatted}");
+        assert_eq!(&formatted[19..20], " ", "missing offset space: {formatted}");
+        assert!(
+            matches!(&formatted[20..21], "+" | "-"),
+            "missing offset sign: {formatted}"
+        );
+        assert_eq!(&formatted[23..24], ":", "missing offset colon: {formatted}");
+    }
+
+    #[test]
+    fn test_format_top_processes_ranking_and_memory() {
+        let entries = vec![
+            ("idle-worker".to_string(), 50, 5.0_f32, 800 * 1024 * 1024),
+            ("chrome".to_string(), 200, 12.5_f32, 1_500_000_000),
+            ("firefox".to_string(), 100, 12.5_f32, 2_000_000_000),
+            ("rust-analyzer".to_string(), 300, 42.25_f32, 512 * 1024),
+            ("cat".to_string(), 10, 0.0_f32, 512),
+        ];
+        assert_eq!(
+            format_top_processes(&entries, 3),
+            vec![
+                "rust-analyzer (300) - 42.2% CPU, 512.0 KiB".to_string(),
+                "firefox (100) - 12.5% CPU, 1.9 GiB".to_string(),
+                "chrome (200) - 12.5% CPU, 1.4 GiB".to_string(),
+            ]
+        );
     }
 }

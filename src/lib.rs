@@ -9,6 +9,7 @@ pub mod bios;
 pub mod bluetooth;
 pub mod btrfs;
 pub mod camera;
+pub mod codec;
 pub mod disk;
 pub mod display;
 pub mod fetch;

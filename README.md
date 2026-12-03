@@ -17,8 +17,8 @@ Extracted from the `retch-cli` binary to allow reuse as a standalone, zero-unnec
 - **Comprehensive Hardware & OS Detection**:
   - **CPU**: Model name, physical/logical core count, P/E hybrid topology, frequency ranges, and cache sizes (L1/L2/L3).
   - **GPU & VRAM**: AMD GPUs (via `libdrm` `amdgpu.ids`), NVIDIA (driver `/proc` name), Intel and others on Linux (udev's resolved name, PCI IDs as the fallback), Apple Silicon, and the display-adapter registry keys on Windows.
-  - **Graphics APIs**: Vulkan, OpenGL and OpenCL versions from the installed loaders.
-  - **I/O Throughput**: Disk and network rates sampled over the collection window.
+  - **Graphics APIs & Hardware Codecs**: Vulkan, OpenGL and OpenCL versions from the installed loaders, plus hardware video decode/encode capabilities (`codec`).
+  - **I/O & Process Telemetry**: Disk and network throughput plus top processes (`top`) sampled over the collection window, and local timestamp formatting (`datetime`).
   - **Displays**: Multi-monitor resolution, refresh rates, and model/vendor names parsed from raw EDID binaries.
   - **Memory & Storage**: RAM capacity/usage, swap, physical DIMM speeds/types (SMBIOS/dmidecode), physical disks, NVMe/SATA/HDD identification, Btrfs subvolumes, and ZFS pools.
   - **Network & Wi-Fi**: Active default-route interface, local IPs, DNS domain/search scopes, Wi-Fi SSID/BSSID/channel/band/rate.
@@ -75,6 +75,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`bluetooth`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/bluetooth/) | Bluetooth adapter power state, name, and connected devices |
 | [`btrfs`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/btrfs/) | Btrfs filesystem pools, allocation, and snapshot counts |
 | [`camera`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/camera/) | Connected webcams and video capture devices |
+| [`codec`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/codec/) | Hardware video decode/encode capabilities (VA-API, VideoToolbox, Media Foundation) |
 | [`disk`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/disk/) | Filesystem mount usage and physical drive models (SSD/NVMe/HDD) |
 | [`display`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/display/) | Display connector resolution, refresh rate, and EDID model parsing |
 | [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`) |
