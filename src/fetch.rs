@@ -13,6 +13,29 @@ use sysinfo::{Components, System};
 #[cfg(not(target_os = "windows"))]
 use sysinfo::Users;
 
+/// Temperature unit for hardware sensor readings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TempUnit {
+    /// Degrees Celsius (default).
+    #[default]
+    #[serde(alias = "c")]
+    Celsius,
+    /// Degrees Fahrenheit.
+    #[serde(alias = "f")]
+    Fahrenheit,
+}
+
+impl TempUnit {
+    /// Format a temperature measured in degrees Celsius using this unit (`"42°C"` or `"108°F"`).
+    pub fn format_celsius(self, temp_c: f32) -> String {
+        match self {
+            Self::Celsius => format!("{temp_c:.0}°C"),
+            Self::Fahrenheit => format!("{:.0}°F", temp_c * 9.0 / 5.0 + 32.0),
+        }
+    }
+}
+
 /// Options for controlling what system information is gathered.
 ///
 /// This decouples the collection logic from the CLI argument parser,
@@ -31,6 +54,12 @@ pub struct CollectOptions {
     pub weather_unit: crate::weather::WeatherUnit,
     /// Emit per-probe timing lines to stderr (`--timing`), even if `RETCH_TIMING` is unset.
     pub timing: bool,
+    /// Skip network probes (`public-ip`, `weather`).
+    pub offline: bool,
+    /// Skip identifying network/domain/DNS probes when redacting output (`--private`).
+    pub private: bool,
+    /// Temperature unit for hardware sensor readings (defaults to Celsius).
+    pub temp_unit: TempUnit,
 }
 
 /// Comprehensive system information data structure.
@@ -237,12 +266,13 @@ fn own_cpu_refresh_kind() -> sysinfo::CpuRefreshKind {
 }
 
 /// Display lines for every sensor that reported a positive temperature.
-fn temp_lines(components: &Components) -> Vec<String> {
+fn temp_lines(components: &Components, unit: TempUnit) -> Vec<String> {
     components
         .iter()
         .filter_map(|c| {
-            c.temperature()
-                .and_then(|t| (t > 0.0).then(|| format!("{}: {:.0}°C", c.label(), t)))
+            c.temperature().and_then(|t| {
+                (t > 0.0).then(|| format!("{}: {}", c.label(), unit.format_celsius(t)))
+            })
         })
         .collect()
 }
@@ -460,8 +490,9 @@ impl SystemInfo {
             want_uptime || should_collect("boot-time") || should_collect("boot time");
         let want_arch = should_collect("arch");
         let want_net = should_collect("net");
-        let want_domain = should_collect("domain");
-        let want_domain_search = should_collect("domain-search") || should_collect("domain search");
+        let want_domain = !opts.private && should_collect("domain");
+        let want_domain_search =
+            !opts.private && (should_collect("domain-search") || should_collect("domain search"));
         let want_battery = should_collect("battery");
         let want_init = should_collect("init") || should_collect("init system");
         let want_chassis = should_collect("chassis");
@@ -528,7 +559,7 @@ impl SystemInfo {
         // Start network-bound HTTP probes first so DNS/TCP handshakes overlap local setup.
         let weather_location = opts.weather_location.clone();
         let weather_unit = opts.weather_unit;
-        let weather_handle = if should_collect("weather") {
+        let weather_handle = if !opts.offline && should_collect("weather") {
             Some(std::thread::spawn(move || {
                 crate::timing::timed("weather", || {
                     crate::weather::detect_weather(weather_location.as_deref(), weather_unit)
@@ -537,7 +568,7 @@ impl SystemInfo {
         } else {
             None
         };
-        let public_ip_handle = if should_collect("public ip") {
+        let public_ip_handle = if !(opts.offline || opts.private) && should_collect("public ip") {
             Some(std::thread::spawn(move || {
                 crate::timing::timed("public-ip", crate::network::detect_public_ip)
             }))
@@ -788,11 +819,12 @@ impl SystemInfo {
         // `temp` and `wm` borrow nothing from `sys`. Until v0.20.27 they ran serially
         // after the scope waited for weather (~24 ms together on Linux). Starting them
         // here overlaps that cost with weather instead of adding it after.
+        let temp_unit = opts.temp_unit;
         let temp_handle = if should_collect("temp") {
-            Some(std::thread::spawn(|| {
+            Some(std::thread::spawn(move || {
                 crate::timing::timed("temp", || {
                     Components::new_with_refreshed_list()
-                        .map(|c| temp_lines(&c))
+                        .map(|c| temp_lines(&c, temp_unit))
                         .unwrap_or_default()
                 })
             }))
@@ -932,7 +964,7 @@ impl SystemInfo {
         } else {
             None
         };
-        let dns_handle = if should_collect("dns") {
+        let dns_handle = if !opts.private && should_collect("dns") {
             Some(std::thread::spawn(|| {
                 crate::timing::timed("dns", crate::network::detect_dns)
             }))
@@ -4692,6 +4724,44 @@ mod tests {
             temp_sensor_labels(&temp_only.temps)
         );
         assert_eq!(together.wm, wm_only.wm);
+    }
+
+    #[test]
+    fn temp_unit_formats_celsius_and_fahrenheit() {
+        assert_eq!(TempUnit::Celsius.format_celsius(0.0), "0°C");
+        assert_eq!(TempUnit::Celsius.format_celsius(59.4), "59°C");
+        assert_eq!(TempUnit::Fahrenheit.format_celsius(0.0), "32°F");
+        assert_eq!(TempUnit::Fahrenheit.format_celsius(60.0), "140°F");
+        assert_eq!(TempUnit::Fahrenheit.format_celsius(80.0), "176°F");
+    }
+
+    #[test]
+    fn offline_and_private_skip_network_and_domain_probes() {
+        let offline = SystemInfo::collect(CollectOptions {
+            fields: Some(vec!["os".into(), "public-ip".into(), "weather".into()]),
+            offline: true,
+            ..Default::default()
+        })
+        .expect("offline collect");
+        assert!(offline.public_ip.is_none());
+        assert!(offline.weather.is_none());
+
+        let private = SystemInfo::collect(CollectOptions {
+            fields: Some(vec![
+                "os".into(),
+                "public-ip".into(),
+                "domain".into(),
+                "domain-search".into(),
+                "dns".into(),
+            ]),
+            private: true,
+            ..Default::default()
+        })
+        .expect("private collect");
+        assert!(private.public_ip.is_none());
+        assert!(private.domain.is_none());
+        assert!(private.domain_search.is_empty());
+        assert!(private.dns.is_empty());
     }
 
     #[test]

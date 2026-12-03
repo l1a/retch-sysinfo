@@ -47,4 +47,4 @@ pub(crate) mod win_users;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_ffi;
 
-pub use fetch::{CollectOptions, SystemInfo};
+pub use fetch::{CollectOptions, SystemInfo, TempUnit};
