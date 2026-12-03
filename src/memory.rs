@@ -3,6 +3,7 @@
 
 //! Physical memory (RAM) slot detection — type, speed, and capacity.
 
+/// Detects installed physical memory DIMMs (count, capacity, type, and speed).
 pub fn detect_physical_memory() -> Option<String> {
     #[cfg(target_os = "linux")]
     return detect_linux();
@@ -21,7 +22,9 @@ pub fn detect_physical_memory() -> Option<String> {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, PartialEq)]
 pub struct DimmSlot {
+    /// Module capacity in mebibytes (MiB).
     pub size_mb: u64,
+    /// Memory technology label (e.g. `"DDR5"`, `"LPDDR5X"`).
     pub mem_type: String,
     /// Rated/maximum speed the module supports.
     pub speed_mt: Option<u64>,

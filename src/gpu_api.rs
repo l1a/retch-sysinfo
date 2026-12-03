@@ -1362,7 +1362,7 @@ pub fn detect_gpu_apis() -> GpuApis {
 ///
 /// The Vulkan and OpenCL probes are the *same code* as Linux — those APIs are identical
 /// across platforms and only the loader filename differs, which is why the split lives in
-/// [`dl`] and the two `*_LIB` constants rather than in duplicated probes.
+/// `dl` and the two `*_LIB` constants rather than in duplicated probes.
 ///
 /// **OpenGL is absent here deliberately, not by oversight.** The Linux path gets a headless
 /// context through EGL (`EGL_DEFAULT_DISPLAY` plus a surfaceless `eglMakeCurrent`), and
@@ -1384,7 +1384,7 @@ pub fn detect_gpu_apis() -> GpuApis {
 ///
 /// The Vulkan and OpenCL probes are the *same code* as Linux and Windows — those APIs are
 /// identical across platforms and only the loader's filename differs, which is why the
-/// split lives in [`dl`] and the two `*_LIB` constants. **OpenGL is a genuinely different
+/// split lives in `dl` and the two `*_LIB` constants. **OpenGL is a genuinely different
 /// mechanism** and has its own module: CGL, which yields a context with no window and no
 /// surface, where Linux uses EGL and Windows needs WGL against a hidden window.
 ///

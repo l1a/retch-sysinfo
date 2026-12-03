@@ -11,7 +11,7 @@
 ///
 /// On Linux, reads /proc/mounts and calls statvfs ourselves so we can filter
 /// before the blocking call. On macOS, lists mounts with `getfsstat` and sizes them with
-/// `statfs` (see [`macos_volume_entry`]). Elsewhere, delegates to sysinfo::Disks.
+/// `statfs` (see `macos_volume_entry`). Elsewhere, delegates to `sysinfo::Disks`.
 pub fn detect_logical_disks(include_fuse: bool) -> Vec<(String, u64, u64, String)> {
     #[cfg(target_os = "linux")]
     {
@@ -166,6 +166,7 @@ fn detect_logical_sysinfo() -> Vec<(String, u64, u64, String)> {
         .unwrap_or_default()
 }
 
+/// Returns formatted descriptions (model, capacity, medium/bus) of physical storage drives.
 pub fn detect_physical_disks() -> Vec<String> {
     #[cfg(target_os = "linux")]
     return detect_linux();

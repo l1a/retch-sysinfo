@@ -3,6 +3,7 @@
 
 //! Gamepad and joystick controller detection.
 
+/// Parses connected gamepad names from `system_profiler` USB and Bluetooth output.
 #[cfg(target_os = "macos")]
 pub fn parse_macos_gamepad(usb_stdout: &str, bt_stdout: &str) -> Vec<String> {
     let mut gamepads = Vec::new();

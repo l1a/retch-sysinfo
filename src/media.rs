@@ -88,7 +88,7 @@ pub fn detect_media_info() -> Option<MediaInfo> {
 // ─── Windows Backend (Native WinRT COM FFI) ──────────────────────────────────
 
 #[cfg(target_os = "windows")]
-pub mod win_media {
+mod win_media {
     use super::MediaInfo;
     use std::ffi::c_void;
     use std::ptr;
@@ -514,10 +514,8 @@ pub mod win_media {
 
 // ─── Linux Backend (Native D-Bus Wire Protocol) ──────────────────────────────
 
-// ─── Linux Backend (Native D-Bus Wire Protocol) ──────────────────────────────
-
 #[cfg(any(target_os = "linux", test))]
-pub mod linux_dbus {
+mod linux_dbus {
     #[cfg(target_os = "linux")]
     use super::MediaInfo;
     #[cfg(target_os = "linux")]
@@ -1169,7 +1167,7 @@ pub mod linux_dbus {
 // ─── macOS Backend (Native Objective-C Runtime FFI) ──────────────────────────
 
 #[cfg(target_os = "macos")]
-pub mod macos_media {
+mod macos_media {
     use super::MediaInfo;
     use crate::macos_ffi::{cf_string_to_rust, CFStringRef};
     use std::ffi::{c_void, CString};

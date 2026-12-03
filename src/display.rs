@@ -742,7 +742,7 @@ pub fn parse_xrandr_displays(stdout: &str) -> Vec<String> {
     parse_xrandr_displays_with(stdout, get_monitor_name_for_port)
 }
 
-/// Pure core of [`parse_xrandr_displays`], parameterised over the port→monitor-name
+/// Pure core of `parse_xrandr_displays`, parameterised over the port→monitor-name
 /// resolver so the parsing logic can be unit-tested without touching live `/sys/class/drm`
 /// EDID data.
 ///

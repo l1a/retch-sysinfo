@@ -3,7 +3,7 @@
 
 //! Hardware video decode/encode codec capability detection.
 //!
-//! Uses runtime library loading via [`crate::gpu_api::dl`] rather than hard
+//! Uses runtime library loading via `crate::gpu_api::dl` rather than hard
 //! linking so binaries never depend on media acceleration frameworks being installed:
 //! - Linux: `libva.so.2` + `libva-drm.so.2` over `/dev/dri/renderD*`
 //! - macOS: `/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox`

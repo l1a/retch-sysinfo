@@ -268,7 +268,7 @@ fn is_physical_disk(name: &str) -> bool {
 /// going through sysinfo, so the two samples are guaranteed to come from the same source
 /// and the same units as each other. Windows reads `InOctets`/`OutOctets` from
 /// `GetIfTable2`, which is the same source `Get-NetAdapterStatistics` reports and needs no
-/// subprocess. macOS reads `if_data64` from `sysctl(NET_RT_IFLIST2)` — see [`mac_ffi`] for
+/// subprocess. macOS reads `if_data64` from `sysctl(NET_RT_IFLIST2)` — see `macos_ffi` for
 /// why the obvious `getifaddrs` route is wrong. Empty on other platforms.
 ///
 /// Loopback is excluded on all three — its traffic is the machine talking to itself and

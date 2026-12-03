@@ -63,7 +63,7 @@ impl GpuInfo {
 
 /// Refines AMD GPU names by mapping codenames to marketing names.
 ///
-/// Fallback only: on Linux, [`lookup_amdgpu_ids`] is consulted first — it resolves the
+/// Fallback only: on Linux, `lookup_amdgpu_ids` is consulted first — it resolves the
 /// exact marketing name from the device *and revision*, which this table cannot (e.g.
 /// Strix Halo `1586` is an 8040S, 8050S, or 8060S depending on revision).
 ///

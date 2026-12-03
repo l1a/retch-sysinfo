@@ -83,6 +83,7 @@ fn format_i2c_sensor_name(name: &str) -> Option<String> {
     }
 }
 
+/// Normalizes a raw webcam/V4L2 device string into a clean human-readable name.
 pub fn clean_camera_name(name: &str) -> String {
     let trimmed = name.trim();
     if trimmed.starts_with("Integrated Camera:") {
@@ -147,6 +148,7 @@ where
     collect_v4l2_cameras_with_panel(names.into_iter().map(|n| (n, None::<&str>)))
 }
 
+/// Parses camera device names from `system_profiler SPCameraDataType` text output.
 #[cfg(target_os = "macos")]
 pub fn parse_macos_camera(stdout: &str) -> Vec<String> {
     let mut devices = Vec::new();

@@ -127,7 +127,7 @@ fn match_active_interface(
 /// steadier (sd 5 vs 14 ms); it is the probe that bounds `--long`'s concurrent scope. Both
 /// publish only IPv4 addresses, so the field still reports the IPv4 address.
 ///
-/// `curl -f` makes an HTTP error a failure, and [`parse_public_ip`] rejects anything that
+/// `curl -f` makes an HTTP error a failure, and `parse_public_ip` rejects anything that
 /// is not a single address. Until v0.20.2 neither check existed, so an error page, a
 /// rate-limit notice or a captive portal's HTML would have been printed as the IP.
 pub fn detect_public_ip() -> Option<String> {
@@ -712,6 +712,7 @@ pub(crate) fn detect_networks_for_mode(
     }
 }
 
+/// Collects up/active network interfaces along with IPv4/IPv6 addresses and link rates.
 pub fn detect_networks(
     active_interface: Option<&str>,
     local_ip: Option<&str>,
@@ -946,6 +947,7 @@ pub fn detect_wifi() -> Option<String> {
     }
 }
 
+/// Extracts the interface carrying the IPv4 default route from `/proc/net/route`.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_net_route(content: &str) -> Option<String> {
     for line in content.lines().skip(1) {
@@ -1028,12 +1030,18 @@ fn clean_rate(rate: &str) -> String {
         .replace("Bit/s", "bps")
 }
 
+/// Wi-Fi radio and link telemetry parsed for a connected wireless interface.
 #[derive(Debug, Clone, Default)]
 pub struct WifiLink {
+    /// Channel center frequency in MHz (when reported).
     pub freq: Option<f64>,
+    /// Receive link rate string (e.g. `"1200 Mbps"`).
     pub rx_rate: Option<String>,
+    /// Transmit link rate string (e.g. `"1200 Mbps"`).
     pub tx_rate: Option<String>,
+    /// Received signal strength in dBm (e.g. `-52`).
     pub signal_dbm: Option<i32>,
+    /// 802.11 PHY generation standard (e.g. `"802.11ax"`).
     pub phy_standard: Option<String>,
 }
 
@@ -1109,6 +1117,7 @@ pub fn format_wifi_link(link: &WifiLink) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
+/// Parses connected SSID and link metrics from `iw dev <iface> link` output.
 #[allow(dead_code)]
 pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
     let mut ssid = None;
@@ -1169,6 +1178,7 @@ pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
     (ssid, links)
 }
 
+/// Parses Wi-Fi connection summary from `netsh wlan show interfaces` output.
 #[allow(dead_code)]
 pub fn parse_netsh_output(stdout: &str) -> Option<String> {
     let mut ssid = None;
@@ -1306,6 +1316,7 @@ pub fn resolve_linux_dns(etc_resolv: Option<&str>, systemd_resolv: Option<&str>)
     etc_servers
 }
 
+/// Extracts configured `nameserver` IP addresses from `resolv.conf` contents.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub fn parse_resolv_conf(content: &str) -> Vec<String> {
     content
@@ -1328,7 +1339,7 @@ pub fn parse_resolv_conf(content: &str) -> Vec<String> {
 /// Returns the configured DNS domain name.
 ///
 /// On **Linux**, the domain of the link carrying the IP default route wins (see
-/// [`resolve_default_route_domain`]). `/etc/resolv.conf` is only a fallback there, because
+/// `resolve_default_route_domain`). `/etc/resolv.conf` is only a fallback there, because
 /// under systemd-resolved it is the stub file whose `search` list is the *merged* set of
 /// every link's domains — so its first entry is frequently a VPN's domain rather than the
 /// default route's. On **macOS**, `/etc/resolv.conf` is written by configd from the primary

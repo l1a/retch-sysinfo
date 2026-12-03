@@ -1,6 +1,6 @@
 [package]
 name = "retch-sysinfo"
-version = "0.1.116"
+version = "0.1.117"
 edition = "2021"
 authors = ["Ken Tobias"]
 description = "Cross-platform system and hardware information library (Linux, macOS, Windows) behind the retch fetcher"
@@ -18,3 +18,7 @@ owo-colors = "4.0"
 rusqlite = { version = "0.43", features = ["bundled"] }
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

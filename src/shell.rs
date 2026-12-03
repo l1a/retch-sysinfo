@@ -261,6 +261,7 @@ fn detect_shell_version(shell_path: &str, shell_name: &str) -> Option<String> {
     parse_shell_version(shell_name, &full_output)
 }
 
+/// Extracts the version string from `<shell> --version` (or equivalent) output.
 pub fn parse_shell_version(shell_name: &str, output: &str) -> Option<String> {
     let output_trimmed = output.trim();
     if output_trimmed.is_empty() {

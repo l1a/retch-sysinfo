@@ -83,7 +83,7 @@ fn bit_set(bits: &[u64], bit: u32) -> bool {
     bits.get(word).is_some_and(|w| (w >> offset) & 1 == 1)
 }
 
-/// Returns whether a key bitmap covers the whole alphabetic block ([`ALPHA_KEYS`]).
+/// Returns whether a key bitmap covers the whole alphabetic block (`ALPHA_KEYS`).
 pub fn has_alpha_block(key_bits: &[u64]) -> bool {
     ALPHA_KEYS.iter().all(|&k| bit_set(key_bits, k))
 }

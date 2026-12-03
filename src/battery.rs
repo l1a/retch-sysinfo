@@ -1,29 +1,44 @@
 // SPDX-FileCopyrightText: 2026 Ken Tobias
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! Battery charge, health, state, and remaining time detection.
+
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
+/// Charging state of a system battery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatteryState {
+    /// Battery is actively charging from external power.
     Charging,
+    /// Battery is supplying system power and discharging.
     Discharging,
+    /// Battery is full (or held at its configured charge threshold).
     Full,
+    /// Charging state could not be determined from the OS backend.
     Unknown,
 }
 
+/// Snapshot of the primary battery's charge, health, state, and identity.
 #[derive(Debug, Clone)]
 pub struct BatteryInfo {
+    /// Current state of charge as a percentage (`0.0` to `100.0`).
     pub percentage: f32,
+    /// Design-capacity health ratio as a percentage when available.
     pub health: Option<f32>,
+    /// Current charging or discharging state.
     pub state: BatteryState,
+    /// Estimated time remaining to empty or full charge, when reported.
     pub time_remaining: Option<std::time::Duration>,
+    /// Battery manufacturer name, if reported by firmware/OS.
     pub vendor: Option<String>,
+    /// Battery model identifier, if reported by firmware/OS.
     pub model: Option<String>,
 }
 
+/// Probes the primary system battery via Linux sysfs power supply entries.
 #[cfg(target_os = "linux")]
 pub fn get_battery_info() -> Option<BatteryInfo> {
     let power_supply = Path::new("/sys/class/power_supply");
@@ -157,6 +172,7 @@ fn mac_battery_state(
     }
 }
 
+/// Probes the primary system battery via IOKit on macOS.
 #[cfg(target_os = "macos")]
 pub fn get_battery_info() -> Option<BatteryInfo> {
     let raw = crate::macos_ffi::get_battery_raw()?;
@@ -212,6 +228,7 @@ mod win32 {
     }
 }
 
+/// Probes the primary system battery via Win32 power APIs and battery IOCTLs.
 #[cfg(target_os = "windows")]
 pub fn get_battery_info() -> Option<BatteryInfo> {
     let mut status = win32::SYSTEM_POWER_STATUS {
@@ -534,6 +551,7 @@ mod win_battery {
     }
 }
 
+/// Returns `None` on unsupported platforms without a native battery backend.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn get_battery_info() -> Option<BatteryInfo> {
     None
