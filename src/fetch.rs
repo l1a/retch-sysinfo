@@ -219,6 +219,10 @@ pub struct SystemInfo {
     pub wallpaper: Option<String>,
     /// Terminal emulator color scheme / theme name.
     pub terminal_theme: Option<String>,
+    /// Active hypervisor, WSL, container, or sandbox environment, if any.
+    pub virtualization: Option<String>,
+    /// Active OS security posture indicators (Secure Boot, SELinux/AppArmor, SIP/FileVault, HVCI/BitLocker).
+    pub security: Option<String>,
 }
 
 /// Builds the `CpuRefreshKind` for a run, or `None` when no selected field needs the
@@ -501,6 +505,8 @@ impl SystemInfo {
         let want_brightness = should_collect("brightness");
         let want_power_adapter = should_collect("power-adapter");
         let want_tpm = should_collect("tpm");
+        let want_virtualization = should_collect("virtualization") || should_collect("virt");
+        let want_security = should_collect("security");
         let want_editor = should_collect("editor");
         let want_terminal = should_collect("terminal");
         let want_terminal_font = should_collect("terminal font")
@@ -864,9 +870,15 @@ impl SystemInfo {
             || want_brightness
             || want_power_adapter
             || want_tpm
+            || want_virtualization
             || want_editor
             || want_terminal_size
             || want_users;
+        let security_handle = want_security.then(|| {
+            std::thread::spawn(|| {
+                crate::timing::timed("security", crate::security::detect_security)
+            })
+        });
         let misc_long_handle = need_misc_long.then(|| {
             std::thread::spawn(move || {
                 let init_system = if want_init {
@@ -901,6 +913,14 @@ impl SystemInfo {
                 };
                 let tpm = if want_tpm {
                     crate::timing::timed("tpm", detect_tpm)
+                } else {
+                    None
+                };
+                let virtualization = if want_virtualization {
+                    crate::timing::timed(
+                        "virtualization",
+                        crate::virtualization::detect_virtualization,
+                    )
                 } else {
                     None
                 };
@@ -951,6 +971,7 @@ impl SystemInfo {
                     brightness,
                     power_adapter,
                     tpm,
+                    virtualization,
                     editor,
                     terminal_size,
                     users,
@@ -1193,12 +1214,14 @@ impl SystemInfo {
                 brightness,
                 power_adapter,
                 tpm,
+                virtualization,
                 editor,
                 terminal_size,
                 users,
             ),
             (terminal, terminal_font, terminal_theme),
             (detected_wm, detected_desktop, wm_theme, wallpaper),
+            security,
         ) = crate::timing::timed("scope", || {
             let mut wm_h = wm_handle;
             let mut dp_h = desktop_proc_handle;
@@ -1367,10 +1390,12 @@ impl SystemInfo {
                     misc_long_handle
                         .map(|h| {
                             h.join().unwrap_or((
-                                None, None, None, None, None, None, None, None, None, 0,
+                                None, None, None, None, None, None, None, None, None, None, 0,
                             ))
                         })
-                        .unwrap_or((None, None, None, None, None, None, None, None, None, 0)),
+                        .unwrap_or((
+                            None, None, None, None, None, None, None, None, None, None, 0,
+                        )),
                     terminal_handle
                         .map(|h| h.join().unwrap_or((None, None, None)))
                         .unwrap_or((None, None, None)),
@@ -1384,6 +1409,7 @@ impl SystemInfo {
                                 None,
                             )
                         }),
+                    security_handle.and_then(|h| h.join().ok().flatten()),
                 )
             })
         });
@@ -1683,6 +1709,8 @@ impl SystemInfo {
             wm_theme,
             wallpaper,
             terminal_theme,
+            virtualization,
+            security,
         })
     }
 }

@@ -22,7 +22,7 @@ Extracted from the `retch-cli` binary to allow reuse as a standalone, zero-unnec
   - **Displays**: Multi-monitor resolution, refresh rates, and model/vendor names parsed from raw EDID binaries.
   - **Memory & Storage**: RAM capacity/usage, swap, physical DIMM speeds/types (SMBIOS/dmidecode), physical disks, NVMe/SATA/HDD identification, Btrfs subvolumes, and ZFS pools.
   - **Network & Wi-Fi**: Active default-route interface, local IPs, DNS domain/search scopes, Wi-Fi SSID/BSSID/channel/band/rate.
-  - **Peripherals**: Audio servers/devices, Bluetooth controller status & connected devices, Battery health/cycle counts, Power adapters, Webcams/cameras, Gamepads/controllers, Input devices (Keyboards, Mice, Touchpads), and TPM versions.
+  - **Peripherals & Environment**: Audio servers/devices, Bluetooth controller status & connected devices, Battery health/cycle counts, Power adapters, Webcams/cameras, Gamepads/controllers, Input devices (Keyboards, Mice, Touchpads), TPM versions, Virtualization/containers/sandboxes (`virtualization`), and OS security posture (`security`: Secure Boot, SELinux/AppArmor, SIP/FileVault, HVCI/BitLocker).
   - **Media & Player**: Active media player name, playback status, and track metadata (artist, title, album).
   - **Desktop Environment**: DE, Window Manager, Login Manager, UI Theme, Icons, Cursor, Terminal (including Windows Terminal and its package version), Shell, and Weather.
 
@@ -87,10 +87,12 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`memory`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/memory/) | RAM usage, swap, and physical memory DIMM details |
 | [`motherboard`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/motherboard/) | Motherboard / system vendor and model name |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, IP addresses, DNS domain, and Wi-Fi link status |
-| [`packages`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/packages/) | Installed package counts (dpkg, rpm, pacman, flatpak, brew, etc.) |
+| [`packages`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/packages/) | Installed package counts (`pacman`/MSYS2, `dpkg`, `rpm`/`rpm-ostree`, `flatpak`, `snap`, `apk`, `nix`, `brew`, `macports`, `scoop`, `choco`, `winget`, `cargo`) |
+| [`security`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/security/) | OS security posture (Secure Boot, SELinux/AppArmor, SIP/FileVault, HVCI/BitLocker) |
 | [`shell`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/shell/) | Current user shell and version |
 | [`terminal`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/terminal/) | Terminal emulator detection (including Windows Terminal's package version), window size, font and theme |
 | [`theme`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/theme/) | Desktop theme, icons, cursor, and system fonts |
+| [`virtualization`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/virtualization/) | Hypervisor/VM (`KVM/QEMU`, `VMware`, `VirtualBox`, `Hyper-V`), WSL1/WSL2, containers, and Flatpak sandbox detection |
 | [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Current weather conditions |
 | [`wm`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/wm/) | Window manager and desktop environment detection |
 | [`zfs`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/zfs/) | ZFS storage pool health and capacity |
