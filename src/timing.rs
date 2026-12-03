@@ -25,33 +25,50 @@
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
+static RUN_ENABLED: AtomicBool = AtomicBool::new(false);
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
-/// Copy of stderr taken in [`start`]; `None` inside if duplicating failed.
+/// Copy of stderr taken in [`start_with`]; `None` inside if duplicating failed.
 #[cfg(unix)]
 static SINK: OnceLock<Option<std::fs::File>> = OnceLock::new();
 
-/// Whether timing output is on for this process (`RETCH_TIMING` set, non-empty, not `0`).
+/// Whether timing output is on for this process (`--timing` CLI flag, or `RETCH_TIMING` set,
+/// non-empty, not `0`).
 pub(crate) fn enabled() -> bool {
-    *ENABLED.get_or_init(|| is_enabled(std::env::var_os("RETCH_TIMING").as_deref()))
+    resolve_enabled(
+        RUN_ENABLED.load(Ordering::Relaxed),
+        *ENABLED.get_or_init(|| is_enabled(std::env::var_os("RETCH_TIMING").as_deref())),
+    )
+}
+
+fn resolve_enabled(run_forced: bool, env_enabled: bool) -> bool {
+    run_forced || env_enabled
 }
 
 fn is_enabled(value: Option<&OsStr>) -> bool {
     matches!(value, Some(v) if !v.is_empty() && v != "0")
 }
 
-/// Fixes the origin that start offsets are measured from, and takes the copy of stderr that
-/// timing lines are written to. Call once, first thing in collection — before any probe can
-/// redirect fd 2; later calls keep the first origin and copy.
-pub(crate) fn start() {
+/// Fixes the origin that start offsets are measured from, sets whether `--timing` forced
+/// collection timing for this run, and takes the copy of stderr that timing lines are written to.
+/// Call once, first thing in collection — before any probe can redirect fd 2.
+pub(crate) fn start_with(force: bool) {
+    RUN_ENABLED.store(force, Ordering::Relaxed);
     if enabled() {
         ORIGIN.get_or_init(Instant::now);
         #[cfg(unix)]
         SINK.get_or_init(|| duplicate(std::io::stderr()));
     }
+}
+
+/// Convenience wrapper for env-driven timing start (`RETCH_TIMING` only).
+#[allow(dead_code)]
+pub(crate) fn start() {
+    start_with(false);
 }
 
 /// A new descriptor for the same open file as `fd` (`F_DUPFD_CLOEXEC`). Redirecting the
@@ -155,6 +172,19 @@ mod tests {
         assert!(!is_enabled(Some(OsStr::new("0"))), "explicitly off");
         assert!(is_enabled(Some(OsStr::new("1"))));
         assert!(is_enabled(Some(OsStr::new("yes"))));
+    }
+
+    #[test]
+    fn run_flag_forces_timing_without_env_and_restores() {
+        assert!(!resolve_enabled(false, false));
+        assert!(resolve_enabled(true, false));
+        assert!(resolve_enabled(false, true));
+
+        let env_state = is_enabled(std::env::var_os("RETCH_TIMING").as_deref());
+        start_with(true);
+        assert!(enabled());
+        start_with(false);
+        assert_eq!(enabled(), env_state);
     }
 
     #[test]

@@ -162,7 +162,7 @@ fn parse_public_ip(body: &str) -> Option<String> {
 /// `[`+`\x1b[32m`+`Up`+`\x1b[39m`+`]` and the literal `[Up]` never appears.
 ///
 /// Carrying the facts alongside the presentation makes both questions exact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NetworkInterface {
     /// Kernel/adapter interface name, exactly as the OS reports it (`eth0`, `Wi-Fi`).
     /// This is the same vocabulary `active_interface` uses, so the two compare directly.

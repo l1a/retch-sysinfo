@@ -29,13 +29,15 @@ pub struct CollectOptions {
     pub weather_location: Option<String>,
     /// Temperature unit for weather display.
     pub weather_unit: crate::weather::WeatherUnit,
+    /// Emit per-probe timing lines to stderr (`--timing`), even if `RETCH_TIMING` is unset.
+    pub timing: bool,
 }
 
 /// Comprehensive system information data structure.
 ///
 /// This struct holds all the metrics collected from the system,
 /// ranging from OS details to hardware specs and network status.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct SystemInfo {
     /// Operating system name and version.
     pub os: String,
@@ -429,7 +431,7 @@ impl SystemInfo {
     /// This method aggregates data from the operating system, hardware,
     /// and current user environment into a `SystemInfo` struct.
     pub fn collect(opts: CollectOptions) -> anyhow::Result<Self> {
-        crate::timing::start();
+        crate::timing::start_with(opts.timing);
         let should_collect = |field_name: &str| -> bool {
             match &opts.fields {
                 Some(fields) => {
@@ -479,6 +481,7 @@ impl SystemInfo {
         let want_terminal_size = should_collect("terminal size")
             || should_collect("terminal-size")
             || should_collect("terminal_size");
+        let want_user = should_collect("user");
         let want_users = should_collect("users");
         let want_wm = should_collect("wm") || should_collect("window manager");
         let want_desktop = should_collect("desktop");
@@ -1560,7 +1563,16 @@ impl SystemInfo {
         };
 
         // Current logged in user
-        let current_user = std::env::var("USER").ok();
+        let current_user = if want_user {
+            resolve_current_user(
+                std::env::var("USER").ok().as_deref(),
+                std::env::var("LOGNAME").ok().as_deref(),
+                std::env::var("USERNAME").ok().as_deref(),
+                cfg!(target_os = "windows"),
+            )
+        } else {
+            None
+        };
 
         crate::timing::mark("collect-done");
 
@@ -1640,6 +1652,32 @@ impl SystemInfo {
             wallpaper,
             terminal_theme,
         })
+    }
+}
+
+/// Resolve the active login user name from platform-appropriate environment variables.
+///
+/// Empty or whitespace-only values are ignored so blank variables never emit an empty `User`
+/// field. Windows prefers `%USERNAME%` (falling back to `$USER`), while Unix prefers `$USER`
+/// (falling back to `$LOGNAME`).
+fn resolve_current_user(
+    user: Option<&str>,
+    logname: Option<&str>,
+    username: Option<&str>,
+    is_windows: bool,
+) -> Option<String> {
+    let pick = |candidates: &[Option<&str>]| -> Option<String> {
+        candidates
+            .iter()
+            .flatten()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    if is_windows {
+        pick(&[username, user])
+    } else {
+        pick(&[user, logname])
     }
 }
 
@@ -4465,6 +4503,30 @@ mod tests {
         );
         assert_eq!(super::windows_power_adapter_status(1, 128), None);
         assert_eq!(super::windows_power_adapter_status(1, 255), None);
+    }
+
+    #[test]
+    fn resolve_current_user_handles_unix_windows_and_blank_env() {
+        assert_eq!(
+            super::resolve_current_user(Some("alice"), Some("logname"), Some("WIN"), false),
+            Some("alice".to_string())
+        );
+        assert_eq!(
+            super::resolve_current_user(Some("  "), Some("logname"), None, false),
+            Some("logname".to_string())
+        );
+        assert_eq!(
+            super::resolve_current_user(Some("unix"), Some("logname"), Some("winuser"), true),
+            Some("winuser".to_string())
+        );
+        assert_eq!(
+            super::resolve_current_user(Some("fallback"), None, Some(""), true),
+            Some("fallback".to_string())
+        );
+        assert_eq!(
+            super::resolve_current_user(Some("   "), Some(""), Some("\t"), false),
+            None
+        );
     }
 
     /// `cpu-usage` requested on its own has no probes to overlap with, so the run must
