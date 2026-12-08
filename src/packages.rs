@@ -41,7 +41,7 @@ fn select_rpm_db_and_label(
 }
 
 /// Counts Pacman package directories under a `local` database directory (Linux or MSYS2).
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(not(target_os = "macos"))]
 fn count_pacman_packages(dir: &std::path::Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;

@@ -4625,7 +4625,7 @@ mod tests {
 
     #[test]
     fn hybrid_is_none_for_one_or_three_tiers() {
-        let one = fake_cpufreq("one", &vec![(3_000_000, None); 8]);
+        let one = fake_cpufreq("one", &[(3_000_000, None); 8]);
         assert_eq!(
             hybrid_cores_in(&one, 8),
             None,
@@ -4701,8 +4701,9 @@ mod tests {
         let t0 = super::combine_own_cpu_ticks(1000, Some(0));
         let t1 = super::combine_own_cpu_ticks(1050, Some(250));
         assert_eq!(t1.saturating_sub(t0), 250, "job delta includes children");
-        let old0 = 1000u64.max(0);
-        let old1 = 1050u64.max(250);
+        let (proc0, job0, proc1, job1) = (1000u64, 0u64, 1050u64, 250u64);
+        let old0 = proc0.max(job0);
+        let old1 = proc1.max(job1);
         assert_eq!(
             old1.saturating_sub(old0),
             50,
@@ -5177,8 +5178,9 @@ mod tests {
     #[test]
     fn test_backlight_triple_rebasing() {
         // Measured on an M3 Pro: value 32768, min 0, max 65536.
+        let (val, min, max) = (32768i64, 0i64, 65536i64);
         assert_eq!(
-            brightness_percent((32768i64 - 0) as u64, (65536i64 - 0) as u64).as_deref(),
+            brightness_percent((val - min) as u64, (max - min) as u64).as_deref(),
             Some("50%")
         );
         // A nonzero floor must not inflate the reading: halfway between 100 and 300 is

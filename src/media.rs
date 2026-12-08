@@ -522,11 +522,13 @@ mod linux_dbus {
     use std::io::{Read, Write};
     #[cfg(target_os = "linux")]
     use std::os::unix::net::UnixStream;
+    #[cfg(target_os = "linux")]
     use std::path::PathBuf;
     #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     /// Locates the user's session D-Bus Unix domain socket path.
+    #[cfg(target_os = "linux")]
     pub fn get_session_bus_path() -> Option<PathBuf> {
         if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             for transport in addr.split(';') {
@@ -540,13 +542,10 @@ mod linux_dbus {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let uid = unsafe { libc::getuid() };
-            let default_path = PathBuf::from(format!("/run/user/{uid}/bus"));
-            if default_path.exists() {
-                return Some(default_path);
-            }
+        let uid = unsafe { libc::getuid() };
+        let default_path = PathBuf::from(format!("/run/user/{uid}/bus"));
+        if default_path.exists() {
+            return Some(default_path);
         }
         None
     }
@@ -1527,11 +1526,8 @@ mod tests {
         reply_header_fields.push(0); // null terminator
         reply_header_fields.extend_from_slice(&42u32.to_le_bytes()); // reply serial 42
 
-        let mut reply_msg = Vec::new();
-        reply_msg.push(b'l'); // little-endian
-        reply_msg.push(2); // MethodReturn
-        reply_msg.push(0);
-        reply_msg.push(1);
+        // Little-endian MethodReturn (2), flags 0, protocol version 1.
+        let mut reply_msg = vec![b'l', 2, 0, 1];
         reply_msg.extend_from_slice(&0u32.to_le_bytes()); // body len 0
         reply_msg.extend_from_slice(&100u32.to_le_bytes()); // serial 100
         reply_msg.extend_from_slice(&(reply_header_fields.len() as u32).to_le_bytes());
@@ -1618,12 +1614,8 @@ mod tests {
 
         // 2. get_reply_serial skips a string header field containing fake [5, 1, b'u', 0] bytes
         //    at an 8-byte boundary and finds the real REPLY_SERIAL field after it.
-        let mut fields = Vec::new();
         // Field 6 (DESTINATION, signature 's'): starts at offset 16 (0 in fields)
-        fields.push(6);
-        fields.push(1);
-        fields.push(b's');
-        fields.push(0);
+        let mut fields = vec![6, 1, b's', 0];
         // String length at offset 20 (4 in fields); string bytes start at offset 24 (8 in fields, 8-byte aligned!)
         let decoy_str: &[u8] = &[5, 1, b'u', 0, 99, 0, 0, 0];
         fields.extend_from_slice(&(decoy_str.len() as u32).to_le_bytes());

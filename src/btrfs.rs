@@ -200,9 +200,9 @@ fn parse_btrfs_usage(text: &str) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_unique_btrfs_mounts, parse_mount_line};
+    use super::collect_unique_btrfs_mounts;
     #[cfg(target_os = "linux")]
-    use super::{parse_btrfs_label, parse_btrfs_usage};
+    use super::{parse_btrfs_label, parse_btrfs_usage, parse_mount_line};
 
     #[test]
     fn test_collect_unique_btrfs_mounts_deduplicates_bind_mounts() {

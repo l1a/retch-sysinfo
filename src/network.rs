@@ -2957,7 +2957,7 @@ malformed_short 04 40 00 00 eth0
             buf.extend_from_slice(&rta_len.to_ne_bytes());
             buf.extend_from_slice(&rta_type.to_ne_bytes());
             buf.extend_from_slice(payload);
-            while buf.len() % 4 != 0 {
+            while !buf.len().is_multiple_of(4) {
                 buf.push(0);
             }
         }
@@ -2972,7 +2972,7 @@ malformed_short 04 40 00 00 eth0
             buf.extend_from_slice(&[ifa_family, 24, 0, 0]);
             buf.extend_from_slice(&ifa_index.to_ne_bytes());
             buf.extend_from_slice(attrs);
-            while buf.len() % 4 != 0 {
+            while !buf.len().is_multiple_of(4) {
                 buf.push(0);
             }
         }

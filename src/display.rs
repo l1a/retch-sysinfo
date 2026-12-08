@@ -819,7 +819,7 @@ mod tests {
     }
 
     /// Inject a Monitor Name Descriptor (tag 0xFC) at EDID offset 72.
-    fn inject_monitor_name(edid: &mut Vec<u8>, name: &[u8]) {
+    fn inject_monitor_name(edid: &mut [u8], name: &[u8]) {
         edid[72] = 0x00;
         edid[73] = 0x00;
         edid[74] = 0x00;
@@ -976,9 +976,7 @@ mod tests {
         edid[74] = 0x00;
         edid[75] = 0xFF; // ASCII Serial Number descriptor tag
         let serial_str = b"CN0123456789\n";
-        for i in 0..serial_str.len() {
-            edid[76 + i] = serial_str[i];
-        }
+        edid[76..76 + serial_str.len()].copy_from_slice(serial_str);
         assert_eq!(
             parse_serial_number_from_edid(&edid),
             Some("CN0123456789".to_string())
