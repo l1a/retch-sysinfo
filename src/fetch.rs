@@ -66,7 +66,7 @@ pub struct CollectOptions {
 ///
 /// This struct holds all the metrics collected from the system,
 /// ranging from OS details to hardware specs and network status.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SystemInfo {
     /// Operating system name and version.
     pub os: String,
