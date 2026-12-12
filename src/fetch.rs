@@ -229,6 +229,10 @@ pub struct SystemInfo {
     pub top: Vec<String>,
     /// Hardware-accelerated video decode and encode codecs (Full mode).
     pub codec: Option<String>,
+    /// Active OS power profile (e.g. "Balanced", "Performance", "Low Power").
+    pub power_profile: Option<String>,
+    /// Live GPU utilization and VRAM usage per active GPU.
+    pub gpu_usage: Vec<String>,
 }
 
 /// Builds the `CpuRefreshKind` for a run, or `None` when no selected field needs the
@@ -510,6 +514,8 @@ impl SystemInfo {
         let want_login_manager = should_collect("login-manager") || should_collect("lm");
         let want_brightness = should_collect("brightness");
         let want_power_adapter = should_collect("power-adapter");
+        let want_power_profile = should_collect("power-profile") || should_collect("power");
+        let want_gpu_usage = should_collect("gpu-usage") || should_collect("vram");
         let want_tpm = should_collect("tpm");
         let want_virtualization = should_collect("virtualization") || should_collect("virt");
         let want_security = should_collect("security");
@@ -880,6 +886,7 @@ impl SystemInfo {
             || want_login_manager
             || want_brightness
             || want_power_adapter
+            || want_power_profile
             || want_tpm
             || want_virtualization
             || want_editor
@@ -892,6 +899,11 @@ impl SystemInfo {
         });
         let codec_handle = want_codec.then(|| {
             std::thread::spawn(|| crate::timing::timed("codec", crate::codec::detect_codecs))
+        });
+        let gpu_usage_handle = want_gpu_usage.then(|| {
+            std::thread::spawn(|| {
+                crate::timing::timed("gpu-usage", crate::gpu_usage::detect_gpu_usage)
+            })
         });
         // Take the baseline process CPU sample concurrently before `scope` so `--long` and
         // `--full` pay zero extra sleep wait; isolated `--fields top` tops up to
@@ -943,6 +955,11 @@ impl SystemInfo {
                 };
                 let power_adapter = if want_power_adapter {
                     crate::timing::timed("power-adapter", detect_power_adapter)
+                } else {
+                    None
+                };
+                let power_profile = if want_power_profile {
+                    crate::timing::timed("power-profile", crate::power::detect_power_profile)
                 } else {
                     None
                 };
@@ -1005,6 +1022,7 @@ impl SystemInfo {
                     login_manager,
                     brightness,
                     power_adapter,
+                    power_profile,
                     tpm,
                     virtualization,
                     editor,
@@ -1248,6 +1266,7 @@ impl SystemInfo {
                 login_manager,
                 brightness,
                 power_adapter,
+                power_profile,
                 tpm,
                 virtualization,
                 editor,
@@ -1258,6 +1277,7 @@ impl SystemInfo {
             (detected_wm, detected_desktop, wm_theme, wallpaper),
             security,
             codec,
+            gpu_usage,
         ) = crate::timing::timed("scope", || {
             let mut wm_h = wm_handle;
             let mut dp_h = desktop_proc_handle;
@@ -1426,11 +1446,11 @@ impl SystemInfo {
                     misc_long_handle
                         .map(|h| {
                             h.join().unwrap_or((
-                                None, None, None, None, None, None, None, None, None, None, 0,
+                                None, None, None, None, None, None, None, None, None, None, None, 0,
                             ))
                         })
                         .unwrap_or((
-                            None, None, None, None, None, None, None, None, None, None, 0,
+                            None, None, None, None, None, None, None, None, None, None, None, 0,
                         )),
                     terminal_handle
                         .map(|h| h.join().unwrap_or((None, None, None)))
@@ -1447,6 +1467,9 @@ impl SystemInfo {
                         }),
                     security_handle.and_then(|h| h.join().ok().flatten()),
                     codec_handle.and_then(|h| h.join().ok().flatten()),
+                    gpu_usage_handle
+                        .map(|h| h.join().unwrap_or_default())
+                        .unwrap_or_default(),
                 )
             })
         });
@@ -1802,6 +1825,8 @@ impl SystemInfo {
             datetime,
             top,
             codec,
+            power_profile,
+            gpu_usage,
         })
     }
 }

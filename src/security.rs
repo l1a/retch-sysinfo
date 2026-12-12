@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Ken Tobias
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Security posture detection (Secure Boot, SELinux/AppArmor, SIP/FileVault, HVCI/BitLocker).
+//! Security posture detection (Secure Boot, SELinux/AppArmor, LUKS/dm-crypt, SIP/FileVault,
+//! HVCI/BitLocker).
 //!
 //! Uses unprivileged kernel interfaces on Linux (`/sys/firmware/efi/efivars`,
-//! `/sys/fs/selinux/enforce`, `/sys/module/apparmor/parameters/enabled`), standard macOS tools
+//! `/sys/fs/selinux/enforce`, `/sys/module/apparmor/parameters/enabled`, `/proc/self/mountinfo`
+//! with `/sys/dev/block`/`/sys/block/*/dm/uuid`), standard macOS tools
 //! (`/usr/bin/csrutil`, `/usr/bin/fdesetup`), and unprivileged `win_reg` queries on Windows.
 
 /// Parses EFI variable `SecureBoot-*` (and optional `SetupMode-*`) raw bytes.
@@ -42,6 +44,137 @@ pub(crate) fn parse_apparmor_enabled(content: &str) -> Option<&'static str> {
         "Y" | "y" | "1" => Some("AppArmor (Enabled)"),
         _ => None,
     }
+}
+
+/// Parses `/proc/self/mountinfo` to find `(major:minor, optional mount_source)` for `/`.
+///
+/// Selects the last `/` entry so `pivot_root`/stacked mounts report the live root filesystem.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_mountinfo_root(content: &str) -> Option<(String, Option<String>)> {
+    let mut found = None;
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let Some(maj_min) = left_fields.nth(2) else {
+            continue;
+        };
+        let Some(mount_point) = left_fields.nth(1) else {
+            continue;
+        };
+        if mount_point == "/" {
+            let mount_source = right.split_whitespace().nth(1).map(str::to_string);
+            found = Some((maj_min.to_string(), mount_source));
+        }
+    }
+    found
+}
+
+/// Classifies a Linux device-mapper `dm/uuid` value (`CRYPT-LUKS2-...`, `CRYPT-LUKS1-...`,
+/// or `CRYPT-...`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_dm_uuid(uuid: &str) -> Option<&'static str> {
+    let trimmed = uuid.trim();
+    if trimmed.starts_with("CRYPT-LUKS2-") {
+        Some("LUKS2 (On)")
+    } else if trimmed.starts_with("CRYPT-LUKS1-") {
+        Some("LUKS1 (On)")
+    } else if trimmed.starts_with("CRYPT-") {
+        Some("dm-crypt (On)")
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_dm_block_tree(
+    dir: &std::path::Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> Option<&'static str> {
+    const MAX_SLAVE_DEPTH: usize = 4;
+    if depth > MAX_SLAVE_DEPTH {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return None;
+    }
+    if let Ok(uuid) = std::fs::read_to_string(canonical.join("dm/uuid")) {
+        if let Some(label) = classify_dm_uuid(&uuid) {
+            return Some(label);
+        }
+    }
+    let Ok(slaves) = std::fs::read_dir(canonical.join("slaves")) else {
+        return None;
+    };
+    for entry in slaves.flatten() {
+        if let Some(label) = inspect_dm_block_tree(&entry.path(), depth + 1, visited) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Detects whether `/` is backed by LUKS/dm-crypt using only unprivileged procfs/sysfs reads.
+#[cfg(target_os = "linux")]
+fn detect_linux_root_encryption() -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let (maj_min, mount_source) = parse_mountinfo_root(&mountinfo)?;
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if !maj_min.starts_with("0:") {
+        let p = PathBuf::from(format!("/sys/dev/block/{maj_min}"));
+        if p.exists() {
+            candidate_dirs.push(p);
+        }
+    }
+
+    // Filesystems such as btrfs report anonymous `0:<minor>` devices in mountinfo while naming
+    // the backing device (e.g. `/dev/mapper/luks-...`) in the right-hand mount source column.
+    if candidate_dirs.is_empty() {
+        if let Some(src) = mount_source {
+            if let Ok(meta) = std::fs::metadata(&src) {
+                let rdev = meta.rdev() as libc::dev_t;
+                let (maj, min) = (libc::major(rdev), libc::minor(rdev));
+                let p = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+                if p.exists() {
+                    candidate_dirs.push(p);
+                }
+            }
+            if candidate_dirs.is_empty() {
+                if let Some(mapper_name) = src.strip_prefix("/dev/mapper/") {
+                    if let Ok(entries) = std::fs::read_dir("/sys/block") {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name();
+                            if name.to_string_lossy().starts_with("dm-") {
+                                if let Ok(dm_name) =
+                                    std::fs::read_to_string(entry.path().join("dm/name"))
+                                {
+                                    if dm_name.trim() == mapper_name {
+                                        candidate_dirs.push(entry.path());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    for dir in candidate_dirs {
+        if let Some(label) = inspect_dm_block_tree(&dir, 0, &mut visited) {
+            return Some(label);
+        }
+    }
+    None
 }
 
 /// Parses `/usr/bin/csrutil status` output on macOS.
@@ -188,6 +321,10 @@ pub fn detect_security() -> Option<String> {
                 items.push(label);
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(label) = detect_linux_root_encryption() {
+            items.push(label);
+        }
         format_security_items(&items)
     }
 }
@@ -225,6 +362,41 @@ mod tests {
 
         assert_eq!(parse_apparmor_enabled("Y\n"), Some("AppArmor (Enabled)"));
         assert_eq!(parse_apparmor_enabled("N\n"), None);
+    }
+
+    #[test]
+    fn test_parse_mountinfo_and_dm_uuid() {
+        let mountinfo = "\
+46 1 0:38 /root / rw,relatime shared:1 - btrfs /dev/mapper/luks-abc rw,seclabel,subvol=/root\n\
+62 46 0:38 /home /home rw,relatime shared:163 - btrfs /dev/mapper/luks-abc rw,subvol=/home\n";
+        assert_eq!(
+            parse_mountinfo_root(mountinfo),
+            Some(("0:38".to_string(), Some("/dev/mapper/luks-abc".to_string())))
+        );
+
+        let stacked = "\
+10 1 0:2 / / rw,relatime - tmpfs tmpfs rw\n\
+22 10 253:1 / / rw,relatime - ext4 /dev/mapper/vg0-root rw\n";
+        assert_eq!(
+            parse_mountinfo_root(stacked),
+            Some((
+                "253:1".to_string(),
+                Some("/dev/mapper/vg0-root".to_string())
+            ))
+        );
+        assert_eq!(
+            parse_mountinfo_root("22 10 253:1 / /boot rw - ext4 /dev/sda1 rw\n"),
+            None
+        );
+
+        assert_eq!(
+            classify_dm_uuid("CRYPT-LUKS2-1234-root\n"),
+            Some("LUKS2 (On)")
+        );
+        assert_eq!(classify_dm_uuid("CRYPT-LUKS1-abcd"), Some("LUKS1 (On)"));
+        assert_eq!(classify_dm_uuid("CRYPT-PLAIN-swap"), Some("dm-crypt (On)"));
+        assert_eq!(classify_dm_uuid("LVM-xyz"), None);
+        assert_eq!(classify_dm_uuid(""), None);
     }
 
     #[test]

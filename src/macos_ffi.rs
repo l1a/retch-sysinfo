@@ -2889,6 +2889,128 @@ pub fn parse_ipconfig_ssid(output: &str) -> Option<String> {
         .filter(|s| !s.is_empty() && s != "<redacted>")
 }
 
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+
+/// Read the system Low Power Mode setting via `NSProcessInfo.processInfo.isLowPowerModeEnabled`.
+///
+/// Guards with `respondsToSelector:` so macOS releases older than macOS 12 Monterey omit cleanly.
+pub fn detect_power_profile() -> Option<String> {
+    // SAFETY: `NSProcessInfo`, `processInfo`, `respondsToSelector:`, and `isLowPowerModeEnabled`
+    // are non-variadic Objective-C selectors invoked via exact non-variadic `objc_msgSend` casts.
+    unsafe {
+        let cls = objc_getClass(c"NSProcessInfo".as_ptr());
+        if cls.is_null() {
+            return None;
+        }
+        let sel_info = sel_registerName(c"processInfo".as_ptr());
+        let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        let sel_lpm = sel_registerName(c"isLowPowerModeEnabled".as_ptr());
+        if sel_info.is_null() || sel_responds.is_null() || sel_lpm.is_null() {
+            return None;
+        }
+        let info = objc_msg_send_id(cls, sel_info);
+        if info.is_null() || !objc_msg_send_bool_sel(info, sel_responds, sel_lpm) {
+            return None;
+        }
+        let low_power = objc_msg_send_bool(info, sel_lpm);
+        Some(crate::power::format_macos_low_power(low_power).to_string())
+    }
+}
+
+/// RAII guard for IOKit object handles released via `IOObjectRelease`.
+struct OwnedIOObject(IOService);
+impl Drop for OwnedIOObject {
+    fn drop(&mut self) {
+        if self.0 != MACH_PORT_NULL {
+            // SAFETY: handle came from an IOKit API transfer rule and is not used after drop.
+            unsafe {
+                IOObjectRelease(self.0);
+            }
+        }
+    }
+}
+
+/// Queries live GPU utilization and VRAM statistics from IOKit `IOAccelerator` entries.
+pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
+    let mut out = Vec::new();
+    // SAFETY: IOKit service iteration and CoreFoundation dictionary reads obey Create/Get ownership.
+    unsafe {
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
+        if matching.is_null() {
+            return out;
+        }
+        let mut iter: IOIterator = MACH_PORT_NULL;
+        if IOServiceGetMatchingServices(IOKIT_MAIN_PORT, matching as CFDictionaryRef, &mut iter)
+            != 0
+            || iter == MACH_PORT_NULL
+        {
+            return out;
+        }
+        let _iter_guard = OwnedIOObject(iter);
+
+        loop {
+            let service = IOIteratorNext(iter);
+            if service == MACH_PORT_NULL {
+                break;
+            }
+            let _service_guard = OwnedIOObject(service);
+
+            let perf_raw = with_cfstring("PerformanceStatistics", |k| {
+                IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
+            });
+            if perf_raw.is_null() {
+                continue;
+            }
+            let _owned_perf = OwnedCF(perf_raw);
+            if CFGetTypeID(perf_raw) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let perf_dict = perf_raw as CFDictionaryRef;
+
+            let util_pct = cf_dict_i64(perf_dict, "Device Utilization %")
+                .or_else(|| cf_dict_i64(perf_dict, "GPU Core Utilization"))
+                .or_else(|| cf_dict_i64(perf_dict, "Renderer Utilization %"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= 100);
+
+            let vram_used_bytes = cf_dict_i64(perf_dict, "In use system memory")
+                .or_else(|| cf_dict_i64(perf_dict, "vramUsedBytes"))
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0);
+
+            let mut parent: IOService = MACH_PORT_NULL;
+            let has_parent =
+                IORegistryEntryGetParentEntry(service, c"IOService".as_ptr(), &mut parent) == 0
+                    && parent != MACH_PORT_NULL;
+            let _parent_guard = OwnedIOObject(if has_parent { parent } else { MACH_PORT_NULL });
+
+            let vram_total_mb = iokit_property_as_u64(service, "VRAM,totalMB").or_else(|| {
+                has_parent
+                    .then(|| iokit_property_as_u64(parent, "VRAM,totalMB"))
+                    .flatten()
+            });
+            let vram_total_bytes = vram_total_mb.and_then(|mb| mb.checked_mul(1024 * 1024));
+
+            let name = iokit_property_as_string(service, "model").or_else(|| {
+                has_parent
+                    .then(|| iokit_property_as_string(parent, "model"))
+                    .flatten()
+            });
+
+            if util_pct.is_some() || vram_used_bytes.is_some() {
+                out.push(crate::gpu_usage::GpuUsageEntry {
+                    name,
+                    util_pct,
+                    vram_used_bytes,
+                    vram_total_bytes,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
