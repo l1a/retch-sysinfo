@@ -222,6 +222,45 @@ pub fn format_macos_wm(sky_version: Option<&str>, plugin: Option<&str>) -> Strin
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_WM_PLUGINS: &[(&str, &str)] = &[
+    ("rectangle", "Rectangle"),
+    ("aerospace", "AeroSpace"),
+    ("yabai", "yabai"),
+    ("amethyst", "Amethyst"),
+    ("loop", "Loop"),
+    ("magnet", "Magnet"),
+    ("swish", "Swish"),
+    ("bettertouchtool", "BetterTouchTool"),
+];
+
+/// Matches a running process name against known macOS third-party window/tiling managers.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn match_macos_wm_plugin(proc_name: &str) -> Option<&'static str> {
+    let lower = proc_name.to_lowercase();
+    let stem = lower.strip_suffix(".app").unwrap_or(&lower);
+    MACOS_WM_PLUGINS
+        .iter()
+        .find_map(|&(needle, display_name)| (stem == needle).then_some(display_name))
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_wm_with_plugin(
+    base_wm: String,
+    display_name: &str,
+    exe_path: Option<&str>,
+) -> String {
+    let ver = exe_path
+        .and_then(app_bundle_info_plist_path)
+        .and_then(|plist| std::fs::read_to_string(plist).ok())
+        .and_then(|xml| parse_plist_bundle_version(&xml));
+    let plugin_str = match ver {
+        Some(v) => format!("{} {}", display_name, v),
+        None => display_name.to_string(),
+    };
+    format!("{} (with {})", base_wm, plugin_str)
+}
+
 /// Enriches the base macOS WM string with any running third-party window/tiling manager
 /// (`Rectangle`, `AeroSpace`, `yabai`, `Amethyst`, `Loop`, `Magnet`, `Swish`,
 /// `BetterTouchTool`) and its bundle version when present.
@@ -230,40 +269,33 @@ pub fn enrich_macos_wm(base_wm: String, sys: &sysinfo::System) -> String {
     if base_wm.contains("(with ") {
         return base_wm;
     }
-    const PLUGINS: &[(&str, &str)] = &[
-        ("rectangle", "Rectangle"),
-        ("aerospace", "AeroSpace"),
-        ("yabai", "yabai"),
-        ("amethyst", "Amethyst"),
-        ("loop", "Loop"),
-        ("magnet", "Magnet"),
-        ("swish", "Swish"),
-        ("bettertouchtool", "BetterTouchTool"),
-    ];
 
     for (pid, proc_info) in sys.processes() {
-        let name = proc_info.name().to_string_lossy().to_lowercase();
-        let name_stem = name.strip_suffix(".app").unwrap_or(&name);
-        for &(needle, display_name) in PLUGINS {
-            if name_stem == needle {
-                let exe_path = proc_info
-                    .exe()
-                    .and_then(|p| p.to_str().map(ToString::to_string))
-                    .or_else(|| crate::macos_ffi::get_proc_pidpath(pid.as_u32() as i32));
-                let ver = exe_path
-                    .as_deref()
-                    .and_then(app_bundle_info_plist_path)
-                    .and_then(|plist| std::fs::read_to_string(plist).ok())
-                    .and_then(|xml| parse_plist_bundle_version(&xml));
-                let plugin_str = match ver {
-                    Some(v) => format!("{} {}", display_name, v),
-                    None => display_name.to_string(),
-                };
-                return format!("{} (with {})", base_wm, plugin_str);
-            }
+        let name = proc_info.name().to_string_lossy();
+        if let Some(display_name) = match_macos_wm_plugin(&name) {
+            let exe_path = proc_info
+                .exe()
+                .and_then(|p| p.to_str().map(ToString::to_string))
+                .or_else(|| crate::macos_ffi::get_proc_pidpath(pid.as_u32() as i32));
+            return format_macos_wm_with_plugin(base_wm, display_name, exe_path.as_deref());
         }
     }
     base_wm
+}
+
+/// Enriches the base macOS WM string using direct `libproc` (`PROC_PIDTBSDINFO`) process
+/// lookup instead of scanning `sysinfo::System::processes()`.
+#[cfg(target_os = "macos")]
+pub fn enrich_macos_wm_native(base_wm: String) -> String {
+    if base_wm.contains("(with ") {
+        return base_wm;
+    }
+    let Some((pid, display_name)) = crate::macos_ffi::find_macos_wm_plugin(match_macos_wm_plugin)
+    else {
+        return base_wm;
+    };
+    let exe_path = crate::macos_ffi::get_proc_pidpath(pid);
+    format_macos_wm_with_plugin(base_wm, display_name, exe_path.as_deref())
 }
 
 /// Given a binary path inside a macOS `.app` bundle (e.g.
@@ -313,5 +345,17 @@ mod tests {
                 .as_deref(),
             Some("/Applications/Rectangle.app/Contents/Info.plist")
         );
+    }
+
+    #[test]
+    fn test_match_macos_wm_plugin() {
+        assert_eq!(match_macos_wm_plugin("Rectangle"), Some("Rectangle"));
+        assert_eq!(match_macos_wm_plugin("AeroSpace.app"), Some("AeroSpace"));
+        assert_eq!(match_macos_wm_plugin("yabai"), Some("yabai"));
+        assert_eq!(
+            match_macos_wm_plugin("BetterTouchTool"),
+            Some("BetterTouchTool")
+        );
+        assert_eq!(match_macos_wm_plugin("Finder"), None);
     }
 }

@@ -3011,6 +3011,311 @@ pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
     out
 }
 
+// ─── libproc — Native Process Table & Top Sampling ───────────────────────────
+
+/// Snapshot of a single process's start time and cumulative Mach CPU ticks.
+#[derive(Debug, Clone, Copy)]
+pub struct MacProcSnap {
+    /// Process start timestamp (`pbi_start_tvsec`) used to detect PID reuse.
+    pub start_tvsec: u64,
+    /// Cumulative user + system Mach timebase ticks (`pti_total_user + pti_total_system`).
+    pub cpu_ticks: u64,
+}
+
+/// Baseline process snapshot for computing `top` CPU% and resident memory over a sampling window.
+#[derive(Debug)]
+pub struct MacTopSample {
+    /// Timestamp captured right before the baseline process scan starts.
+    pub taken_at: std::time::Instant,
+    /// Map of PID to baseline snapshot.
+    pub procs: std::collections::HashMap<i32, MacProcSnap>,
+}
+
+fn sanitize_pids(pids: &mut Vec<i32>, got: usize) {
+    pids.truncate(got.min(pids.len()));
+    // `proc_listallpids` returns `kernel_task` (PID 0) as a real entry; filter only negative sentinels.
+    pids.retain(|&p| p >= 0);
+}
+
+/// Enumerate all active macOS process IDs via `libc::proc_listallpids`.
+pub fn list_pids() -> Vec<i32> {
+    // SAFETY: passing null buffer with size 0 queries the current process count.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut cap = (count as usize).saturating_add(64);
+    for attempt in 0..2 {
+        let mut pids = vec![0i32; cap];
+        let buf_bytes = i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>()))
+            .unwrap_or(i32::MAX);
+        // SAFETY: `pids` is writable for `buf_bytes` bytes (`i32` matches `pid_t`/`c_int`).
+        let got = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
+        if got <= 0 {
+            return Vec::new();
+        }
+        let got_usize = got as usize;
+        if got_usize >= pids.len() && attempt == 0 {
+            cap = cap.saturating_mul(2);
+            continue;
+        }
+        sanitize_pids(&mut pids, got_usize);
+        return pids;
+    }
+    Vec::new()
+}
+
+/// Return the number of active macOS processes via `libc::proc_listallpids`.
+pub fn process_count() -> usize {
+    list_pids().len()
+}
+
+fn c_chars_to_string(buf: &[libc::c_char]) -> Option<String> {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .map(|&c| c as u8)
+        .take_while(|&b| b != 0)
+        .collect();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn bsd_proc_name(pbi_name: &[libc::c_char], pbi_comm: &[libc::c_char]) -> Option<String> {
+    c_chars_to_string(pbi_name).or_else(|| c_chars_to_string(pbi_comm))
+}
+
+fn pidpath_basename(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn compute_macos_proc_cpu_pct(
+    prev_ticks: u64,
+    curr_ticks: u64,
+    timebase_numer: u32,
+    timebase_denom: u32,
+    elapsed_ns: f64,
+) -> f32 {
+    if timebase_denom == 0 || !elapsed_ns.is_finite() || elapsed_ns <= 0.0 {
+        return 0.0;
+    }
+    let delta = curr_ticks.saturating_sub(prev_ticks);
+    let cpu_ns = (delta as f64) * (f64::from(timebase_numer) / f64::from(timebase_denom));
+    let pct = (cpu_ns / elapsed_ns * 100.0) as f32;
+    if pct.is_finite() {
+        pct.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn proc_ancestors_with(
+    start: u32,
+    max: usize,
+    read_proc: impl Fn(u32) -> Option<(String, u32)>,
+) -> Vec<(u32, String)> {
+    let mut chain: Vec<(u32, String)> = Vec::new();
+    let mut pid = start;
+    while chain.len() < max && pid != 0 {
+        let Some((name, ppid)) = read_proc(pid) else {
+            break;
+        };
+        chain.push((pid, name));
+        if ppid == 0 || ppid == pid || chain.iter().any(|(seen, _)| *seen == ppid) {
+            break;
+        }
+        pid = ppid;
+    }
+    chain
+}
+
+fn rank_top_candidates(candidates: &mut Vec<(u32, f32, u64, String)>, limit: usize) {
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    candidates.truncate(limit);
+}
+
+fn get_proc_bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
+    if pid < 0 {
+        return None;
+    }
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integer/char-array fields.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` points to writable `proc_bsdinfo` storage of `expected` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast::<c_void>(),
+            expected,
+        )
+    };
+    (ret == expected).then_some(info)
+}
+
+fn get_proc_taskallinfo(pid: i32) -> Option<libc::proc_taskallinfo> {
+    if pid < 0 {
+        return None;
+    }
+    // SAFETY: `proc_taskallinfo` is a plain C struct of integer/char-array fields.
+    let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    // SAFETY: `info` points to writable `proc_taskallinfo` storage of `expected` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            (&raw mut info).cast::<c_void>(),
+            expected,
+        )
+    };
+    (ret == expected).then_some(info)
+}
+
+#[allow(deprecated)]
+fn mach_timebase() -> (u32, u32) {
+    let mut info = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+    // SAFETY: `info` is a valid initialized `mach_timebase_info_data_t`.
+    let rc = unsafe { libc::mach_timebase_info(&raw mut info) };
+    if rc == libc::KERN_SUCCESS && info.denom > 0 {
+        (info.numer, info.denom)
+    } else {
+        (1, 1)
+    }
+}
+
+/// Walk macOS ancestor processes from the current process up to PID 1 using `PROC_PIDTBSDINFO`.
+pub fn proc_ancestors(max: usize) -> Vec<(u32, String)> {
+    proc_ancestors_with(std::process::id(), max, |pid| {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return None;
+        };
+        if let Some(bsd) = get_proc_bsdinfo(pid_i32) {
+            let name = get_proc_pidpath(pid_i32)
+                .as_deref()
+                .and_then(pidpath_basename)
+                .or_else(|| bsd_proc_name(&bsd.pbi_name, &bsd.pbi_comm))?;
+            Some((name, bsd.pbi_ppid))
+        } else {
+            let name = get_proc_pidpath(pid_i32)
+                .as_deref()
+                .and_then(pidpath_basename)?;
+            Some((name, 0))
+        }
+    })
+}
+
+/// Find the first running process matching a window-manager plugin predicate without `KERN_PROCARGS2`.
+pub fn find_macos_wm_plugin(
+    matcher: fn(&str) -> Option<&'static str>,
+) -> Option<(i32, &'static str)> {
+    for pid in list_pids() {
+        let Some(bsd) = get_proc_bsdinfo(pid) else {
+            continue;
+        };
+        let Some(name) = bsd_proc_name(&bsd.pbi_name, &bsd.pbi_comm) else {
+            continue;
+        };
+        if let Some(display_name) = matcher(&name) {
+            return Some((pid, display_name));
+        }
+    }
+    None
+}
+
+/// Capture a baseline snapshot of all readable macOS processes for `top` CPU% computation.
+pub fn sample_top_baseline(own_pid: u32) -> MacTopSample {
+    let taken_at = std::time::Instant::now();
+    let pids = list_pids();
+    let mut procs = std::collections::HashMap::with_capacity(pids.len());
+    let own = own_pid as i32;
+    for pid in pids {
+        if pid == own {
+            continue;
+        }
+        let Some(info) = get_proc_taskallinfo(pid) else {
+            continue;
+        };
+        procs.insert(
+            pid,
+            MacProcSnap {
+                start_tvsec: info.pbsd.pbi_start_tvsec,
+                cpu_ticks: info
+                    .ptinfo
+                    .pti_total_user
+                    .saturating_add(info.ptinfo.pti_total_system),
+            },
+        );
+    }
+    MacTopSample { taken_at, procs }
+}
+
+/// Complete a `top` measurement against `baseline`, returning top `limit` `(name, pid, cpu%, mem_bytes)`.
+pub fn finish_top_sample(
+    baseline: &MacTopSample,
+    own_pid: u32,
+    limit: usize,
+) -> Vec<(String, u32, f32, u64)> {
+    let t1 = std::time::Instant::now();
+    let elapsed_ns = t1
+        .saturating_duration_since(baseline.taken_at)
+        .as_secs_f64()
+        * 1e9;
+    let (numer, denom) = mach_timebase();
+    let own = own_pid as i32;
+    let pids = list_pids();
+    let mut candidates: Vec<(u32, f32, u64, String)> = Vec::with_capacity(pids.len());
+
+    for pid in pids {
+        if pid == own {
+            continue;
+        }
+        let Some(info) = get_proc_taskallinfo(pid) else {
+            continue;
+        };
+        let mem = info.ptinfo.pti_resident_size;
+        let curr_ticks = info
+            .ptinfo
+            .pti_total_user
+            .saturating_add(info.ptinfo.pti_total_system);
+        let cpu = match baseline.procs.get(&pid) {
+            Some(prev) if prev.start_tvsec == info.pbsd.pbi_start_tvsec => {
+                compute_macos_proc_cpu_pct(prev.cpu_ticks, curr_ticks, numer, denom, elapsed_ns)
+            }
+            _ => 0.0,
+        };
+        if cpu <= 0.0 && mem == 0 {
+            continue;
+        }
+        let fallback = bsd_proc_name(&info.pbsd.pbi_name, &info.pbsd.pbi_comm)
+            .unwrap_or_else(|| pid.to_string());
+        candidates.push((pid as u32, cpu, mem, fallback));
+    }
+
+    rank_top_candidates(&mut candidates, limit);
+    candidates
+        .into_iter()
+        .map(|(pid, cpu, mem, fallback)| {
+            let name = get_proc_pidpath(pid as i32)
+                .as_deref()
+                .and_then(pidpath_basename)
+                .unwrap_or(fallback);
+            (name, pid, cpu, mem)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3152,5 +3457,155 @@ mod tests {
         );
         // Disconnected
         assert_eq!(format_macos_wifi(None, 0, 0, 0, -1, 0, None), None);
+    }
+
+    #[test]
+    fn test_compute_macos_proc_cpu_pct() {
+        // Apple Silicon timebase 125/3: 6_000_000 ticks = 250_000_000 ns (25% over 1s).
+        let pct_arm = compute_macos_proc_cpu_pct(1_000_000, 7_000_000, 125, 3, 1_000_000_000.0);
+        assert!((pct_arm - 25.0).abs() < 1e-4, "got {pct_arm}");
+
+        // Intel 1/1 timebase: 50_000_000 ticks = 50 ms over 200 ms = 25%.
+        let pct_x86 = compute_macos_proc_cpu_pct(0, 50_000_000, 1, 1, 200_000_000.0);
+        assert!((pct_x86 - 25.0).abs() < 1e-4, "got {pct_x86}");
+
+        // Multi-core load can exceed 100% (e.g. 200% on 2 full cores).
+        let pct_multi = compute_macos_proc_cpu_pct(0, 400_000_000, 1, 1, 200_000_000.0);
+        assert!((pct_multi - 200.0).abs() < 1e-4, "got {pct_multi}");
+
+        // Degenerate / guard inputs must safely return 0.0 instead of NaN/Inf.
+        assert_eq!(compute_macos_proc_cpu_pct(100, 50, 1, 1, 1000.0), 0.0);
+        assert_eq!(compute_macos_proc_cpu_pct(0, 100, 1, 0, 1000.0), 0.0);
+        assert_eq!(compute_macos_proc_cpu_pct(0, 100, 1, 1, 0.0), 0.0);
+        assert_eq!(compute_macos_proc_cpu_pct(0, 100, 1, 1, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn test_bsd_proc_name_and_pidpath_basename() {
+        fn c_buf<const N: usize>(s: &[u8]) -> [libc::c_char; N] {
+            let mut buf = [0 as libc::c_char; N];
+            for (dst, &b) in buf.iter_mut().zip(s.iter()) {
+                *dst = b as libc::c_char;
+            }
+            buf
+        }
+
+        let name = c_buf::<32>(b"Antigravity Helper\0trailing");
+        let comm = c_buf::<16>(b"Antigravity Hel");
+        assert_eq!(
+            bsd_proc_name(&name, &comm).as_deref(),
+            Some("Antigravity Helper")
+        );
+
+        let empty_name = [0 as libc::c_char; 32];
+        let short_comm = c_buf::<16>(b"zsh");
+        assert_eq!(
+            bsd_proc_name(&empty_name, &short_comm).as_deref(),
+            Some("zsh")
+        );
+
+        let empty_comm = [0 as libc::c_char; 16];
+        assert_eq!(bsd_proc_name(&empty_name, &empty_comm), None);
+
+        assert_eq!(
+            pidpath_basename("/Applications/Ghostty.app/Contents/MacOS/ghostty").as_deref(),
+            Some("ghostty")
+        );
+        assert_eq!(pidpath_basename(""), None);
+        assert_eq!(pidpath_basename("/"), None);
+    }
+
+    #[test]
+    fn test_proc_ancestors_with() {
+        let mut table = std::collections::HashMap::new();
+        table.insert(500u32, ("retch".to_string(), 400u32));
+        table.insert(400u32, ("zsh".to_string(), 300u32));
+        table.insert(300u32, ("Ghostty".to_string(), 1u32));
+        table.insert(1u32, ("launchd".to_string(), 0u32));
+
+        let chain = proc_ancestors_with(500, 16, |pid| table.get(&pid).cloned());
+        assert_eq!(
+            chain,
+            vec![
+                (500, "retch".to_string()),
+                (400, "zsh".to_string()),
+                (300, "Ghostty".to_string()),
+                (1, "launchd".to_string()),
+            ]
+        );
+
+        // Respects max cap
+        let capped = proc_ancestors_with(500, 2, |pid| table.get(&pid).cloned());
+        assert_eq!(capped.len(), 2);
+
+        // Missing PID stops cleanly
+        let partial =
+            proc_ancestors_with(500, 16, |pid| (pid == 500).then(|| ("retch".into(), 999)));
+        assert_eq!(partial, vec![(500, "retch".to_string())]);
+
+        // Self-parent and cycle guards prevent infinite loops
+        let self_loop = proc_ancestors_with(10, 16, |_| Some(("self".into(), 10)));
+        assert_eq!(self_loop, vec![(10, "self".to_string())]);
+        let mut cyc = std::collections::HashMap::new();
+        cyc.insert(10u32, ("a".to_string(), 20u32));
+        cyc.insert(20u32, ("b".to_string(), 10u32));
+        assert_eq!(
+            proc_ancestors_with(10, 16, |pid| cyc.get(&pid).cloned()).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_rank_top_candidates() {
+        let mut candidates = vec![
+            (300u32, 5.0_f32, 100, "worker".to_string()),
+            (200u32, 12.5_f32, 2_000, "chrome".to_string()),
+            (100u32, 12.5_f32, 2_000, "firefox".to_string()),
+            (400u32, 12.5_f32, 5_000, "rustc".to_string()),
+            (500u32, 42.0_f32, 10, "cargo".to_string()),
+        ];
+        rank_top_candidates(&mut candidates, 3);
+        let ordered: Vec<u32> = candidates.iter().map(|c| c.0).collect();
+        assert_eq!(ordered, vec![500, 400, 100]);
+    }
+
+    #[test]
+    fn test_sanitize_pids_preserves_kernel_task() {
+        let mut with_padding = vec![42, 1, 0, 0, 0];
+        sanitize_pids(&mut with_padding, 3);
+        assert_eq!(with_padding, vec![42, 1, 0]);
+
+        let mut with_negative = vec![10, -1, 0];
+        sanitize_pids(&mut with_negative, 3);
+        assert_eq!(with_negative, vec![10, 0]);
+
+        let mut overshot = vec![7, 0];
+        sanitize_pids(&mut overshot, 99);
+        assert_eq!(overshot, vec![7, 0]);
+    }
+
+    #[test]
+    fn test_live_macos_libproc_process_count_and_top() {
+        let pids = list_pids();
+        assert!(
+            pids.contains(&0),
+            "expected live macOS pid list to include kernel_task (PID 0)"
+        );
+        let count = process_count();
+        assert!(count > 0, "expected live macOS process count > 0");
+
+        let own = std::process::id();
+        let base = sample_top_baseline(own);
+        assert!(
+            !base.procs.is_empty(),
+            "expected readable macOS processes in baseline snapshot"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let top = finish_top_sample(&base, own, 3);
+        assert!(
+            !top.is_empty() && top.len() <= 3,
+            "unexpected top count: {top:?}"
+        );
+        assert!(top.iter().all(|(_, pid, _, _)| *pid != own));
     }
 }

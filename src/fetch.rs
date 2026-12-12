@@ -448,14 +448,17 @@ fn should_probe_load(want_load: bool) -> bool {
 /// default mode selects `audio` and none of the other three, so on macOS it loaded the
 /// table for nothing: 6.6–11.8 ms of `sys-init` on chani, with `audio` waiting behind it.
 ///
-/// **Never on Linux**: there all three read `/proc` directly through `crate::proc_tree`,
-/// because loading the table walks every process *and thread* (~48 ms on a desktop,
-/// most of the default mode) when none of them needs more than a few entries.
+/// **Never on Linux or macOS**: on Linux `procs`, `shell`, and `terminal` read `/proc`
+/// directly through `crate::proc_tree`, and on macOS `procs`, `shell`, `terminal`, and `wm`
+/// query `libproc` (`proc_listallpids`, `PROC_PIDTBSDINFO`, `proc_pidpath`) directly through
+/// `crate::macos_ffi` — avoiding `sysinfo`'s full-table walk (`KERN_PROCARGS2` on every PID
+/// on macOS, or per-thread `/proc` walks on Linux) when none of them needs more than a count,
+/// an ancestor chain, or a BSD process name check.
 ///
 /// Takes the same field predicate `collect` uses, so the tests can hand it a real field
 /// selection (the default mode's, or `audio` alone) rather than pre-digested booleans.
 fn needs_process_list(should_collect: impl Fn(&str) -> bool) -> bool {
-    !cfg!(target_os = "linux")
+    !cfg!(any(target_os = "linux", target_os = "macos"))
         && (should_collect("procs")
             || should_collect("shell")
             || should_collect("terminal")
@@ -464,9 +467,7 @@ fn needs_process_list(should_collect: impl Fn(&str) -> bool) -> bool {
             || should_collect("terminal_font")
             || should_collect("terminal-theme")
             || should_collect("terminal theme")
-            || should_collect("terminal_theme")
-            || (cfg!(target_os = "macos")
-                && (should_collect("wm") || should_collect("window manager"))))
+            || should_collect("terminal_theme"))
 }
 
 /// Whether `collect` must resolve the default-route `active_interface`.
@@ -479,6 +480,24 @@ fn needs_process_list(should_collect: impl Fn(&str) -> bool) -> bool {
 /// always passed `None`, causing `Net IO:` lines to appear and vanish across ticks.
 fn needs_active_interface(want_net: bool, want_net_io: bool) -> bool {
     want_net || want_net_io
+}
+
+fn detect_wm_for_collect(want_wm: bool) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::wm::detect_wm().map(|base| {
+            if want_wm {
+                crate::wm::enrich_macos_wm_native(base)
+            } else {
+                base
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = want_wm;
+        crate::wm::detect_wm()
+    }
 }
 
 impl SystemInfo {
@@ -875,8 +894,8 @@ impl SystemInfo {
             None
         };
         let wm_handle = if want_wm || want_wm_theme || want_wallpaper {
-            Some(std::thread::spawn(|| {
-                crate::timing::timed("wm", crate::wm::detect_wm)
+            Some(std::thread::spawn(move || {
+                crate::timing::timed("wm", || detect_wm_for_collect(want_wm))
             }))
         } else {
             None
@@ -931,18 +950,25 @@ impl SystemInfo {
         let top_init_handle = want_top.then(|| {
             std::thread::spawn(|| {
                 crate::timing::timed("top-init", || {
-                    let rk = sysinfo::ProcessRefreshKind::nothing()
-                        .with_cpu()
-                        .with_memory()
-                        .without_tasks();
-                    let sys = System::new_with_specifics(
-                        sysinfo::RefreshKind::nothing()
-                            .with_cpu(sysinfo::CpuRefreshKind::nothing())
-                            .with_processes(rk),
-                    )
-                    .ok();
-                    let t0 = std::time::Instant::now();
-                    (sys, t0, rk)
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::macos_ffi::sample_top_baseline(std::process::id())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let rk = sysinfo::ProcessRefreshKind::nothing()
+                            .with_cpu()
+                            .with_memory()
+                            .without_tasks();
+                        let sys = System::new_with_specifics(
+                            sysinfo::RefreshKind::nothing()
+                                .with_cpu(sysinfo::CpuRefreshKind::nothing())
+                                .with_processes(rk),
+                        )
+                        .ok();
+                        let t0 = std::time::Instant::now();
+                        (sys, t0, rk)
+                    }
                 })
             })
         });
@@ -1227,7 +1253,11 @@ impl SystemInfo {
             {
                 crate::timing::timed("procs", crate::proc_tree::task_count)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            {
+                crate::timing::timed("procs", crate::macos_ffi::process_count)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 sys.processes().len()
             }
@@ -1651,39 +1681,58 @@ impl SystemInfo {
 
         let top = if let Some(handle) = top_init_handle {
             crate::timing::timed("top", || {
-                let (sys_opt, t0, rk) = match handle.join() {
-                    Ok(v) => v,
-                    Err(_) => return Vec::new(),
-                };
-                let Some(mut top_sys) = sys_opt else {
-                    return Vec::new();
-                };
-                let floor =
-                    sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(5);
-                let elapsed = t0.elapsed();
-                if elapsed < floor {
-                    std::thread::sleep(floor - elapsed);
+                #[cfg(target_os = "macos")]
+                {
+                    let Ok(sample) = handle.join() else {
+                        return Vec::new();
+                    };
+                    let wait = remaining_wait(
+                        sysinfo::MINIMUM_CPU_UPDATE_INTERVAL,
+                        sample.taken_at.elapsed(),
+                    );
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    let entries =
+                        crate::macos_ffi::finish_top_sample(&sample, std::process::id(), 3);
+                    format_top_processes(&entries, 3)
                 }
-                top_sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, rk);
-                let own_pid = std::process::id();
-                let entries: Vec<(String, u32, f32, u64)> = top_sys
-                    .processes()
-                    .iter()
-                    .filter_map(|(pid, proc)| {
-                        let raw_pid = pid.as_u32();
-                        if raw_pid == own_pid {
-                            return None;
-                        }
-                        let cpu = proc.cpu_usage();
-                        let mem = proc.memory();
-                        if cpu <= 0.0 && mem == 0 {
-                            return None;
-                        }
-                        let name = proc.name().to_string_lossy().into_owned();
-                        Some((name, raw_pid, cpu, mem))
-                    })
-                    .collect();
-                format_top_processes(&entries, 3)
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let (sys_opt, t0, rk) = match handle.join() {
+                        Ok(v) => v,
+                        Err(_) => return Vec::new(),
+                    };
+                    let Some(mut top_sys) = sys_opt else {
+                        return Vec::new();
+                    };
+                    let floor =
+                        sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(5);
+                    let elapsed = t0.elapsed();
+                    if elapsed < floor {
+                        std::thread::sleep(floor - elapsed);
+                    }
+                    top_sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, rk);
+                    let own_pid = std::process::id();
+                    let entries: Vec<(String, u32, f32, u64)> = top_sys
+                        .processes()
+                        .iter()
+                        .filter_map(|(pid, proc)| {
+                            let raw_pid = pid.as_u32();
+                            if raw_pid == own_pid {
+                                return None;
+                            }
+                            let cpu = proc.cpu_usage();
+                            let mem = proc.memory();
+                            if cpu <= 0.0 && mem == 0 {
+                                return None;
+                            }
+                            let name = proc.name().to_string_lossy().into_owned();
+                            Some((name, raw_pid, cpu, mem))
+                        })
+                        .collect();
+                    format_top_processes(&entries, 3)
+                }
             })
         } else {
             Vec::new()
@@ -1728,20 +1777,7 @@ impl SystemInfo {
             None => (Vec::new(), Vec::new()),
         };
 
-        let wm = if want_wm {
-            #[cfg(target_os = "macos")]
-            {
-                detected_wm
-                    .clone()
-                    .map(|base| crate::wm::enrich_macos_wm(base, &sys))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                detected_wm.clone()
-            }
-        } else {
-            None
-        };
+        let wm = if want_wm { detected_wm } else { None };
 
         let dns = dns_handle.and_then(|h| h.join().ok()).unwrap_or_default();
         let domain = net_domain.or(early_domain);
@@ -5042,10 +5078,10 @@ mod tests {
         // Both walk the process tree from retch's own pid. Before v0.17.6 only `procs` and
         // `audio` loaded the list, so `--fields shell` alone found no tree to walk and
         // reported the shell the environment implied rather than the one running retch.
-        // On Linux none of the three uses the list any more (they read /proc through
-        // `proc_tree`, whose live test proves the walk works with no list at all), so
-        // there the rule inverts: the list must never be loaded.
-        let expected = !cfg!(target_os = "linux");
+        // On Linux and macOS none of these use sysinfo's process table any more (Linux reads
+        // `/proc` through `proc_tree`, macOS reads `libproc` through `macos_ffi`), so on
+        // both platforms the rule inverts: the list must never be loaded.
+        let expected = !cfg!(any(target_os = "linux", target_os = "macos"));
         let only = |field: &'static str| move |f: &str| f == field;
         assert_eq!(needs_process_list(only("shell")), expected, "shell alone");
         assert_eq!(
@@ -5064,6 +5100,10 @@ mod tests {
             "terminal-theme alone"
         );
         assert_eq!(needs_process_list(only("procs")), expected, "procs alone");
+        assert!(
+            !needs_process_list(only("wm")),
+            "wm must not load sysinfo's process list on any platform"
+        );
         assert!(
             !needs_process_list(|_: &str| false),
             "no consumer selected: the list must not be loaded"
@@ -6008,6 +6048,16 @@ CPU part\t: 0xd0c
                     info.net_io
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_collect_process_backed_fields_without_sysinfo_table() {
+        let info = collect_fields(&["procs", "top", "shell", "terminal", "wm"]);
+        assert!(info.processes > 0, "expected processes > 0");
+        assert!(!info.top.is_empty(), "expected non-empty top list");
+        if cfg!(target_os = "macos") {
+            assert!(info.wm.is_some(), "expected macOS wm");
         }
     }
 }

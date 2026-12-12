@@ -35,9 +35,18 @@ pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
 
 /// retch and its ancestors, nearest first, as `(pid, name)` pairs; at most `max` entries.
 ///
-/// Off Linux this walks sysinfo's process table, so `sys` must have been built with it
-/// (see `needs_process_list` in [`crate::fetch`]).
-#[cfg(not(target_os = "linux"))]
+/// On macOS this walks ancestors via `PROC_PIDTBSDINFO` and `proc_pidpath` directly
+/// without loading the whole `sysinfo` process table (`KERN_PROCARGS2` across all PIDs).
+#[cfg(target_os = "macos")]
+pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
+    crate::macos_ffi::proc_ancestors(max)
+}
+
+/// retch and its ancestors, nearest first, as `(pid, name)` pairs; at most `max` entries.
+///
+/// Off Linux/macOS this walks sysinfo's process table, so `sys` must have been built with
+/// it (see `needs_process_list` in [`crate::fetch`]).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn ancestors(sys: &System, max: usize) -> Vec<(u32, String)> {
     let mut chain = Vec::new();
     let mut current = sys.process(sysinfo::Pid::from_u32(std::process::id()));
@@ -388,7 +397,7 @@ mod tests {
 
     /// The live walk must start at retch's own process and find a parent — the regression
     /// v0.17.6 fixed was exactly a walk that found nothing when run on its own.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn live_ancestors_start_at_this_process() {
         let sys = System::new().expect("System::new");
