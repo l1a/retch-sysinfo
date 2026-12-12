@@ -176,8 +176,8 @@ pub fn format_io_line(rate: &IoRate, read_label: &str, write_label: &str) -> Str
 /// interface could not be resolved) every interface that actually moved bytes during the
 /// window, so an unusual routing setup still reports something rather than nothing.
 ///
-/// Returning an empty list when the active interface is known but idle is deliberate: a
-/// `0 B/s` line for the interface you are using is a real, informative reading.
+/// Keeping the active interface even when idle is deliberate: a `0 B/s` line for the
+/// interface you are using is a real, informative reading.
 pub fn select_net_rates(rates: Vec<IoRate>, active: Option<&str>) -> Vec<IoRate> {
     if let Some(active) = active {
         let selected: Vec<IoRate> = rates
@@ -818,15 +818,25 @@ mod tests {
 
     #[test]
     fn test_select_net_rates_keeps_an_idle_active_interface() {
-        // 0 B/s on the interface you are actually using is a reading, not a miss.
-        let rates = vec![IoRate {
-            device: "eth0".into(),
-            read: 0.0,
-            write: 0.0,
-        }];
+        // 0 B/s on the interface you are actually using is a reading, not a miss, even when
+        // another interface had traffic in the same window.
+        let rates = vec![
+            IoRate {
+                device: "eth0".into(),
+                read: 0.0,
+                write: 0.0,
+            },
+            IoRate {
+                device: "wlp194s0".into(),
+                read: 4096.0,
+                write: 1024.0,
+            },
+        ];
         let selected = select_net_rates(rates, Some("eth0"));
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].device, "eth0");
+        assert_eq!(selected[0].read, 0.0);
+        assert_eq!(selected[0].write, 0.0);
     }
 
     #[test]

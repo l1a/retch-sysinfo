@@ -162,9 +162,9 @@ pub struct SystemInfo {
     pub opengl: Option<String>,
     /// OpenCL platform version, provider, and the device it exposes (if any). Linux only.
     pub opencl: Option<String>,
-    /// Per-disk read/write throughput over the collection window. Linux only.
+    /// Per-disk read/write throughput over the collection window. Linux, macOS, and Windows.
     pub disk_io: Vec<String>,
-    /// Per-interface RX/TX throughput over the collection window. Linux only.
+    /// Per-interface RX/TX throughput over the collection window. Linux, macOS, and Windows.
     pub net_io: Vec<String>,
     /// Physical memory (RAM) slot summary — type, speed, capacity.
     pub physical_memory: Option<String>,
@@ -469,6 +469,18 @@ fn needs_process_list(should_collect: impl Fn(&str) -> bool) -> bool {
                 && (should_collect("wm") || should_collect("window manager"))))
 }
 
+/// Whether `collect` must resolve the default-route `active_interface`.
+///
+/// `net-io` relies on `active_interface` just as much as `net` does:
+/// [`crate::io::select_net_rates`] keeps the default-route interface displayed even when
+/// idle (`0 B/s`), and only falls back to interfaces that moved bytes during the window
+/// when `active_interface` is `None`. Keying resolution on `want_net` alone meant bare
+/// `--watch` (which collects `net-io` without `net`) and standalone `--fields net-io`
+/// always passed `None`, causing `Net IO:` lines to appear and vanish across ticks.
+fn needs_active_interface(want_net: bool, want_net_io: bool) -> bool {
+    want_net || want_net_io
+}
+
 impl SystemInfo {
     /// Collects system information using sysinfo and environment probes.
     ///
@@ -696,22 +708,29 @@ impl SystemInfo {
         } else {
             None
         };
-        // The interface list (and `--long`/`--full` domain queries that depend on `active_interface`)
-        // run together on one worker thread inside the concurrent scope.
+        // The active interface (and `--long`/`--full` domain queries that depend on `active_interface`,
+        // plus interface enumeration when `net` itself is selected) run together on one worker thread
+        // inside the concurrent scope.
         let long_mode = opts.long;
-        let network_ips_handle = if want_net {
+        let need_active_iface = needs_active_interface(want_net, want_net_io);
+        let network_ips_handle = if need_active_iface {
             Some(std::thread::spawn(move || {
-                let (local_ip, active_interface) = crate::timing::timed(
+                let (detected_local_ip, active_interface) = crate::timing::timed(
                     "net",
                     crate::network::detect_active_interface_and_local_ip,
                 );
-                let networks = crate::timing::timed("net-detail", || {
-                    crate::network::detect_networks_for_mode(
-                        active_interface.as_deref(),
-                        local_ip.as_deref(),
-                        long_mode,
-                    )
-                });
+                let networks = if want_net {
+                    crate::timing::timed("net-detail", || {
+                        crate::network::detect_networks_for_mode(
+                            active_interface.as_deref(),
+                            detected_local_ip.as_deref(),
+                            long_mode,
+                        )
+                    })
+                } else {
+                    Vec::new()
+                };
+                let local_ip = if want_net { detected_local_ip } else { None };
                 let domain = if want_domain {
                     crate::timing::timed("domain", || {
                         crate::network::detect_domain_with_active_iface(active_interface.as_deref())
@@ -734,21 +753,22 @@ impl SystemInfo {
         } else {
             None
         };
-        let domain_early_handle = (!want_net && (want_domain || want_domain_search)).then(|| {
-            std::thread::spawn(move || {
-                let domain = if want_domain {
-                    crate::timing::timed("domain", crate::network::detect_domain)
-                } else {
-                    None
-                };
-                let domain_search = if want_domain_search {
-                    crate::timing::timed("domain-search", crate::network::detect_domain_search)
-                } else {
-                    Vec::new()
-                };
-                (domain, domain_search)
-            })
-        });
+        let domain_early_handle =
+            (!need_active_iface && (want_domain || want_domain_search)).then(|| {
+                std::thread::spawn(move || {
+                    let domain = if want_domain {
+                        crate::timing::timed("domain", crate::network::detect_domain)
+                    } else {
+                        None
+                    };
+                    let domain_search = if want_domain_search {
+                        crate::timing::timed("domain-search", crate::network::detect_domain_search)
+                    } else {
+                        Vec::new()
+                    };
+                    (domain, domain_search)
+                })
+            });
         let motherboard_handle = if should_collect("motherboard") {
             Some(std::thread::spawn(move || {
                 crate::timing::timed("motherboard", crate::motherboard::detect_motherboard)
@@ -5955,5 +5975,39 @@ CPU part\t: 0xd0c
                 "chrome (200) - 12.5% CPU, 1.4 GiB".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_needs_active_interface_covers_net_and_net_io() {
+        assert!(needs_active_interface(true, false));
+        assert!(needs_active_interface(false, true));
+        assert!(needs_active_interface(true, true));
+        assert!(!needs_active_interface(false, false));
+    }
+
+    #[test]
+    fn test_collect_net_io_only_resolves_active_interface_without_enumerating_networks() {
+        let info = SystemInfo::collect(CollectOptions {
+            fields: Some(vec!["net-io".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(info.networks.is_empty());
+        assert!(info.local_ip.is_none());
+
+        if let Some(expected) = crate::network::detect_active_interface_and_local_ip().1 {
+            if crate::io::sample_net_io()
+                .iter()
+                .any(|c| c.device == expected)
+            {
+                assert_eq!(info.active_interface.as_deref(), Some(expected.as_str()));
+                assert_eq!(info.net_io.len(), 1);
+                assert!(
+                    info.net_io[0].starts_with(&format!("{expected} RX:")),
+                    "unexpected net-io line: {:?}",
+                    info.net_io
+                );
+            }
+        }
     }
 }
