@@ -335,6 +335,8 @@ pub struct SystemInfo {
     pub power_profile: Option<String>,
     /// Live GPU utilization and VRAM usage per active GPU.
     pub gpu_usage: Vec<String>,
+    /// Detected Neural Processing Units (NPUs).
+    pub npu: Vec<String>,
 }
 
 /// Builds the `CpuRefreshKind` for a run, or `None` when no selected field needs the
@@ -915,6 +917,8 @@ impl SystemInfo {
         } else {
             None
         };
+        let npu_handle = should_collect("npu")
+            .then(|| std::thread::spawn(|| crate::timing::timed("npu", crate::npu::detect_npus)));
         let packages_handle = if should_collect("packages") {
             Some(std::thread::spawn(move || {
                 crate::timing::timed("packages", crate::packages::detect_packages)
@@ -1551,6 +1555,7 @@ impl SystemInfo {
             security,
             codec,
             gpu_usage,
+            npu,
         ) = crate::timing::timed("scope", || {
             let mut wm_h = wm_handle;
             let mut dp_h = desktop_proc_handle;
@@ -1741,6 +1746,9 @@ impl SystemInfo {
                     security_handle.and_then(|h| h.join().ok().flatten()),
                     codec_handle.and_then(|h| h.join().ok().flatten()),
                     gpu_usage_handle
+                        .map(|h| h.join().unwrap_or_default())
+                        .unwrap_or_default(),
+                    npu_handle
                         .map(|h| h.join().unwrap_or_default())
                         .unwrap_or_default(),
                 )
@@ -2130,6 +2138,7 @@ impl SystemInfo {
             codec,
             power_profile,
             gpu_usage,
+            npu,
         })
     }
 }

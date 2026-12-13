@@ -89,6 +89,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`memory`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/memory/) | RAM usage, swap, and physical memory DIMM details |
 | [`motherboard`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/motherboard/) | Motherboard / system vendor and model name |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, IP addresses, DNS domain, and Wi-Fi link status |
+| [`npu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/npu/) | Neural Processing Unit detection (Linux `/sys/class/accel`, macOS IOKit ANE, Windows SetupAPI) |
 | [`packages`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/packages/) | Installed package counts (`pacman`/MSYS2, `dpkg`, `rpm`/`rpm-ostree`, `flatpak`, `snap`, `apk`, `nix`, `brew`, `macports`, `scoop`, `choco`, `winget`, `cargo`) |
 | [`power`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/power/) | Active OS power profile (Linux ACPI/EPP, macOS Low Power Mode, Windows scheme/overlay) |
 | [`security`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/security/) | OS security posture (Secure Boot, SELinux/AppArmor, LUKS/dm-crypt, SIP/FileVault, HVCI/BitLocker) |

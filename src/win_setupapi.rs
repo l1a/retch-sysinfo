@@ -67,6 +67,14 @@ pub const GUID_DEVCLASS_MOUSE: Guid = Guid {
     data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
 };
 
+/// `GUID_DEVCLASS_COMPUTEACCELERATOR` = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+pub const GUID_DEVCLASS_COMPUTEACCELERATOR: Guid = Guid {
+    data1: 0xf01a_9d53,
+    data2: 0x3ff6,
+    data3: 0x48d2,
+    data4: [0x9f, 0x97, 0xc8, 0xa7, 0x00, 0x4b, 0xe1, 0x0c],
+};
+
 /// `KSCATEGORY_VIDEO_CAMERA` device *interface* class =
 /// {e5323777-f976-4f5b-9b55-b94699c46e44}.
 ///

@@ -28,6 +28,7 @@ pub mod media;
 pub mod memory;
 pub mod motherboard;
 pub mod network;
+pub mod npu;
 pub mod packages;
 pub mod power;
 pub(crate) mod proc_tree;

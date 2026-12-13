@@ -3011,6 +3011,80 @@ pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
     out
 }
 
+/// Read the ANE core count from an IOKit `H11ANEIn` service or DeviceTree entry.
+///
+/// Apple Silicon exposes `ANEDevicePropertyNumANECores` inside the `DeviceProperties`
+/// dictionary (or directly on the registry node) and `num-cores` on DeviceTree nodes.
+unsafe fn iokit_ane_core_count(entry: IOService) -> Option<u64> {
+    if entry == MACH_PORT_NULL {
+        return None;
+    }
+    let props_raw = with_cfstring("DeviceProperties", |k| {
+        IORegistryEntryCreateCFProperty(entry, k, kCFAllocatorDefault, 0)
+    });
+    if !props_raw.is_null() {
+        let _owned_props = OwnedCF(props_raw);
+        if CFGetTypeID(props_raw) == CFDictionaryGetTypeID() {
+            if let Some(cores) =
+                cf_dict_i64(props_raw as CFDictionaryRef, "ANEDevicePropertyNumANECores")
+                    .and_then(|v| u64::try_from(v).ok())
+                    .filter(|&n| n > 0)
+            {
+                return Some(cores);
+            }
+        }
+    }
+    iokit_property_as_u64(entry, "ANEDevicePropertyNumANECores")
+        .or_else(|| iokit_property_as_u64(entry, "num-cores"))
+        .filter(|&n| n > 0)
+}
+
+/// Detect the Apple Neural Engine (`H11ANEIn`) service and optional core count via IOKit.
+///
+/// Returns `None` when neither an `H11ANEIn` service nor `IODeviceTree:/arm-io/ane` exists
+/// (e.g., Intel Macs or VMs without ANE passthrough), or `Some(cores)` with optional core count
+/// from `DeviceProperties.ANEDevicePropertyNumANECores`, `ANEDevicePropertyNumANECores`, or
+/// `num-cores`.
+pub fn get_macos_ane() -> Option<Option<u64>> {
+    // SAFETY: `IOServiceGetMatchingService` consumes a non-null dictionary from
+    // `IOServiceMatching`; every non-null `IOService` port is released via `OwnedIOObject`.
+    unsafe {
+        let matching = IOServiceMatching(c"H11ANEIn".as_ptr());
+        let mut service = if !matching.is_null() {
+            IOServiceGetMatchingService(IOKIT_MAIN_PORT, matching as CFDictionaryRef)
+        } else {
+            MACH_PORT_NULL
+        };
+        if service == MACH_PORT_NULL {
+            service =
+                IORegistryEntryFromPath(IOKIT_MAIN_PORT, c"IODeviceTree:/arm-io/ane".as_ptr());
+        }
+        if service == MACH_PORT_NULL {
+            return None;
+        }
+        let _service_guard = OwnedIOObject(service);
+
+        let mut cores = iokit_ane_core_count(service);
+        if cores.is_none() {
+            let mut parent: IOService = MACH_PORT_NULL;
+            if IORegistryEntryGetParentEntry(service, c"IOService".as_ptr(), &mut parent) == 0
+                && parent != MACH_PORT_NULL
+            {
+                let _parent_guard = OwnedIOObject(parent);
+                cores = iokit_ane_core_count(parent);
+            }
+        }
+        if cores.is_none() {
+            let dt = IORegistryEntryFromPath(IOKIT_MAIN_PORT, c"IODeviceTree:/arm-io/ane".as_ptr());
+            if dt != MACH_PORT_NULL {
+                let _dt_guard = OwnedIOObject(dt);
+                cores = iokit_ane_core_count(dt);
+            }
+        }
+        Some(cores)
+    }
+}
+
 // ─── libproc — Native Process Table & Top Sampling ───────────────────────────
 
 /// Snapshot of a single process's start time and cumulative Mach CPU ticks.
