@@ -3261,12 +3261,13 @@ pub fn sample_top_baseline(own_pid: u32) -> MacTopSample {
     MacTopSample { taken_at, procs }
 }
 
-/// Complete a `top` measurement against `baseline`, returning top `limit` `(name, pid, cpu%, mem_bytes)`.
-pub fn finish_top_sample(
+/// Complete a `top` measurement against `baseline`, returning top `limit` `(name, pid, cpu%, mem_bytes)`
+/// alongside a fresh [`MacTopSample`] capturing the current process snapshots for the next tick.
+pub fn finish_top_sample_with_next(
     baseline: &MacTopSample,
     own_pid: u32,
     limit: usize,
-) -> Vec<(String, u32, f32, u64)> {
+) -> (Vec<(String, u32, f32, u64)>, MacTopSample) {
     let t1 = std::time::Instant::now();
     let elapsed_ns = t1
         .saturating_duration_since(baseline.taken_at)
@@ -3276,6 +3277,7 @@ pub fn finish_top_sample(
     let own = own_pid as i32;
     let pids = list_pids();
     let mut candidates: Vec<(u32, f32, u64, String)> = Vec::with_capacity(pids.len());
+    let mut next_procs = std::collections::HashMap::with_capacity(pids.len());
 
     for pid in pids {
         if pid == own {
@@ -3289,6 +3291,13 @@ pub fn finish_top_sample(
             .ptinfo
             .pti_total_user
             .saturating_add(info.ptinfo.pti_total_system);
+        next_procs.insert(
+            pid,
+            MacProcSnap {
+                start_tvsec: info.pbsd.pbi_start_tvsec,
+                cpu_ticks: curr_ticks,
+            },
+        );
         let cpu = match baseline.procs.get(&pid) {
             Some(prev) if prev.start_tvsec == info.pbsd.pbi_start_tvsec => {
                 compute_macos_proc_cpu_pct(prev.cpu_ticks, curr_ticks, numer, denom, elapsed_ns)
@@ -3304,7 +3313,7 @@ pub fn finish_top_sample(
     }
 
     rank_top_candidates(&mut candidates, limit);
-    candidates
+    let entries = candidates
         .into_iter()
         .map(|(pid, cpu, mem, fallback)| {
             let name = get_proc_pidpath(pid as i32)
@@ -3313,7 +3322,14 @@ pub fn finish_top_sample(
                 .unwrap_or(fallback);
             (name, pid, cpu, mem)
         })
-        .collect()
+        .collect();
+    (
+        entries,
+        MacTopSample {
+            taken_at: t1,
+            procs: next_procs,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3601,11 +3617,21 @@ mod tests {
             "expected readable macOS processes in baseline snapshot"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let top = finish_top_sample(&base, own, 3);
+        let (top, next_base) = finish_top_sample_with_next(&base, own, 3);
         assert!(
             !top.is_empty() && top.len() <= 3,
             "unexpected top count: {top:?}"
         );
         assert!(top.iter().all(|(_, pid, _, _)| *pid != own));
+        assert!(
+            !next_base.procs.is_empty(),
+            "expected follow-up baseline processes"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (top2, _) = finish_top_sample_with_next(&next_base, own, 3);
+        assert!(
+            !top2.is_empty() && top2.len() <= 3,
+            "unexpected second top count: {top2:?}"
+        );
     }
 }

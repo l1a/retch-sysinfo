@@ -62,6 +62,108 @@ pub struct CollectOptions {
     pub temp_unit: TempUnit,
 }
 
+/// Persistent counter baselines carried across [`SystemInfo::collect_with_state`] ticks.
+///
+/// Reusing prior CPU, process, disk-I/O, and network-I/O snapshots across `--watch` ticks lets
+/// refreshes skip the ~100–205 ms baseline-sampling wait and compute rates over the full tick
+/// interval. Baselines for fields omitted from a call are cleared automatically so stale windows
+/// never linger across mode changes.
+#[derive(Default)]
+pub struct CollectState {
+    #[cfg(not(target_os = "windows"))]
+    cpu_sys: Option<(System, std::time::Instant, std::time::Duration)>,
+    #[cfg(target_os = "windows")]
+    win_cpu: Option<((u64, u64, u64), std::time::Instant, std::time::Duration)>,
+    disk_io: Option<(Vec<crate::io::IoCounters>, std::time::Instant)>,
+    net_io: Option<(Vec<crate::io::IoCounters>, std::time::Instant)>,
+    #[cfg(target_os = "macos")]
+    mac_top: Option<crate::macos_ffi::MacTopSample>,
+    #[cfg(not(target_os = "macos"))]
+    top_sys: Option<(System, std::time::Instant, sysinfo::ProcessRefreshKind)>,
+}
+
+impl std::fmt::Debug for CollectState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(not(target_os = "windows"))]
+        let has_cpu = self.cpu_sys.is_some();
+        #[cfg(target_os = "windows")]
+        let has_cpu = self.win_cpu.is_some();
+        #[cfg(target_os = "macos")]
+        let has_top = self.mac_top.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let has_top = self.top_sys.is_some();
+        f.debug_struct("CollectState")
+            .field("has_cpu", &has_cpu)
+            .field("has_disk_io", &self.disk_io.is_some())
+            .field("has_net_io", &self.net_io.is_some())
+            .field("has_top", &has_top)
+            .finish()
+    }
+}
+
+impl CollectState {
+    /// Creates an empty [`CollectState`] with no cached sampling baselines.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops all cached sampling baselines (e.g. after `--watch` pause or forced full refresh).
+    pub fn clear(&mut self) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.cpu_sys = None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win_cpu = None;
+        }
+        self.disk_io = None;
+        self.net_io = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_top = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.top_sys = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cpu_baseline(&self) -> bool {
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.cpu_sys.is_some()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win_cpu.is_some()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_disk_io_baseline(&self) -> bool {
+        self.disk_io.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_net_io_baseline(&self) -> bool {
+        self.net_io.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_top_baseline(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_top.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.top_sys.is_some()
+        }
+    }
+}
+
 /// Comprehensive system information data structure.
 ///
 /// This struct holds all the metrics collected from the system,
@@ -371,6 +473,44 @@ fn exclude_own_usage(
     (f64::from(usage) - own_pct).max(0.0) as f32
 }
 
+#[cfg(not(target_os = "windows"))]
+fn finish_unix_cpu_usage(
+    sys: &mut System,
+    t0: std::time::Instant,
+    own0: std::time::Duration,
+) -> (Option<String>, std::time::Instant, std::time::Duration) {
+    let wait = remaining_wait(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL, t0.elapsed());
+    if !wait.is_zero() {
+        crate::timing::timed("cpu-usage-wait", || std::thread::sleep(wait));
+    }
+    sys.refresh_cpu_usage();
+    let t1 = std::time::Instant::now();
+    let own1 = own_cpu_time();
+    let window = t1.saturating_duration_since(t0);
+    let own = own1.saturating_sub(own0);
+    let raw: f32 = sys.cpus().iter().map(|c| c.usage()).sum::<f32>() / sys.cpus().len() as f32;
+    // The window now overlaps retch's own probes rather than an idle sleep, so
+    // their CPU time would otherwise read as load (+1.3 points on a 32-thread
+    // machine, ~+13 on a 4-core one). `raw` still decides whether sysinfo had
+    // a reading at all: an idle system may legitimately adjust to 0.0%.
+    let usage = exclude_own_usage(raw, own, window, sys.cpus().len());
+    let avg = System::load_average().ok();
+    let load_str = avg
+        .as_ref()
+        .map(|a| format!("{:.2}, {:.2}, {:.2}", a.one, a.five, a.fifteen));
+    let formatted = if raw > 0.0 {
+        match load_str {
+            Some(s) => Some(format!("{:.1}% (load: {})", usage, s)),
+            None => Some(format!("{:.1}%", usage)),
+        }
+    } else if avg.as_ref().is_some_and(|a| a.one > 0.0) {
+        load_str.map(|s| format!("load: {}", s))
+    } else {
+        None
+    };
+    (formatted, t1, own1)
+}
+
 /// CPU time used so far by this process (all threads) plus its children that have been
 /// waited for — the `curl` and other helpers the probes run.
 #[cfg(not(target_os = "windows"))]
@@ -506,6 +646,25 @@ impl SystemInfo {
     /// This method aggregates data from the operating system, hardware,
     /// and current user environment into a `SystemInfo` struct.
     pub fn collect(opts: CollectOptions) -> anyhow::Result<Self> {
+        Self::collect_inner(opts, None)
+    }
+
+    /// Collects system information while reusing and updating counter baselines in `state`.
+    ///
+    /// On repeated ticks (such as `--watch`), CPU, process, disk-I/O, and network-I/O
+    /// baselines carried forward from the previous tick avoid sleeping for a fresh baseline
+    /// window and yield true full-interval rates.
+    pub fn collect_with_state(
+        opts: CollectOptions,
+        state: &mut CollectState,
+    ) -> anyhow::Result<Self> {
+        Self::collect_inner(opts, Some(state))
+    }
+
+    fn collect_inner(
+        opts: CollectOptions,
+        mut state: Option<&mut CollectState>,
+    ) -> anyhow::Result<Self> {
         crate::timing::start_with(opts.timing);
         let should_collect = |field_name: &str| -> bool {
             match &opts.fields {
@@ -577,38 +736,61 @@ impl SystemInfo {
         // Windows: sample cumulative CPU times only when `cpu-usage` is requested so short and
         // default runs skip Job Object creation and Win32 accounting overhead.
         #[cfg(target_os = "windows")]
-        let cpu_sample0 = if want_cpu_usage {
-            win_cpu::sample()
+        let prev_win_cpu = if want_cpu_usage {
+            state.as_deref_mut().and_then(|s| s.win_cpu.take())
         } else {
+            if let Some(st) = state.as_deref_mut() {
+                st.win_cpu = None;
+            }
             None
         };
         #[cfg(target_os = "windows")]
-        let cpu_t0 = std::time::Instant::now();
-        #[cfg(target_os = "windows")]
-        let cpu_usage_own0 = if want_cpu_usage {
-            own_cpu_time()
+        let (cpu_sample0, cpu_t0, cpu_usage_own0) = if let Some((s0, t0, own0)) = prev_win_cpu {
+            (Some(s0), t0, own0)
+        } else if want_cpu_usage {
+            (win_cpu::sample(), std::time::Instant::now(), own_cpu_time())
         } else {
-            std::time::Duration::ZERO
+            (None, std::time::Instant::now(), std::time::Duration::ZERO)
         };
 
         // Disk/network I/O are rates, and the kernel only exposes cumulative counters, so
         // they need two samples and an interval. Take the first here — before the
-        // concurrent probes — and diff it after them, making the collection window the
-        // sampling window. That is the v0.3.49 `cpu-usage` approach, and it is why these
-        // fields cost no wall-clock in a normal run where fastfetch spends a full second.
+        // concurrent probes — unless a previous `--watch` tick already supplied one, and diff
+        // it after them.
         let want_disk_io = should_collect("disk-io") || should_collect("disk io");
         let want_net_io = should_collect("net-io") || should_collect("net io");
-        let disk_io_sample0 = if want_disk_io {
-            crate::io::sample_disk_io()
+        let prev_disk_io = if want_disk_io {
+            state.as_deref_mut().and_then(|s| s.disk_io.take())
         } else {
-            Vec::new()
+            if let Some(st) = state.as_deref_mut() {
+                st.disk_io = None;
+            }
+            None
         };
-        let net_io_sample0 = if want_net_io {
-            crate::io::sample_net_io()
+        let prev_net_io = if want_net_io {
+            state.as_deref_mut().and_then(|s| s.net_io.take())
         } else {
-            Vec::new()
+            if let Some(st) = state.as_deref_mut() {
+                st.net_io = None;
+            }
+            None
         };
-        let io_t0 = std::time::Instant::now();
+        let disk_io_0 = if want_disk_io {
+            Some(
+                prev_disk_io
+                    .unwrap_or_else(|| (crate::io::sample_disk_io(), std::time::Instant::now())),
+            )
+        } else {
+            None
+        };
+        let net_io_0 = if want_net_io {
+            Some(
+                prev_net_io
+                    .unwrap_or_else(|| (crate::io::sample_net_io(), std::time::Instant::now())),
+            )
+        } else {
+            None
+        };
 
         // Start network-bound HTTP probes first so DNS/TCP handshakes overlap local setup.
         let weather_location = opts.weather_location.clone();
@@ -635,7 +817,20 @@ impl SystemInfo {
         // C3 exit latency is 350 us) overlaps `sys-init`, `os`, `disk` and the rest instead
         // of following them (v0.20.5). Only the probes that borrow `sys` wait for the
         // scope further down. All are joined there.
-        let sys_needs_cpus = cpu_refresh_kind(want_cpu_freq, want_cpu_usage).is_some();
+        #[cfg(not(target_os = "windows"))]
+        let prev_cpu = if want_cpu_usage {
+            state.as_deref_mut().and_then(|s| s.cpu_sys.take())
+        } else {
+            if let Some(st) = state.as_deref_mut() {
+                st.cpu_sys = None;
+            }
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let sys_want_cpu_usage = want_cpu_usage && prev_cpu.is_none();
+        #[cfg(target_os = "windows")]
+        let sys_want_cpu_usage = want_cpu_usage;
+        let sys_needs_cpus = cpu_refresh_kind(want_cpu_freq, sys_want_cpu_usage).is_some();
         // The `cpu` name/topology probe when `sys` will not load the CPU list anyway:
         // - Linux parses `/proc/cpuinfo` in a single read (also extracting `physical`), falling
         //   back to `sysinfo` only for ARM implementer/part names or malformed files.
@@ -947,7 +1142,35 @@ impl SystemInfo {
         // Take the baseline process CPU sample concurrently before `scope` so `--long` and
         // `--full` pay zero extra sleep wait; isolated `--fields top` tops up to
         // `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (~200 ms) later.
-        let top_init_handle = want_top.then(|| {
+        #[cfg(target_os = "macos")]
+        let prev_mac_top = if want_top {
+            state.as_deref_mut().and_then(|s| s.mac_top.take())
+        } else {
+            if let Some(st) = state.as_deref_mut() {
+                st.mac_top = None;
+            }
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let prev_top = if want_top {
+            state.as_deref_mut().and_then(|s| s.top_sys.take())
+        } else {
+            if let Some(st) = state.as_deref_mut() {
+                st.top_sys = None;
+            }
+            None
+        };
+        let need_top_init = {
+            #[cfg(target_os = "macos")]
+            {
+                want_top && prev_mac_top.is_none()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                want_top && prev_top.is_none()
+            }
+        };
+        let top_init_handle = need_top_init.then(|| {
             std::thread::spawn(|| {
                 crate::timing::timed("top-init", || {
                     #[cfg(target_os = "macos")]
@@ -1127,7 +1350,7 @@ impl SystemInfo {
         let mut refresh_kind = sysinfo::RefreshKind::nothing();
         // `cpu-cache` is deliberately absent: `detect_cpu_cache()` reads its own source
         // and never touches `sys`, so it never needed the CPU list.
-        let sys_has_cpus = match cpu_refresh_kind(want_cpu_freq, want_cpu_usage) {
+        let sys_has_cpus = match cpu_refresh_kind(want_cpu_freq, sys_want_cpu_usage) {
             Some(cpu_kind) => {
                 refresh_kind = refresh_kind.with_cpu(cpu_kind);
                 true
@@ -1158,7 +1381,7 @@ impl SystemInfo {
         // retch's own CPU time at the same moment, so its share of the window can be taken
         // back out of the reading (see `exclude_own_usage`).
         #[cfg(not(target_os = "windows"))]
-        let cpu_usage_own0 = if want_cpu_usage {
+        let cpu_usage_own0 = if sys_want_cpu_usage {
             own_cpu_time()
         } else {
             std::time::Duration::ZERO
@@ -1573,32 +1796,19 @@ impl SystemInfo {
         let cpu_usage = if want_cpu_usage {
             #[cfg(not(target_os = "windows"))]
             {
-                let wait =
-                    remaining_wait(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL, cpu_usage_t0.elapsed());
-                crate::timing::timed("cpu-usage-wait", || std::thread::sleep(wait));
-                sys.refresh_cpu_usage();
-                let window = cpu_usage_t0.elapsed();
-                let own = own_cpu_time().saturating_sub(cpu_usage_own0);
-                let raw: f32 =
-                    sys.cpus().iter().map(|c| c.usage()).sum::<f32>() / sys.cpus().len() as f32;
-                // The window now overlaps retch's own probes rather than an idle sleep, so
-                // their CPU time would otherwise read as load (+1.3 points on a 32-thread
-                // machine, ~+13 on a 4-core one). `raw` still decides whether sysinfo had
-                // a reading at all: an idle system may legitimately adjust to 0.0%.
-                let usage = exclude_own_usage(raw, own, window, sys.cpus().len());
-                let avg = System::load_average().ok();
-                let load_str = avg
-                    .as_ref()
-                    .map(|a| format!("{:.2}, {:.2}, {:.2}", a.one, a.five, a.fifteen));
-                if raw > 0.0 {
-                    match load_str {
-                        Some(s) => Some(format!("{:.1}% (load: {})", usage, s)),
-                        None => Some(format!("{:.1}%", usage)),
+                if let Some((mut cpu_sys, t0, own0)) = prev_cpu {
+                    let (formatted, t1, own1) = finish_unix_cpu_usage(&mut cpu_sys, t0, own0);
+                    if let Some(st) = state.as_deref_mut() {
+                        st.cpu_sys = Some((cpu_sys, t1, own1));
                     }
-                } else if avg.as_ref().is_some_and(|a| a.one > 0.0) {
-                    load_str.map(|s| format!("load: {}", s))
+                    formatted
                 } else {
-                    None
+                    let (formatted, t1, own1) =
+                        finish_unix_cpu_usage(&mut sys, cpu_usage_t0, cpu_usage_own0);
+                    if let Some(st) = state.as_deref_mut() {
+                        st.cpu_sys = Some((sys, t1, own1));
+                    }
+                    formatted
                 }
             }
             #[cfg(target_os = "windows")]
@@ -1613,8 +1823,10 @@ impl SystemInfo {
                 }
                 match (cpu_sample0, win_cpu::sample()) {
                     (Some(s0), Some(s1)) => {
-                        let window = cpu_t0.elapsed();
-                        let own = own_cpu_time().saturating_sub(cpu_usage_own0);
+                        let t1 = std::time::Instant::now();
+                        let own1 = own_cpu_time();
+                        let window = t1.saturating_duration_since(cpu_t0);
+                        let own = own1.saturating_sub(cpu_usage_own0);
                         let raw = win_cpu::usage_percent(s0, s1);
                         let logical_cpus = if cpu_cores > 0 {
                             cpu_cores
@@ -1624,6 +1836,9 @@ impl SystemInfo {
                                 .unwrap_or(1)
                         };
                         let usage = exclude_own_usage(raw, own, window, logical_cpus);
+                        if let Some(st) = state.as_deref_mut() {
+                            st.win_cpu = Some((s1, t1, own1));
+                        }
                         if raw > 0.0 {
                             Some(format!("{:.1}%", usage))
                         } else {
@@ -1641,36 +1856,48 @@ impl SystemInfo {
         // block may still wait out the rest of sysinfo's minimum refresh interval, and taking
         // the second sample afterwards folds any such wait into the window instead of paying
         // for it twice. The floor below therefore only ever fires for a request so small that
-        // neither the concurrent scope nor a CPU wait filled it.
-        let (disk_io, net_io) = if want_disk_io || want_net_io {
+        // neither the concurrent scope nor a prior `--watch` tick filled it.
+        let (disk_io, net_io) = if disk_io_0.is_some() || net_io_0.is_some() {
             let floor = std::time::Duration::from_millis(100);
-            let elapsed = io_t0.elapsed();
-            if elapsed < floor {
-                std::thread::sleep(floor - elapsed);
+            let min_elapsed = [
+                disk_io_0.as_ref().map(|(_, t)| t.elapsed()),
+                net_io_0.as_ref().map(|(_, t)| t.elapsed()),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(floor);
+            if min_elapsed < floor {
+                std::thread::sleep(floor - min_elapsed);
             }
-            let elapsed_secs = io_t0.elapsed().as_secs_f64();
-            let disk_io = if want_disk_io {
-                crate::io::compute_rates(
-                    &disk_io_sample0,
-                    &crate::io::sample_disk_io(),
-                    elapsed_secs,
-                )
-                .iter()
-                .map(|r| crate::io::format_io_line(r, "R", "W"))
-                .collect()
+            let disk_io = if let Some((before, t0)) = disk_io_0 {
+                let after = crate::io::sample_disk_io();
+                let t1 = std::time::Instant::now();
+                let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
+                let lines = crate::io::compute_rates(&before, &after, elapsed_secs)
+                    .iter()
+                    .map(|r| crate::io::format_io_line(r, "R", "W"))
+                    .collect();
+                if let Some(st) = state.as_deref_mut() {
+                    st.disk_io = Some((after, t1));
+                }
+                lines
             } else {
                 Vec::new()
             };
-            let net_io = if want_net_io {
-                let rates = crate::io::compute_rates(
-                    &net_io_sample0,
-                    &crate::io::sample_net_io(),
-                    elapsed_secs,
-                );
-                crate::io::select_net_rates(rates, active_interface.as_deref())
+            let net_io = if let Some((before, t0)) = net_io_0 {
+                let after = crate::io::sample_net_io();
+                let t1 = std::time::Instant::now();
+                let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
+                let rates = crate::io::compute_rates(&before, &after, elapsed_secs);
+                let lines = crate::io::select_net_rates(rates, active_interface.as_deref())
                     .iter()
                     .map(|r| crate::io::format_io_line(r, "RX", "TX"))
-                    .collect()
+                    .collect();
+                if let Some(st) = state.as_deref_mut() {
+                    st.net_io = Some((after, t1));
+                }
+                lines
             } else {
                 Vec::new()
             };
@@ -1679,12 +1906,14 @@ impl SystemInfo {
             (Vec::new(), Vec::new())
         };
 
-        let top = if let Some(handle) = top_init_handle {
-            crate::timing::timed("top", || {
-                #[cfg(target_os = "macos")]
-                {
-                    let Ok(sample) = handle.join() else {
-                        return Vec::new();
+        let top = if want_top {
+            #[cfg(target_os = "macos")]
+            {
+                let (lines, next_sample) = crate::timing::timed("top", || {
+                    let Some(sample) =
+                        prev_mac_top.or_else(|| top_init_handle.and_then(|h| h.join().ok()))
+                    else {
+                        return (Vec::new(), None);
                     };
                     let wait = remaining_wait(
                         sysinfo::MINIMUM_CPU_UPDATE_INTERVAL,
@@ -1693,18 +1922,31 @@ impl SystemInfo {
                     if !wait.is_zero() {
                         std::thread::sleep(wait);
                     }
-                    let entries =
-                        crate::macos_ffi::finish_top_sample(&sample, std::process::id(), 3);
-                    format_top_processes(&entries, 3)
+                    let (entries, next_sample) = crate::macos_ffi::finish_top_sample_with_next(
+                        &sample,
+                        std::process::id(),
+                        3,
+                    );
+                    (format_top_processes(&entries, 3), Some(next_sample))
+                });
+                if let (Some(st), Some(next_sample)) = (state, next_sample) {
+                    st.mac_top = Some(next_sample);
                 }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let (sys_opt, t0, rk) = match handle.join() {
-                        Ok(v) => v,
-                        Err(_) => return Vec::new(),
-                    };
+                lines
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (lines, next_state) = crate::timing::timed("top", || {
+                    let (sys_opt, t0, rk) = prev_top
+                        .map(|(s, t, r)| (Some(s), t, r))
+                        .or_else(|| top_init_handle.and_then(|h| h.join().ok()))
+                        .unwrap_or((
+                            None,
+                            std::time::Instant::now(),
+                            sysinfo::ProcessRefreshKind::nothing(),
+                        ));
                     let Some(mut top_sys) = sys_opt else {
-                        return Vec::new();
+                        return (Vec::new(), None);
                     };
                     let floor =
                         sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(5);
@@ -1713,6 +1955,7 @@ impl SystemInfo {
                         std::thread::sleep(floor - elapsed);
                     }
                     top_sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, rk);
+                    let t1 = std::time::Instant::now();
                     let own_pid = std::process::id();
                     let entries: Vec<(String, u32, f32, u64)> = top_sys
                         .processes()
@@ -1731,9 +1974,13 @@ impl SystemInfo {
                             Some((name, raw_pid, cpu, mem))
                         })
                         .collect();
-                    format_top_processes(&entries, 3)
+                    (format_top_processes(&entries, 3), Some((top_sys, t1, rk)))
+                });
+                if let (Some(st), Some(next_state)) = (state, next_state) {
+                    st.top_sys = Some(next_state);
                 }
-            })
+                lines
+            }
         } else {
             Vec::new()
         };
@@ -6059,5 +6306,91 @@ CPU part\t: 0xd0c
         if cfg!(target_os = "macos") {
             assert!(info.wm.is_some(), "expected macOS wm");
         }
+    }
+
+    #[test]
+    fn collect_with_state_reuses_baselines_for_fast_second_tick() {
+        let opts = || CollectOptions {
+            fields: Some(vec![
+                "cpu-usage".into(),
+                "disk-io".into(),
+                "net-io".into(),
+                "top".into(),
+            ]),
+            ..Default::default()
+        };
+        let mut state = CollectState::new();
+        let _first = SystemInfo::collect_with_state(opts(), &mut state).unwrap();
+        assert!(state.has_cpu_baseline());
+        assert!(state.has_disk_io_baseline());
+        assert!(state.has_net_io_baseline());
+        assert!(state.has_top_baseline());
+
+        std::thread::sleep(
+            sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(25),
+        );
+        let t0 = std::time::Instant::now();
+        let second = SystemInfo::collect_with_state(opts(), &mut state).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL,
+            "second tick with reused CollectState slept for baseline ({elapsed:?})"
+        );
+        assert!(
+            !second.top.is_empty(),
+            "expected non-empty top list on reused state"
+        );
+    }
+
+    #[test]
+    fn collect_with_state_clears_unrequested_baselines() {
+        let mut state = CollectState::new();
+        let _ = SystemInfo::collect_with_state(
+            CollectOptions {
+                fields: Some(vec![
+                    "cpu-usage".into(),
+                    "disk-io".into(),
+                    "net-io".into(),
+                    "top".into(),
+                ]),
+                ..Default::default()
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.has_cpu_baseline());
+        assert!(state.has_disk_io_baseline());
+        assert!(state.has_net_io_baseline());
+        assert!(state.has_top_baseline());
+
+        let _ = SystemInfo::collect_with_state(
+            CollectOptions {
+                fields: Some(vec!["os".into()]),
+                ..Default::default()
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(!state.has_cpu_baseline());
+        assert!(!state.has_disk_io_baseline());
+        assert!(!state.has_net_io_baseline());
+        assert!(!state.has_top_baseline());
+
+        // `clear()` resets all baselines explicitly.
+        let _ = SystemInfo::collect_with_state(
+            CollectOptions {
+                fields: Some(vec!["cpu-usage".into(), "top".into()]),
+                ..Default::default()
+            },
+            &mut state,
+        )
+        .unwrap();
+        assert!(state.has_cpu_baseline());
+        assert!(state.has_top_baseline());
+        state.clear();
+        assert!(!state.has_cpu_baseline());
+        assert!(!state.has_disk_io_baseline());
+        assert!(!state.has_net_io_baseline());
+        assert!(!state.has_top_baseline());
     }
 }
