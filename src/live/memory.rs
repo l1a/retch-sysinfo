@@ -295,7 +295,7 @@ SReclaimable:     50 kB
         assert!(parse_zram_mm_stat("zram2", "bad data\n").is_none());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn live_memory_sample_is_sane() {
         let mut collector = MemoryCollector::new();

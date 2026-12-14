@@ -37,10 +37,55 @@ pub struct GpuUsageEntry {
     pub name: Option<String>,
     /// Core GPU utilization percentage (`0..=100`), if reported by the OS/driver.
     pub util_pct: Option<u32>,
+    /// Renderer/3D engine utilization percentage (`0..=100`), when reported separately (e.g. macOS).
+    pub renderer_util_pct: Option<u32>,
+    /// Tiler engine utilization percentage (`0..=100`), when reported separately (e.g. macOS).
+    pub tiler_util_pct: Option<u32>,
     /// Used video memory in bytes, if reported.
     pub vram_used_bytes: Option<u64>,
     /// Total dedicated or budgeted video memory in bytes, if reported.
     pub vram_total_bytes: Option<u64>,
+}
+
+/// Parsed utilization fields from an AMD SMU v14 `struct gpu_metrics_v3_0` binary table.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AmdGpuMetricsV3 {
+    /// Time-filtered GFX engine busy percentage (`0..=100`).
+    pub average_gfx_activity: Option<u32>,
+    /// Time-filtered VCN (video encode/decode) busy percentage (`0..=100`).
+    pub average_vcn_activity: Option<u32>,
+    /// Time-filtered IPU/NPU per-column busy percentages (`0..=100`).
+    pub average_ipu_activity: Vec<u32>,
+}
+
+/// Parses utilization fields from a raw AMD `gpu_metrics` v3.0+ binary blob without `unsafe`.
+///
+/// Validates `format_revision == 3` and table size `>= 62` bytes (covering `average_gfx_activity`,
+/// `average_vcn_activity`, and all 8 `average_ipu_activity` `u16` entries) and discards `0xFFFF`
+/// or `> 100` sentinel values.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_amdgpu_metrics_v3(bytes: &[u8]) -> Option<AmdGpuMetricsV3> {
+    if bytes.len() < 62 {
+        return None;
+    }
+    let structure_size = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let format_revision = bytes[2];
+    if format_revision != 3 || usize::from(structure_size) < 62 {
+        return None;
+    }
+    let read_pct = |offset: usize| -> Option<u32> {
+        let raw = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        (raw <= 100).then_some(u32::from(raw))
+    };
+    let average_gfx_activity = read_pct(42);
+    let average_vcn_activity = read_pct(44);
+    let average_ipu_activity = (0..8).filter_map(|i| read_pct(46 + i * 2)).collect();
+    Some(AmdGpuMetricsV3 {
+        average_gfx_activity,
+        average_vcn_activity,
+        average_ipu_activity,
+    })
 }
 
 /// Formats a byte count cleanly in `GiB` (1 decimal) or `MiB` (whole integer).
@@ -282,6 +327,7 @@ pub(crate) mod nvml {
             util_pct,
             vram_used_bytes,
             vram_total_bytes,
+            ..GpuUsageEntry::default()
         })
     }
 }
@@ -313,6 +359,7 @@ mod linux_gpu_usage {
             util_pct,
             vram_used_bytes: vram_used,
             vram_total_bytes: vram_total,
+            ..GpuUsageEntry::default()
         })
     }
 
@@ -499,6 +546,7 @@ mod tests {
             util_pct: Some(23),
             vram_used_bytes: Some(2_400_000_000),
             vram_total_bytes: Some(8 * 1024 * 1024 * 1024),
+            ..GpuUsageEntry::default()
         };
         assert_eq!(
             format_gpu_usage_entry(&single_amd, false).as_deref(),
@@ -514,6 +562,7 @@ mod tests {
             util_pct: Some(14),
             vram_used_bytes: Some(512 * 1024 * 1024),
             vram_total_bytes: None,
+            ..GpuUsageEntry::default()
         };
         assert_eq!(
             format_gpu_usage_entry(&apple_unified, false).as_deref(),
@@ -525,6 +574,7 @@ mod tests {
             util_pct: Some(12),
             vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
             vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            ..GpuUsageEntry::default()
         };
         assert_eq!(
             format_gpu_usage_entry(&win_nvml, false).as_deref(),
@@ -550,5 +600,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn parse_amdgpu_metrics_v3_validates_header_and_filters_sentinels() {
+        let mut blob = vec![0u8; 264];
+        blob[0..2].copy_from_slice(&264u16.to_le_bytes());
+        blob[2] = 3; // format_revision = 3
+        blob[3] = 0; // content_revision = 0
+        blob[42..44].copy_from_slice(&17u16.to_le_bytes());
+        blob[44..46].copy_from_slice(&42u16.to_le_bytes());
+        for (i, val) in [10u16, 25, 0, 50, 0xFFFF, 101, 5, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let off = 46 + i * 2;
+            blob[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        let parsed = parse_amdgpu_metrics_v3(&blob).expect("valid v3.0 blob");
+        assert_eq!(parsed.average_gfx_activity, Some(17));
+        assert_eq!(parsed.average_vcn_activity, Some(42));
+        assert_eq!(parsed.average_ipu_activity, vec![10, 25, 0, 50, 5, 0]);
+
+        // Rejects short buffers and non-v3 format revisions.
+        assert_eq!(parse_amdgpu_metrics_v3(&blob[..61]), None);
+        let mut v2 = blob.clone();
+        v2[2] = 2;
+        assert_eq!(parse_amdgpu_metrics_v3(&v2), None);
+        let mut bad_hdr = blob;
+        bad_hdr[0..2].copy_from_slice(&40u16.to_le_bytes());
+        assert_eq!(parse_amdgpu_metrics_v3(&bad_hdr), None);
     }
 }

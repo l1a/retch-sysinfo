@@ -147,6 +147,7 @@ pub(crate) fn classify_sensor(chip: &str, label: &str) -> SensorCategory {
         .iter()
         .any(|k| chip_l.contains(k))
         || label_l.contains("nvme")
+        || label_l.contains("nand")
     {
         return SensorCategory::Storage;
     }
@@ -654,6 +655,15 @@ mod tests {
         assert_eq!(
             classify_sensor("", "NVMe Composite"),
             SensorCategory::Storage
+        );
+        assert_eq!(
+            classify_sensor("", "NAND CH0 temp"),
+            SensorCategory::Storage
+        );
+        assert_eq!(classify_sensor("", "PMU tdie10"), SensorCategory::Cpu);
+        assert_eq!(
+            classify_sensor("", "gas gauge battery"),
+            SensorCategory::Battery
         );
     }
 

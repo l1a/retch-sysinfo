@@ -7,6 +7,46 @@
 //! `suspended: true` without touching `hwmon`, DRM performance sysfs files, or NVML.
 
 use serde::Serialize;
+#[cfg(any(target_os = "linux", test))]
+use std::collections::HashMap;
+
+/// Functional class of a hardware GPU engine queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[non_exhaustive]
+pub enum GpuEngineKind {
+    /// Graphics / 3D rendering engine (`gfx`, `rcs`, `render`, macOS `Renderer`).
+    Graphics,
+    /// General-purpose compute engine (`compute`, `ccs`).
+    Compute,
+    /// DMA / blit / copy engine (`dma`, `sdma`, `bcs`, `copy`).
+    Copy,
+    /// Hardware video decode engine (`dec`, `vcn_dec`, NVML decoder).
+    VideoDecode,
+    /// Hardware video encode engine (`enc`, `vcn_enc`, NVML encoder).
+    VideoEncode,
+    /// Combined hardware video codec engine (`vcn`, `vcs`, `video`).
+    Video,
+    /// Video post-processing / enhancement engine (`vecs`, `video-enhance`, `vpe`).
+    VideoEnhance,
+    /// Hardware JPEG codec engine (`jpeg`, `vcn_jpeg`).
+    Jpeg,
+    /// Tile-based deferred rendering tiler stage (macOS `Tiler`).
+    Tiler,
+    /// Unrecognized vendor-specific engine queue.
+    Other,
+}
+
+/// Live utilization sample for a single hardware GPU engine.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct GpuEngineSnapshot {
+    /// Short display label for the engine (for example `"GFX"`, `"Compute"`, or `"Media"`).
+    pub name: String,
+    /// Functional engine class.
+    pub kind: GpuEngineKind,
+    /// Engine utilization percentage (`0.0..=100.0`).
+    pub util_pct: f32,
+}
 
 /// Live metrics for one GPU adapter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -40,6 +80,8 @@ pub struct GpuLiveSnapshot {
     pub mem_clock_mhz: Option<u32>,
     /// Current fan speed in RPM (never populated from percentage-only APIs).
     pub fan_rpm: Option<u32>,
+    /// Per-engine utilization breakdown when exposed by the OS or driver.
+    pub engines: Vec<GpuEngineSnapshot>,
 }
 
 /// Computes VRAM occupancy percentage (`0..=100`) from used and total byte counts.
@@ -113,6 +155,339 @@ fn suspended_snapshot(card_id: String, name: String, vendor: Option<String>) -> 
     }
 }
 
+/// Per-client cumulative DRM engine busy times and optional queue capacities.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DrmClientEngines {
+    engines: HashMap<String, u64>,
+    capacities: HashMap<String, u32>,
+}
+
+/// Parsed DRM `fdinfo` metadata and per-engine busy counters for one GPU client file descriptor.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DrmFdinfoGpu {
+    client_id: Option<String>,
+    pdev: Option<String>,
+    driver: Option<String>,
+    data: DrmClientEngines,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_engine_duration_ns(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_ascii_whitespace();
+    let num: u64 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        Some("ns") => Some(num),
+        Some("us") => num.checked_mul(1_000),
+        Some("ms") => num.checked_mul(1_000_000),
+        _ => None,
+    }
+}
+
+/// Classifies a Linux DRM `fdinfo` engine name into a canonical [`GpuEngineKind`] and label.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_drm_engine(raw: &str) -> (GpuEngineKind, String) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    match base {
+        "gfx" | "rcs" | "render" => (GpuEngineKind::Graphics, "GFX".to_string()),
+        "compute" | "ccs" => (GpuEngineKind::Compute, "Compute".to_string()),
+        "dma" | "sdma" | "bcs" | "copy" => (GpuEngineKind::Copy, "Copy".to_string()),
+        "dec" | "vcn_dec" | "uvd_dec" | "dec_" => {
+            (GpuEngineKind::VideoDecode, "Decode".to_string())
+        }
+        "enc" | "vcn_enc" | "vce" | "uvd_enc" | "enc_" => {
+            (GpuEngineKind::VideoEncode, "Encode".to_string())
+        }
+        "vcn" | "vcs" | "video" | "uvd" => (GpuEngineKind::Video, "Media".to_string()),
+        "video-enhance" | "video_enhance" | "vecs" | "vpe" => {
+            (GpuEngineKind::VideoEnhance, "VPE".to_string())
+        }
+        "jpeg" | "vcn_jpeg" => (GpuEngineKind::Jpeg, "JPEG".to_string()),
+        _ => (GpuEngineKind::Other, trimmed.to_string()),
+    }
+}
+
+/// Parses GPU engine counters (`drm-engine-*`, excluding `npu`) from a Linux DRM `fdinfo` file.
+#[cfg(any(target_os = "linux", test))]
+fn parse_drm_fdinfo_gpu_engines(content: &str) -> Option<DrmFdinfoGpu> {
+    let mut out = DrmFdinfoGpu::default();
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "drm-driver" => out.driver = Some(val.to_string()),
+            "drm-client-id" => out.client_id = Some(val.to_string()),
+            "drm-pdev" => out.pdev = Some(val.to_ascii_lowercase()),
+            _ if key.starts_with("drm-engine-capacity-") => {
+                let engine = &key["drm-engine-capacity-".len()..];
+                if !engine.is_empty() && !engine.eq_ignore_ascii_case("npu") {
+                    if let Ok(cap) = val.parse::<u32>() {
+                        if cap >= 1 {
+                            out.data.capacities.insert(engine.to_string(), cap);
+                        }
+                    }
+                }
+            }
+            _ if key.starts_with("drm-engine-") => {
+                let engine = &key["drm-engine-".len()..];
+                if !engine.is_empty() && !engine.eq_ignore_ascii_case("npu") {
+                    if let Some(ns) = parse_engine_duration_ns(val) {
+                        out.data.engines.insert(engine.to_string(), ns);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!out.data.engines.is_empty()).then_some(out)
+}
+
+/// Computes per-engine utilization percentages across clients present in both snapshots.
+#[cfg(any(target_os = "linux", test))]
+fn compute_drm_engine_deltas(
+    prev_clients: &HashMap<String, DrmClientEngines>,
+    curr_clients: &HashMap<String, DrmClientEngines>,
+    elapsed_secs: f64,
+) -> Vec<GpuEngineSnapshot> {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return Vec::new();
+    }
+    let mut totals: HashMap<(GpuEngineKind, String), (u64, u32)> = HashMap::new();
+    for (client_key, curr) in curr_clients {
+        let Some(prev) = prev_clients.get(client_key) else {
+            continue;
+        };
+        for (raw_name, &curr_ns) in &curr.engines {
+            let Some(&prev_ns) = prev.engines.get(raw_name) else {
+                continue;
+            };
+            let delta_ns = curr_ns.saturating_sub(prev_ns);
+            let cap = curr
+                .capacities
+                .get(raw_name)
+                .copied()
+                .or_else(|| prev.capacities.get(raw_name).copied())
+                .unwrap_or(1)
+                .max(1);
+            let key = classify_drm_engine(raw_name);
+            totals
+                .entry(key)
+                .and_modify(|(sum, max_cap)| {
+                    *sum = sum.saturating_add(delta_ns);
+                    *max_cap = (*max_cap).max(cap);
+                })
+                .or_insert((delta_ns, cap));
+        }
+    }
+
+    let elapsed_ns = elapsed_secs * 1_000_000_000.0;
+    let mut out: Vec<GpuEngineSnapshot> = totals
+        .into_iter()
+        .map(|((kind, name), (delta_ns, cap))| {
+            let util_pct = ((delta_ns as f64 / (elapsed_ns * f64::from(cap))) * 100.0)
+                .clamp(0.0, 100.0) as f32;
+            GpuEngineSnapshot {
+                name,
+                kind,
+                util_pct,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Merges DRM `fdinfo` engine deltas with hardware sysfs / `gpu_metrics` busy percentages.
+#[cfg(any(target_os = "linux", test))]
+fn merge_linux_gpu_engines(
+    mut engines: Vec<GpuEngineSnapshot>,
+    gfx_busy_pct: Option<u32>,
+    vcn_busy_pct: Option<u32>,
+    jpeg_busy_pct: Option<u32>,
+) -> Vec<GpuEngineSnapshot> {
+    if let Some(g) = gfx_busy_pct.filter(|&v| v <= 100) {
+        if let Some(existing) = engines
+            .iter_mut()
+            .find(|e| e.kind == GpuEngineKind::Graphics)
+        {
+            if existing.util_pct == 0.0 && g > 0 {
+                existing.util_pct = g as f32;
+            }
+        } else {
+            engines.push(GpuEngineSnapshot {
+                name: "GFX".to_string(),
+                kind: GpuEngineKind::Graphics,
+                util_pct: g as f32,
+            });
+        }
+    }
+    if let Some(v) = vcn_busy_pct.filter(|&v| v <= 100) {
+        let has_split_codec = engines.iter().any(|e| {
+            matches!(
+                e.kind,
+                GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode
+            )
+        });
+        if let Some(existing) = engines.iter_mut().find(|e| e.kind == GpuEngineKind::Video) {
+            if existing.util_pct < v as f32 {
+                existing.util_pct = v as f32;
+            }
+        } else if !has_split_codec {
+            engines.push(GpuEngineSnapshot {
+                name: "Media".to_string(),
+                kind: GpuEngineKind::Video,
+                util_pct: v as f32,
+            });
+        }
+    }
+    if let Some(j) = jpeg_busy_pct.filter(|&v| v <= 100) {
+        if !engines.iter().any(|e| e.kind == GpuEngineKind::Jpeg) {
+            engines.push(GpuEngineSnapshot {
+                name: "JPEG".to_string(),
+                kind: GpuEngineKind::Jpeg,
+                util_pct: j as f32,
+            });
+        }
+    }
+    engines.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    engines
+}
+
+/// Builds sorted NVML per-engine samples from core, encoder, and decoder percentages.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn build_nvml_gpu_engines(
+    util_pct: Option<u32>,
+    enc_pct: Option<u32>,
+    dec_pct: Option<u32>,
+) -> Vec<GpuEngineSnapshot> {
+    let mut out = Vec::new();
+    if let Some(v) = util_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "GFX".to_string(),
+            kind: GpuEngineKind::Graphics,
+            util_pct: v as f32,
+        });
+    }
+    if let Some(v) = dec_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "Decode".to_string(),
+            kind: GpuEngineKind::VideoDecode,
+            util_pct: v as f32,
+        });
+    }
+    if let Some(v) = enc_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "Encode".to_string(),
+            kind: GpuEngineKind::VideoEncode,
+            util_pct: v as f32,
+        });
+    }
+    out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Builds sorted macOS `IOAccelerator` per-engine samples from Renderer and Tiler percentages.
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_gpu_engines(
+    renderer_pct: Option<u32>,
+    tiler_pct: Option<u32>,
+) -> Vec<GpuEngineSnapshot> {
+    let mut out = Vec::new();
+    if let Some(v) = renderer_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "Renderer".to_string(),
+            kind: GpuEngineKind::Graphics,
+            util_pct: v as f32,
+        });
+    }
+    if let Some(v) = tiler_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "Tiler".to_string(),
+            kind: GpuEngineKind::Tiler,
+            util_pct: v as f32,
+        });
+    }
+    out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+#[cfg(target_os = "linux")]
+type DrmFdinfoMap = HashMap<String, HashMap<String, DrmClientEngines>>;
+
+#[cfg(target_os = "linux")]
+fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
+    use std::fs;
+    let mut by_device: DrmFdinfoMap = HashMap::new();
+    let Ok(proc_entries) = fs::read_dir("/proc") else {
+        return by_device;
+    };
+    for proc_entry in proc_entries.flatten() {
+        let pid_name = proc_entry.file_name();
+        let Some(pid_str) = pid_name.to_str() else {
+            continue;
+        };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(proc_entry.path().join("fd")) else {
+            continue;
+        };
+        for fd_entry in fds.flatten() {
+            let Ok(target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            if !target.to_string_lossy().starts_with("/dev/dri/") {
+                continue;
+            }
+            let fdinfo_path = proc_entry.path().join("fdinfo").join(fd_entry.file_name());
+            let Ok(content) = fs::read_to_string(fdinfo_path) else {
+                continue;
+            };
+            let Some(parsed) = parse_drm_fdinfo_gpu_engines(&content) else {
+                continue;
+            };
+            let Some(dev_key) = parsed.pdev else {
+                continue;
+            };
+            let cid = parsed.client_id.unwrap_or_else(|| "0".to_string());
+            let client_key = format!("{pid_str}:{cid}");
+            let entry = by_device
+                .entry(dev_key)
+                .or_default()
+                .entry(client_key)
+                .or_default();
+            for (eng, ns) in parsed.data.engines {
+                entry
+                    .engines
+                    .entry(eng)
+                    .and_modify(|cur| *cur = (*cur).max(ns))
+                    .or_insert(ns);
+            }
+            for (eng, cap) in parsed.data.capacities {
+                entry
+                    .capacities
+                    .entry(eng)
+                    .and_modify(|cur| *cur = (*cur).max(cap))
+                    .or_insert(cap);
+            }
+        }
+    }
+    by_device
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+type FnGetCodecUtil =
+    unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32, *mut u32) -> std::ffi::c_int;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct ExtendedNvml {
     // Field order matters: `session` owns `_shutdown` before `lib`, so dropping
@@ -128,6 +503,8 @@ struct ExtendedNvml {
     get_power: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> std::ffi::c_int>,
     get_clock:
         Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> std::ffi::c_int>,
+    get_encoder_util: Option<FnGetCodecUtil>,
+    get_decoder_util: Option<FnGetCodecUtil>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -147,6 +524,14 @@ impl ExtendedNvml {
         });
         let get_clock = dl::sym(lib, c"nvmlDeviceGetClockInfo").map(|p| {
             // SAFETY: NVML C ABI `nvmlDeviceGetClockInfo(dev, clock_type, *mut mhz)`.
+            unsafe { std::mem::transmute(p) }
+        });
+        let get_encoder_util = dl::sym(lib, c"nvmlDeviceGetEncoderUtilization").map(|p| {
+            // SAFETY: NVML C ABI `nvmlDeviceGetEncoderUtilization(dev, *mut util, *mut period_us)`.
+            unsafe { std::mem::transmute(p) }
+        });
+        let get_decoder_util = dl::sym(lib, c"nvmlDeviceGetDecoderUtilization").map(|p| {
+            // SAFETY: NVML C ABI `nvmlDeviceGetDecoderUtilization(dev, *mut util, *mut period_us)`.
             unsafe { std::mem::transmute(p) }
         });
 
@@ -170,6 +555,8 @@ impl ExtendedNvml {
             get_temp,
             get_power,
             get_clock,
+            get_encoder_util,
+            get_decoder_util,
         })
     }
 
@@ -225,6 +612,16 @@ impl ExtendedNvml {
             // SAFETY: `dev` is valid and `mhz` is a writable `u32`.
             (unsafe { f(dev, NVML_CLOCK_MEM, &mut mhz) } == 0 && mhz > 0).then_some(mhz)
         });
+        let enc_pct = self.get_encoder_util.and_then(|f| {
+            let (mut util, mut period_us) = (0u32, 0u32);
+            // SAFETY: `dev` is valid and `util`/`period_us` are writable `u32` out-parameters.
+            (unsafe { f(dev, &mut util, &mut period_us) } == 0 && util <= 100).then_some(util)
+        });
+        let dec_pct = self.get_decoder_util.and_then(|f| {
+            let (mut util, mut period_us) = (0u32, 0u32);
+            // SAFETY: `dev` is valid and `util`/`period_us` are writable `u32` out-parameters.
+            (unsafe { f(dev, &mut util, &mut period_us) } == 0 && util <= 100).then_some(util)
+        });
 
         if util_pct.is_none()
             && mem_bus_util_pct.is_none()
@@ -233,6 +630,8 @@ impl ExtendedNvml {
             && power_watts.is_none()
             && clock_mhz.is_none()
             && mem_clock_mhz.is_none()
+            && enc_pct.is_none()
+            && dec_pct.is_none()
         {
             return None;
         }
@@ -257,6 +656,7 @@ impl ExtendedNvml {
             .unwrap_or_else(|| fallback_name.to_string());
 
         let mem_util_pct = compute_vram_util_pct(vram_used_bytes, vram_total_bytes);
+        let engines = build_nvml_gpu_engines(util_pct, enc_pct, dec_pct);
 
         // `nvmlDeviceGetFanSpeed` reports percentage (0..=100), not RPM; leave `fan_rpm` as `None`
         // so callers never misinterpret a percentage as revolutions per minute.
@@ -275,14 +675,17 @@ impl ExtendedNvml {
             clock_mhz,
             mem_clock_mhz,
             fan_rpm: None,
+            engines,
         })
     }
 }
 
-/// Stateful GPU live-telemetry collector caching device names and an optional NVML session.
+/// Stateful GPU live-telemetry collector caching device names, `fdinfo` baselines, and NVML.
 pub(crate) struct GpuCollector {
     #[cfg(target_os = "linux")]
-    device_cache: std::collections::HashMap<std::path::PathBuf, (Option<String>, String)>,
+    device_cache: HashMap<std::path::PathBuf, (Option<String>, String)>,
+    #[cfg(target_os = "linux")]
+    prev_fdinfo: Option<(std::time::Instant, DrmFdinfoMap)>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     nvml: Option<ExtendedNvml>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -293,7 +696,9 @@ impl GpuCollector {
     pub(crate) fn new() -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            device_cache: std::collections::HashMap::new(),
+            device_cache: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            prev_fdinfo: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             nvml: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -372,6 +777,7 @@ impl GpuCollector {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut active_nvidia = Vec::new();
+        let mut active_non_nvidia = Vec::new();
 
         for (card_name, card_path) in cards {
             let dev_path = card_path.join("device");
@@ -382,7 +788,7 @@ impl GpuCollector {
             }
             let (vendor, name) = self.cached_vendor_and_name(&card_name, &dev_path, &canonical_dev);
 
-            // Check D3cold / runtime suspend BEFORE touching hwmon, DRM clocks, or NVML.
+            // Check D3cold / runtime suspend BEFORE touching hwmon, DRM clocks, fdinfo, or NVML.
             let runtime_status =
                 std::fs::read_to_string(dev_path.join("power/runtime_status")).ok();
             if crate::gpu_usage::is_runtime_suspended(runtime_status.as_deref()) {
@@ -390,17 +796,45 @@ impl GpuCollector {
                 continue;
             }
 
+            let slot = canonical_dev
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             if vendor.as_deref() == Some("NVIDIA") {
-                let slot = canonical_dev
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
                 active_nvidia.push((card_name, name, dev_path, slot));
                 continue;
             }
 
-            out.push(read_linux_sysfs_gpu(card_name, name, vendor, &dev_path));
+            active_non_nvidia.push((card_name, name, vendor, dev_path, slot));
+        }
+
+        if !active_non_nvidia.is_empty() {
+            let now = std::time::Instant::now();
+            let curr_fdinfo = scan_linux_drm_fdinfo();
+            for (card_name, name, vendor, dev_path, slot) in active_non_nvidia {
+                let fdinfo_engines = match (self.prev_fdinfo.as_ref(), curr_fdinfo.get(&slot)) {
+                    (Some((prev_at, prev_map)), Some(curr_clients)) => {
+                        if let Some(prev_clients) = prev_map.get(&slot) {
+                            let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
+                            compute_drm_engine_deltas(prev_clients, curr_clients, elapsed)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                out.push(read_linux_sysfs_gpu(
+                    card_name,
+                    name,
+                    vendor,
+                    &dev_path,
+                    fdinfo_engines,
+                ));
+            }
+            self.prev_fdinfo = Some((now, curr_fdinfo));
+        } else {
+            self.prev_fdinfo = None;
         }
 
         if !active_nvidia.is_empty() {
@@ -430,6 +864,7 @@ impl GpuCollector {
                         name,
                         Some("NVIDIA".to_string()),
                         &dev_path,
+                        Vec::new(),
                     ));
                 }
             }
@@ -473,6 +908,7 @@ fn read_linux_sysfs_gpu(
     name: String,
     vendor: Option<String>,
     dev_path: &std::path::Path,
+    fdinfo_engines: Vec<GpuEngineSnapshot>,
 ) -> GpuLiveSnapshot {
     let read_u32 =
         |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u32>().ok();
@@ -481,7 +917,18 @@ fn read_linux_sysfs_gpu(
     let read_i64 =
         |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<i64>().ok();
 
-    let util_pct = read_u32(dev_path.join("gpu_busy_percent")).filter(|&u| u <= 100);
+    let metrics_v3 = std::fs::read(dev_path.join("gpu_metrics"))
+        .ok()
+        .and_then(|bytes| crate::gpu_usage::parse_amdgpu_metrics_v3(&bytes));
+    let util_pct = read_u32(dev_path.join("gpu_busy_percent"))
+        .filter(|&u| u <= 100)
+        .or_else(|| metrics_v3.as_ref().and_then(|m| m.average_gfx_activity));
+    let vcn_busy_pct = read_u32(dev_path.join("vcn_busy_percent"))
+        .filter(|&u| u <= 100)
+        .or_else(|| metrics_v3.as_ref().and_then(|m| m.average_vcn_activity));
+    let jpeg_busy_pct = read_u32(dev_path.join("jpeg_busy_percent")).filter(|&u| u <= 100);
+    let engines = merge_linux_gpu_engines(fdinfo_engines, util_pct, vcn_busy_pct, jpeg_busy_pct);
+
     let vram_used_bytes = read_u64(dev_path.join("mem_info_vram_used"));
     let vram_total_bytes = read_u64(dev_path.join("mem_info_vram_total")).filter(|&t| t > 0);
     let mem_util_pct = compute_vram_util_pct(vram_used_bytes, vram_total_bytes);
@@ -532,6 +979,23 @@ fn read_linux_sysfs_gpu(
         clock_mhz,
         mem_clock_mhz,
         fan_rpm,
+        engines,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn infer_gpu_vendor_from_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("apple") {
+        Some("Apple")
+    } else if lower.contains("amd") || lower.contains("radeon") {
+        Some("AMD")
+    } else if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") {
+        Some("NVIDIA")
+    } else if lower.contains("intel") {
+        Some("Intel")
+    } else {
+        None
     }
 }
 
@@ -541,15 +1005,18 @@ fn sample_macos() -> Vec<GpuLiveSnapshot> {
         .into_iter()
         .map(|entry| {
             let mem_util_pct = compute_vram_util_pct(entry.vram_used_bytes, entry.vram_total_bytes);
+            let name = entry.name.unwrap_or_else(|| "GPU".to_string());
+            let vendor = infer_gpu_vendor_from_name(&name).map(str::to_string);
             GpuLiveSnapshot {
-                name: entry.name.unwrap_or_else(|| "GPU".to_string()),
+                name,
                 card_id: None,
-                vendor: None,
+                vendor,
                 suspended: false,
                 util_pct: entry.util_pct.filter(|&u| u <= 100),
                 mem_util_pct,
                 vram_used_bytes: entry.vram_used_bytes,
                 vram_total_bytes: entry.vram_total_bytes,
+                engines: build_macos_gpu_engines(entry.renderer_util_pct, entry.tiler_util_pct),
                 ..GpuLiveSnapshot::default()
             }
         })
@@ -600,6 +1067,147 @@ mod tests {
         assert_eq!(snap.temp_c, None);
         assert_eq!(snap.power_watts, None);
         assert_eq!(snap.mem_bus_util_pct, None);
+        assert!(snap.engines.is_empty());
+    }
+
+    #[test]
+    fn parse_drm_fdinfo_and_compute_engine_deltas_handles_real_and_capacity_fixtures() {
+        // Real captured amdgpu fdinfo snippet.
+        let amd = "\
+drm-driver:\tamdgpu
+drm-client-id:\t42
+drm-pdev:\t0000:C4:00.0
+drm-engine-gfx:\t163485968594 ns
+drm-engine-compute:\t561997771 ns
+drm-engine-npu:\t999999 ns
+";
+        let parsed = parse_drm_fdinfo_gpu_engines(amd).expect("amdgpu fdinfo");
+        assert_eq!(parsed.pdev.as_deref(), Some("0000:c4:00.0"));
+        assert_eq!(parsed.client_id.as_deref(), Some("42"));
+        assert_eq!(parsed.data.engines.get("gfx"), Some(&163_485_968_594));
+        assert_eq!(parsed.data.engines.get("compute"), Some(&561_997_771));
+        assert!(!parsed.data.engines.contains_key("npu"));
+
+        // Intel i915/xe multi-instance video capacity fixture.
+        let intel = "\
+drm-driver:\ti915
+drm-client-id:\t7
+drm-pdev:\t0000:00:02.0
+drm-engine-render:\t1000 us
+drm-engine-video:\t500 ms
+drm-engine-capacity-video:\t2
+";
+        let parsed_i = parse_drm_fdinfo_gpu_engines(intel).expect("intel fdinfo");
+        assert_eq!(parsed_i.data.engines.get("render"), Some(&1_000_000));
+        assert_eq!(parsed_i.data.engines.get("video"), Some(&500_000_000));
+        assert_eq!(parsed_i.data.capacities.get("video"), Some(&2));
+
+        let mut prev = HashMap::new();
+        prev.insert(
+            "100:7".to_string(),
+            DrmClientEngines {
+                engines: HashMap::from([
+                    ("render".to_string(), 0),
+                    ("video".to_string(), 100_000_000),
+                    ("compute".to_string(), 50_000_000),
+                ]),
+                capacities: HashMap::from([("video".to_string(), 2)]),
+            },
+        );
+        let mut curr = HashMap::new();
+        curr.insert(
+            "100:7".to_string(),
+            DrmClientEngines {
+                engines: HashMap::from([
+                    ("render".to_string(), 250_000_000),  // 25% over 1s
+                    ("video".to_string(), 1_100_000_000), // 1000ms / (1s * cap 2) = 50%
+                    ("compute".to_string(), 50_000_000),  // idle 0% remains visible
+                ]),
+                capacities: HashMap::from([("video".to_string(), 2)]),
+            },
+        );
+        // Brand-new client must be ignored to avoid startup spikes.
+        curr.insert(
+            "999:1".to_string(),
+            DrmClientEngines {
+                engines: HashMap::from([("render".to_string(), 9_000_000_000)]),
+                capacities: HashMap::new(),
+            },
+        );
+
+        let deltas = compute_drm_engine_deltas(&prev, &curr, 1.0);
+        assert_eq!(
+            deltas,
+            vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 25.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Compute".to_string(),
+                    kind: GpuEngineKind::Compute,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Media".to_string(),
+                    kind: GpuEngineKind::Video,
+                    util_pct: 50.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_and_merge_gpu_engines_cover_linux_nvml_and_macos() {
+        assert_eq!(
+            classify_drm_engine("rcs0"),
+            (GpuEngineKind::Graphics, "GFX".to_string())
+        );
+        assert_eq!(
+            classify_drm_engine("ccs0"),
+            (GpuEngineKind::Compute, "Compute".to_string())
+        );
+        assert_eq!(
+            classify_drm_engine("bcs0"),
+            (GpuEngineKind::Copy, "Copy".to_string())
+        );
+        assert_eq!(
+            classify_drm_engine("vcn_enc0"),
+            (GpuEngineKind::VideoEncode, "Encode".to_string())
+        );
+        assert_eq!(
+            classify_drm_engine("vecs0"),
+            (GpuEngineKind::VideoEnhance, "VPE".to_string())
+        );
+
+        let merged = merge_linux_gpu_engines(
+            vec![GpuEngineSnapshot {
+                name: "GFX".to_string(),
+                kind: GpuEngineKind::Graphics,
+                util_pct: 0.0,
+            }],
+            Some(12),
+            Some(30),
+            Some(5),
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].util_pct, 12.0);
+        assert_eq!(merged[1].name, "Media");
+        assert_eq!(merged[1].util_pct, 30.0);
+        assert_eq!(merged[2].name, "JPEG");
+        assert_eq!(merged[2].util_pct, 5.0);
+
+        let nvml = build_nvml_gpu_engines(Some(45), Some(15), Some(20));
+        assert_eq!(nvml.len(), 3);
+        assert_eq!(nvml[0].name, "GFX");
+        assert_eq!(nvml[1].name, "Decode");
+        assert_eq!(nvml[2].name, "Encode");
+
+        let mac = build_macos_gpu_engines(Some(60), Some(22));
+        assert_eq!(mac.len(), 2);
+        assert_eq!(mac[0].name, "Renderer");
+        assert_eq!(mac[1].name, "Tiler");
     }
 
     #[test]
@@ -608,5 +1216,23 @@ mod tests {
         assert_eq!(compute_vram_util_pct(Some(1500), Some(1000)), Some(100));
         assert_eq!(compute_vram_util_pct(Some(512), Some(0)), None);
         assert_eq!(compute_vram_util_pct(None, Some(1000)), None);
+    }
+
+    #[test]
+    fn infer_gpu_vendor_from_name_maps_known_vendors() {
+        assert_eq!(infer_gpu_vendor_from_name("Apple M3 Pro"), Some("Apple"));
+        assert_eq!(
+            infer_gpu_vendor_from_name("AMD Radeon Pro 5500M"),
+            Some("AMD")
+        );
+        assert_eq!(
+            infer_gpu_vendor_from_name("Intel Iris Plus Graphics"),
+            Some("Intel")
+        );
+        assert_eq!(
+            infer_gpu_vendor_from_name("NVIDIA GeForce RTX 4080"),
+            Some("NVIDIA")
+        );
+        assert_eq!(infer_gpu_vendor_from_name("GPU"), None);
     }
 }

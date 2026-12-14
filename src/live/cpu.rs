@@ -1006,13 +1006,17 @@ cpu MHz\t\t: 2100.123
         assert!(total.total_pct > 30.0 && total.total_pct < 40.0);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn live_cpu_sample_matches_logical_core_count() {
         let topo = detect_cpu_topology();
         assert!(topo.logical_cores >= 1);
+        if let (Some(p), Some(e)) = (topo.p_cores, topo.e_cores) {
+            assert_eq!(p + e, topo.logical_cores);
+        }
         let mut collector = CpuCollector::new(&topo);
         let s1 = collector.sample();
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let s2 = collector.sample();
         assert_eq!(s1.cores.len(), topo.logical_cores);
         assert_eq!(s2.cores.len(), topo.logical_cores);

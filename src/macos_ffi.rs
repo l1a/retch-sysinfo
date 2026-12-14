@@ -1304,6 +1304,11 @@ extern "C" {
     pub fn CFArrayGetTypeID() -> usize;
     pub fn CFArrayGetCount(array: CFArrayRef) -> isize;
     pub fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> *const c_void;
+    pub fn CFDictionaryCreateMutableCopy(
+        alloc: CFAllocatorRef,
+        capacity: isize,
+        the_dict: CFDictionaryRef,
+    ) -> CFMutableDictionaryRef;
 }
 
 /// Opaque `CFArrayRef`.
@@ -2968,11 +2973,17 @@ pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
             }
             let perf_dict = perf_raw as CFDictionaryRef;
 
-            let util_pct = cf_dict_i64(perf_dict, "Device Utilization %")
-                .or_else(|| cf_dict_i64(perf_dict, "GPU Core Utilization"))
-                .or_else(|| cf_dict_i64(perf_dict, "Renderer Utilization %"))
+            let renderer_util_pct = cf_dict_i64(perf_dict, "Renderer Utilization %")
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v <= 100);
+            let tiler_util_pct = cf_dict_i64(perf_dict, "Tiler Utilization %")
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= 100);
+            let util_pct = cf_dict_i64(perf_dict, "Device Utilization %")
+                .or_else(|| cf_dict_i64(perf_dict, "GPU Core Utilization"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v <= 100)
+                .or(renderer_util_pct);
 
             let vram_used_bytes = cf_dict_i64(perf_dict, "In use system memory")
                 .or_else(|| cf_dict_i64(perf_dict, "vramUsedBytes"))
@@ -2998,10 +3009,16 @@ pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
                     .flatten()
             });
 
-            if util_pct.is_some() || vram_used_bytes.is_some() {
+            if util_pct.is_some()
+                || vram_used_bytes.is_some()
+                || renderer_util_pct.is_some()
+                || tiler_util_pct.is_some()
+            {
                 out.push(crate::gpu_usage::GpuUsageEntry {
                     name,
                     util_pct,
+                    renderer_util_pct,
+                    tiler_util_pct,
                     vram_used_bytes,
                     vram_total_bytes,
                 });
@@ -3082,6 +3099,203 @@ pub fn get_macos_ane() -> Option<Option<u64>> {
             }
         }
         Some(cores)
+    }
+}
+
+/// Function table dynamically resolved from `/usr/lib/libIOReport.dylib`.
+///
+/// Storing only function pointers (while keeping the system shared-cache dylib loaded for
+/// process lifetime) avoids `unsafe impl Send/Sync` around raw `dlopen` handles.
+struct IoReportFns {
+    copy_channels_for_driver: unsafe extern "C" fn(IOService, u64, u64, u64) -> CFDictionaryRef,
+    create_subscription: unsafe extern "C" fn(
+        *const c_void,
+        CFMutableDictionaryRef,
+        *mut CFMutableDictionaryRef,
+        u64,
+        *const c_void,
+    ) -> CFTypeRef,
+    create_samples:
+        unsafe extern "C" fn(CFTypeRef, CFMutableDictionaryRef, *const c_void) -> CFDictionaryRef,
+    channel_get_format: unsafe extern "C" fn(CFTypeRef) -> i32,
+    state_get_count: unsafe extern "C" fn(CFTypeRef) -> i32,
+    state_get_name_for_index: unsafe extern "C" fn(CFTypeRef, i32) -> CFStringRef,
+    state_get_residency: unsafe extern "C" fn(CFTypeRef, i32) -> i64,
+}
+
+fn load_ioreport() -> Option<&'static IoReportFns> {
+    static IOREPORT: std::sync::OnceLock<Option<IoReportFns>> = std::sync::OnceLock::new();
+    IOREPORT
+        .get_or_init(|| {
+            use crate::gpu_api::dl;
+            let lib = dl::open(c"/usr/lib/libIOReport.dylib")?;
+            let copy_channels_for_driver = dl::sym(lib, c"IOReportCopyChannelsForDriver")?;
+            let create_subscription = dl::sym(lib, c"IOReportCreateSubscription")?;
+            let create_samples = dl::sym(lib, c"IOReportCreateSamples")?;
+            let channel_get_format = dl::sym(lib, c"IOReportChannelGetFormat")?;
+            let state_get_count = dl::sym(lib, c"IOReportStateGetCount")?;
+            let state_get_name_for_index = dl::sym(lib, c"IOReportStateGetNameForIndex")?;
+            let state_get_residency = dl::sym(lib, c"IOReportStateGetResidency")?;
+            // SAFETY: each symbol is resolved from Apple's `/usr/lib/libIOReport.dylib` and
+            // transmuted to its documented C ABI signature. The handle is intentionally kept
+            // open for process lifetime so these pointers stay valid.
+            unsafe {
+                Some(IoReportFns {
+                    copy_channels_for_driver: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(IOService, u64, u64, u64) -> CFDictionaryRef,
+                    >(copy_channels_for_driver),
+                    create_subscription: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(
+                            *const c_void,
+                            CFMutableDictionaryRef,
+                            *mut CFMutableDictionaryRef,
+                            u64,
+                            *const c_void,
+                        ) -> CFTypeRef,
+                    >(create_subscription),
+                    create_samples: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(
+                            CFTypeRef,
+                            CFMutableDictionaryRef,
+                            *const c_void,
+                        ) -> CFDictionaryRef,
+                    >(create_samples),
+                    channel_get_format: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef) -> i32,
+                    >(channel_get_format),
+                    state_get_count: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef) -> i32,
+                    >(state_get_count),
+                    state_get_name_for_index: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef, i32) -> CFStringRef,
+                    >(state_get_name_for_index),
+                    state_get_residency: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef, i32) -> i64,
+                    >(state_get_residency),
+                })
+            }
+        })
+        .as_ref()
+}
+
+/// Extract the `IOReportChannels` array pointer (borrowed, "Get" rule) if present and non-empty.
+unsafe fn ioreport_channels_array(dict: CFDictionaryRef) -> Option<CFArrayRef> {
+    if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+        return None;
+    }
+    let arr = with_cfstring("IOReportChannels", |k| CFDictionaryGetValue(dict, k));
+    if arr.is_null() || CFGetTypeID(arr) != CFArrayGetTypeID() {
+        return None;
+    }
+    let arr = arr as CFArrayRef;
+    (CFArrayGetCount(arr) > 0).then_some(arr)
+}
+
+/// Sample cumulative Apple Neural Engine `IOP State` residency ticks unprivileged via `IOReport`.
+///
+/// Walks upward from `H11ANEIn` to `RTBuddy(ANE)` using `IOReportCopyChannelsForDriver` (~0.3 ms
+/// on Apple Silicon), avoiding the ~43 ms system-wide `IOReportCopyChannelsInGroup` scan.
+/// Returns `None` on Intel Macs, VMs without ANE passthrough, or when `libIOReport.dylib` lacks
+/// a state-format `Running` channel.
+pub fn sample_macos_ane_ticks() -> Option<crate::npu_usage::MacAneTicks> {
+    const IO_REPORT_FORMAT_STATE: i32 = 2;
+    let ior = load_ioreport()?;
+
+    // SAFETY: `IOServiceGetMatchingService` consumes a non-null dictionary from
+    // `IOServiceMatching`. Every retained `IOService` port is wrapped in `OwnedIOObject` and
+    // every CoreFoundation "Create"/"Copy" result is wrapped in `OwnedCF` before returning.
+    unsafe {
+        let matching = IOServiceMatching(c"H11ANEIn".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let service = IOServiceGetMatchingService(IOKIT_MAIN_PORT, matching as CFDictionaryRef);
+        if service == MACH_PORT_NULL {
+            return None;
+        }
+
+        let mut cur_guard = OwnedIOObject(service);
+        let mut found_channels: Option<OwnedCF> = None;
+        for _ in 0..5 {
+            let cand = (ior.copy_channels_for_driver)(cur_guard.0, 0, 0, 0);
+            if !cand.is_null() {
+                let cand_guard = OwnedCF(cand);
+                if ioreport_channels_array(cand).is_some() {
+                    found_channels = Some(cand_guard);
+                    break;
+                }
+            }
+            let mut parent: IOService = MACH_PORT_NULL;
+            if IORegistryEntryGetParentEntry(cur_guard.0, c"IOService".as_ptr(), &mut parent) != 0
+                || parent == MACH_PORT_NULL
+            {
+                break;
+            }
+            cur_guard = OwnedIOObject(parent);
+        }
+        let channels = found_channels?;
+
+        let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, channels.0);
+        if mutable.is_null() {
+            return None;
+        }
+        let _mutable_guard = OwnedCF(mutable as CFTypeRef);
+
+        let mut sub_ch: CFMutableDictionaryRef = ptr::null_mut();
+        let sub = (ior.create_subscription)(ptr::null(), mutable, &mut sub_ch, 0, ptr::null());
+        if sub.is_null() {
+            if !sub_ch.is_null() {
+                let _sub_ch_guard = OwnedCF(sub_ch as CFTypeRef);
+            }
+            return None;
+        }
+        let _sub_guard = OwnedCF(sub);
+        if sub_ch.is_null() {
+            return None;
+        }
+        let _sub_ch_guard = OwnedCF(sub_ch as CFTypeRef);
+
+        let sample = (ior.create_samples)(sub, sub_ch, ptr::null());
+        if sample.is_null() {
+            return None;
+        }
+        let _sample_guard = OwnedCF(sample);
+
+        let arr = ioreport_channels_array(sample)?;
+        let count = CFArrayGetCount(arr);
+        for i in 0..count {
+            let elem = CFArrayGetValueAtIndex(arr, i);
+            if elem.is_null() || (ior.channel_get_format)(elem) != IO_REPORT_FORMAT_STATE {
+                continue;
+            }
+            let state_count = (ior.state_get_count)(elem);
+            if state_count <= 0 {
+                continue;
+            }
+            let mut states = Vec::with_capacity(state_count as usize);
+            for idx in 0..state_count {
+                let name_ref = (ior.state_get_name_for_index)(elem, idx);
+                let name = if !name_ref.is_null() && CFGetTypeID(name_ref) == CFStringGetTypeID() {
+                    cf_string_to_rust(name_ref).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let residency = (ior.state_get_residency)(elem, idx);
+                states.push((name, residency));
+            }
+            let borrowed: Vec<(&str, i64)> = states.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+            if let Some(ticks) = crate::npu_usage::extract_ane_state_ticks(&borrowed) {
+                return Some(ticks);
+            }
+        }
+        None
     }
 }
 
@@ -3798,5 +4012,29 @@ mod tests {
             !top2.is_empty() && top2.len() <= 3,
             "unexpected second top count: {top2:?}"
         );
+    }
+
+    #[test]
+    fn test_live_macos_ane_detection_and_ioreport_ticks() {
+        let ane = get_macos_ane();
+        if let Some(cores_opt) = ane {
+            if let Some(cores) = cores_opt {
+                assert!(cores > 0, "expected positive ANE core count");
+            }
+            if let Some(t1) = sample_macos_ane_ticks() {
+                assert!(t1.total_ticks > 0, "expected non-zero ANE total ticks");
+                assert!(t1.active_ticks <= t1.total_ticks);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let t2 = sample_macos_ane_ticks().expect("second ANE sample");
+                assert!(
+                    t2.total_ticks >= t1.total_ticks,
+                    "expected monotonic ANE total_ticks: {t1:?} -> {t2:?}"
+                );
+                assert!(
+                    t2.active_ticks >= t1.active_ticks,
+                    "expected monotonic ANE active_ticks: {t1:?} -> {t2:?}"
+                );
+            }
+        }
     }
 }

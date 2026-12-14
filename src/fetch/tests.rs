@@ -1404,15 +1404,19 @@ fn collect_with_state_reuses_baselines_for_fast_second_tick() {
             "cpu-usage".into(),
             "disk-io".into(),
             "net-io".into(),
+            "npu-usage".into(),
             "top".into(),
         ]),
         ..Default::default()
     };
     let mut state = CollectState::new();
-    let _first = SystemInfo::collect_with_state(opts(), &mut state).unwrap();
+    let first = SystemInfo::collect_with_state(opts(), &mut state).unwrap();
     assert!(state.has_cpu_baseline());
     assert!(state.has_disk_io_baseline());
     assert!(state.has_net_io_baseline());
+    if !first.npu_usage.is_empty() {
+        assert!(state.has_npu_usage_baseline());
+    }
     assert!(state.has_top_baseline());
 
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(25));
@@ -1427,17 +1431,22 @@ fn collect_with_state_reuses_baselines_for_fast_second_tick() {
         !second.top.is_empty(),
         "expected non-empty top list on reused state"
     );
+    if !first.npu_usage.is_empty() {
+        assert!(!second.npu_usage.is_empty());
+        assert!(state.has_npu_usage_baseline());
+    }
 }
 
 #[test]
 fn collect_with_state_clears_unrequested_baselines() {
     let mut state = CollectState::new();
-    let _ = SystemInfo::collect_with_state(
+    let first = SystemInfo::collect_with_state(
         CollectOptions {
             fields: Some(vec![
                 "cpu-usage".into(),
                 "disk-io".into(),
                 "net-io".into(),
+                "npu-usage".into(),
                 "top".into(),
             ]),
             ..Default::default()
@@ -1448,6 +1457,9 @@ fn collect_with_state_clears_unrequested_baselines() {
     assert!(state.has_cpu_baseline());
     assert!(state.has_disk_io_baseline());
     assert!(state.has_net_io_baseline());
+    if !first.npu_usage.is_empty() {
+        assert!(state.has_npu_usage_baseline());
+    }
     assert!(state.has_top_baseline());
 
     let _ = SystemInfo::collect_with_state(
@@ -1461,6 +1473,7 @@ fn collect_with_state_clears_unrequested_baselines() {
     assert!(!state.has_cpu_baseline());
     assert!(!state.has_disk_io_baseline());
     assert!(!state.has_net_io_baseline());
+    assert!(!state.has_npu_usage_baseline());
     assert!(!state.has_top_baseline());
 
     // `clear()` resets all baselines explicitly.
@@ -1478,5 +1491,23 @@ fn collect_with_state_clears_unrequested_baselines() {
     assert!(!state.has_cpu_baseline());
     assert!(!state.has_disk_io_baseline());
     assert!(!state.has_net_io_baseline());
+    assert!(!state.has_npu_usage_baseline());
     assert!(!state.has_top_baseline());
+}
+
+#[test]
+fn finish_npu_usage_sample_restores_baseline_on_failed_resample() {
+    let mut state = CollectState::new();
+    let before = crate::npu_usage::NpuUsageSample::dummy_for_test();
+    let lines = finish_npu_usage_sample(before, None, Some(&mut state));
+    assert!(lines.is_empty());
+    assert!(
+        state.has_npu_usage_baseline(),
+        "failed NPU resample must restore prior baseline into CollectState"
+    );
+
+    let before2 = crate::npu_usage::NpuUsageSample::dummy_for_test();
+    let after2 = crate::npu_usage::NpuUsageSample::dummy_for_test();
+    let _ = finish_npu_usage_sample(before2, Some(after2), Some(&mut state));
+    assert!(state.has_npu_usage_baseline());
 }

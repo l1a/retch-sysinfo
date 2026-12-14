@@ -16,7 +16,8 @@ Extracted from the `retch-cli` binary to allow reuse as a standalone, zero-unnec
 - **Minimal Subprocesses**: Native Win32 FFI / WinRT COM on Windows, a direct binary D-Bus socket client on Linux, and Objective-C runtime / IOKit / SystemConfiguration FFI on macOS, instead of slow shell and interpreter forks. The few remaining spawns (for example `btrfs`, `zpool`, `dmidecode`, or a shell's own version query) run only when their field is requested.
 - **Comprehensive Hardware & OS Detection**:
   - **CPU**: Model name, physical/logical core count, P/E hybrid topology, frequency ranges, and cache sizes (L1/L2/L3).
-  - **GPU & VRAM**: Detects multiple graphics cards (AMD, NVIDIA, Intel, Apple Silicon) plus live utilization and VRAM usage (`gpu_usage` via sysfs/NVML, IOKit `IOAccelerator`, and Windows NVML).
+  - **GPU & VRAM**: Detects multiple graphics cards (AMD, NVIDIA, Intel, Apple Silicon) plus live utilization, VRAM usage (`gpu_usage` via sysfs/NVML, IOKit `IOAccelerator`, and Windows NVML), and per-engine live breakdown (`GpuEngineKind`/`GpuEngineSnapshot` via Linux DRM `fdinfo` + `amdgpu` sysfs/`gpu_metrics` v3.0, NVML encoder/decoder, and macOS `Renderer`/`Tiler`).
+  - **NPU**: Detects dedicated NPUs (`npu`) and live utilization (`npu_usage` via macOS `IOReport` `RTBuddy(ANE)` residency and Linux `intel_vpu` sysfs / `amdxdna` DRM `fdinfo` / `amdgpu` `gpu_metrics` v3.0 `average_ipu_activity`; `LiveMask::NPU` / `NpuLiveSnapshot` in feature `live`).
   - **Graphics APIs & Hardware Codecs**: Vulkan, OpenGL and OpenCL versions from the installed loaders, plus hardware video decode/encode capabilities (`codec`).
   - **I/O & Process Telemetry**: Disk and network throughput plus top processes (`top`) sampled over the collection window, and local timestamp formatting (`datetime`).
   - **Displays**: Multi-monitor resolution, refresh rates, and model/vendor names parsed from raw EDID binaries.
@@ -103,7 +104,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`, `TempUnit`) |
 | [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting (`GpuInfo`, `detect_gpus`) |
 | [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL, and OpenCL API versions via the platform loaders (`GpuApis`, `detect_gpu_apis`) |
-| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`) |
+| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`, `GpuEngineKind`, `GpuEngineSnapshot`, `NpuLiveSnapshot`) |
 | [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata (`MediaInfo`, `detect_media`, `detect_media_info`) |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, active IP/interface, DNS, domain, and Wi-Fi link status (`NetworkInterface`, `detect_*`) |
 | [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Weather temperature units (`WeatherUnit`) |

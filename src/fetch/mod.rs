@@ -146,6 +146,7 @@ pub struct CollectState {
     win_cpu: Option<((u64, u64, u64), std::time::Instant, std::time::Duration)>,
     disk_io: Option<(Vec<crate::io::IoCounters>, std::time::Instant)>,
     net_io: Option<(Vec<crate::io::IoCounters>, std::time::Instant)>,
+    npu_usage: Option<crate::npu_usage::NpuUsageSample>,
     #[cfg(target_os = "macos")]
     mac_top: Option<crate::macos_ffi::MacTopSample>,
     #[cfg(target_os = "linux")]
@@ -170,6 +171,7 @@ impl std::fmt::Debug for CollectState {
             .field("has_cpu", &has_cpu)
             .field("has_disk_io", &self.disk_io.is_some())
             .field("has_net_io", &self.net_io.is_some())
+            .field("has_npu_usage", &self.npu_usage.is_some())
             .field("has_top", &has_top)
             .finish()
     }
@@ -193,6 +195,7 @@ impl CollectState {
         }
         self.disk_io = None;
         self.net_io = None;
+        self.npu_usage = None;
         #[cfg(target_os = "macos")]
         {
             self.mac_top = None;
@@ -227,6 +230,11 @@ impl CollectState {
     #[cfg(test)]
     pub(crate) fn has_net_io_baseline(&self) -> bool {
         self.net_io.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_npu_usage_baseline(&self) -> bool {
+        self.npu_usage.is_some()
     }
 
     #[cfg(test)]
@@ -420,10 +428,32 @@ pub struct SystemInfo {
     pub gpu_usage: Vec<String>,
     /// Detected Neural Processing Units (NPUs).
     pub npu: Vec<String>,
+    /// Live NPU utilization (and memory usage where exposed) per active NPU.
+    pub npu_usage: Vec<String>,
 }
 
 pub(crate) mod cpu;
 mod system;
+fn finish_npu_usage_sample(
+    before: crate::npu_usage::NpuUsageSample,
+    after: Option<crate::npu_usage::NpuUsageSample>,
+    state: Option<&mut CollectState>,
+) -> Vec<String> {
+    if let Some(after) = after {
+        let entries = crate::npu_usage::compute_npu_usage(&before, &after);
+        let lines = crate::npu_usage::format_npu_usage_entries(&entries);
+        if let Some(st) = state {
+            st.npu_usage = Some(after);
+        }
+        lines
+    } else {
+        if let Some(st) = state {
+            st.npu_usage = Some(before);
+        }
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests;
 mod time;
@@ -554,6 +584,9 @@ impl SystemInfo {
         // it after them.
         let want_disk_io = should_collect("disk-io") || should_collect("disk io");
         let want_net_io = should_collect("net-io") || should_collect("net io");
+        let want_npu_usage = should_collect("npu-usage")
+            || should_collect("npu usage")
+            || should_collect("npu_usage");
         let prev_disk_io = if want_disk_io {
             state.as_deref_mut().and_then(|s| s.disk_io.take())
         } else {
@@ -570,6 +603,14 @@ impl SystemInfo {
             }
             None
         };
+        let prev_npu_usage = if want_npu_usage {
+            state.as_deref_mut().and_then(|s| s.npu_usage.take())
+        } else {
+            if let Some(st) = state.as_deref_mut() {
+                st.npu_usage = None;
+            }
+            None
+        };
         let disk_io_0 = if want_disk_io {
             Some(
                 prev_disk_io
@@ -583,6 +624,15 @@ impl SystemInfo {
                 prev_net_io
                     .unwrap_or_else(|| (crate::io::sample_net_io(), std::time::Instant::now())),
             )
+        } else {
+            None
+        };
+        let npu_usage_0 = if want_npu_usage {
+            prev_npu_usage.map(|s| (s, None)).or_else(|| {
+                let sampled_at = std::time::Instant::now();
+                crate::timing::timed("npu-usage-init", crate::npu_usage::sample_npu_usage)
+                    .map(|sample| (sample, Some(sampled_at)))
+            })
         } else {
             None
         };
@@ -1676,54 +1726,67 @@ impl SystemInfo {
         // the second sample afterwards folds any such wait into the window instead of paying
         // for it twice. The floor below therefore only ever fires for a request so small that
         // neither the concurrent scope nor a prior `--watch` tick filled it.
-        let (disk_io, net_io) = if disk_io_0.is_some() || net_io_0.is_some() {
-            let floor = std::time::Duration::from_millis(100);
-            let min_elapsed = [
-                disk_io_0.as_ref().map(|(_, t)| t.elapsed()),
-                net_io_0.as_ref().map(|(_, t)| t.elapsed()),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(floor);
-            if min_elapsed < floor {
-                std::thread::sleep(floor - min_elapsed);
-            }
-            let disk_io = if let Some((before, t0)) = disk_io_0 {
-                let after = crate::io::sample_disk_io();
-                let t1 = std::time::Instant::now();
-                let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
-                let lines = crate::io::compute_rates(&before, &after, elapsed_secs)
-                    .iter()
-                    .map(|r| crate::io::format_io_line(r, "R", "W"))
-                    .collect();
-                if let Some(st) = state.as_deref_mut() {
-                    st.disk_io = Some((after, t1));
+        let (disk_io, net_io, npu_usage) =
+            if disk_io_0.is_some() || net_io_0.is_some() || npu_usage_0.is_some() {
+                let floor = std::time::Duration::from_millis(100);
+                let min_elapsed = [
+                    disk_io_0.as_ref().map(|(_, t)| t.elapsed()),
+                    net_io_0.as_ref().map(|(_, t)| t.elapsed()),
+                    npu_usage_0
+                        .as_ref()
+                        .and_then(|(_, t_opt)| t_opt.map(|t| t.elapsed())),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(floor);
+                if min_elapsed < floor {
+                    std::thread::sleep(floor - min_elapsed);
                 }
-                lines
+                let disk_io = if let Some((before, t0)) = disk_io_0 {
+                    let after = crate::io::sample_disk_io();
+                    let t1 = std::time::Instant::now();
+                    let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
+                    let lines = crate::io::compute_rates(&before, &after, elapsed_secs)
+                        .iter()
+                        .map(|r| crate::io::format_io_line(r, "R", "W"))
+                        .collect();
+                    if let Some(st) = state.as_deref_mut() {
+                        st.disk_io = Some((after, t1));
+                    }
+                    lines
+                } else {
+                    Vec::new()
+                };
+                let net_io = if let Some((before, t0)) = net_io_0 {
+                    let after = crate::io::sample_net_io();
+                    let t1 = std::time::Instant::now();
+                    let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
+                    let rates = crate::io::compute_rates(&before, &after, elapsed_secs);
+                    let lines = crate::io::select_net_rates(rates, active_interface.as_deref())
+                        .iter()
+                        .map(|r| crate::io::format_io_line(r, "RX", "TX"))
+                        .collect();
+                    if let Some(st) = state.as_deref_mut() {
+                        st.net_io = Some((after, t1));
+                    }
+                    lines
+                } else {
+                    Vec::new()
+                };
+                let npu_usage = if let Some((before, _)) = npu_usage_0 {
+                    finish_npu_usage_sample(
+                        before,
+                        crate::npu_usage::sample_npu_usage(),
+                        state.as_deref_mut(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                (disk_io, net_io, npu_usage)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new())
             };
-            let net_io = if let Some((before, t0)) = net_io_0 {
-                let after = crate::io::sample_net_io();
-                let t1 = std::time::Instant::now();
-                let elapsed_secs = t1.saturating_duration_since(t0).as_secs_f64();
-                let rates = crate::io::compute_rates(&before, &after, elapsed_secs);
-                let lines = crate::io::select_net_rates(rates, active_interface.as_deref())
-                    .iter()
-                    .map(|r| crate::io::format_io_line(r, "RX", "TX"))
-                    .collect();
-                if let Some(st) = state.as_deref_mut() {
-                    st.net_io = Some((after, t1));
-                }
-                lines
-            } else {
-                Vec::new()
-            };
-            (disk_io, net_io)
-        } else {
-            (Vec::new(), Vec::new())
-        };
 
         let top = if want_top {
             #[cfg(target_os = "macos")]
@@ -1978,6 +2041,7 @@ impl SystemInfo {
             power_profile,
             gpu_usage,
             npu,
+            npu_usage,
         })
     }
 }

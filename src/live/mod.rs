@@ -18,6 +18,7 @@ mod cpu;
 mod gpu;
 mod io;
 mod memory;
+mod npu;
 mod process;
 mod sensors;
 
@@ -27,9 +28,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 pub use cpu::{CoreKind, CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage};
-pub use gpu::GpuLiveSnapshot;
+pub use gpu::{GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot};
 pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
+pub use npu::NpuLiveSnapshot;
 pub use process::{send_process_signal, ProcessSignal, ProcessSnapshot, ProcessState, SignalError};
 pub use sensors::{
     BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
@@ -63,8 +65,10 @@ impl LiveMask {
     pub const BATTERY: Self = Self(1 << 7);
     /// Full process table with CPU/memory/I/O rates and PID-reuse discriminators.
     pub const PROCESSES: Self = Self(1 << 8);
+    /// Live NPU utilization, memory, and frequency metrics.
+    pub const NPU: Self = Self(1 << 9);
     /// All supported live telemetry subsystems.
-    pub const ALL: Self = Self(0x01FF);
+    pub const ALL: Self = Self(0x03FF);
 
     /// Returns an empty [`LiveMask`].
     pub const fn empty() -> Self {
@@ -229,6 +233,8 @@ pub struct LiveSnapshot {
     pub memory: Option<MemorySnapshot>,
     /// GPU snapshots when [`LiveMask::GPU`] was requested.
     pub gpus: Option<Vec<GpuLiveSnapshot>>,
+    /// NPU snapshots when [`LiveMask::NPU`] was requested.
+    pub npus: Option<Vec<NpuLiveSnapshot>>,
     /// Disk I/O snapshots when [`LiveMask::DISK_IO`] was requested.
     pub disk_io: Option<Vec<DiskIoSnapshot>>,
     /// Filesystem snapshots when [`LiveMask::FILESYSTEMS`] was requested.
@@ -249,6 +255,7 @@ pub struct LiveCollector {
     cpu: cpu::CpuCollector,
     memory: memory::MemoryCollector,
     gpu: gpu::GpuCollector,
+    npu: npu::NpuCollector,
     io: io::IoCollector,
     sensors: sensors::SensorsCollector,
     process: process::ProcessCollector,
@@ -274,6 +281,7 @@ impl LiveCollector {
             cpu: cpu::CpuCollector::new(&topology),
             memory: memory::MemoryCollector::new(),
             gpu: gpu::GpuCollector::new(),
+            npu: npu::NpuCollector::new(),
             io: io::IoCollector::new(options.include_fuse, options.include_loopback),
             sensors: sensors::SensorsCollector::new(),
             process: process::ProcessCollector::new(),
@@ -317,6 +325,7 @@ impl LiveCollector {
                 .contains(LiveMask::MEMORY)
                 .then(|| self.memory.sample()),
             gpus: mask.contains(LiveMask::GPU).then(|| self.gpu.sample()),
+            npus: mask.contains(LiveMask::NPU).then(|| self.npu.sample()),
             disk_io: mask
                 .contains(LiveMask::DISK_IO)
                 .then(|| self.io.sample_disk_io()),
@@ -355,7 +364,10 @@ mod tests {
         assert_serialize::<CpuSnapshot>();
         assert_serialize::<MemorySnapshot>();
         assert_serialize::<ZramSnapshot>();
+        assert_serialize::<GpuEngineKind>();
+        assert_serialize::<GpuEngineSnapshot>();
         assert_serialize::<GpuLiveSnapshot>();
+        assert_serialize::<NpuLiveSnapshot>();
         assert_serialize::<DiskIoSnapshot>();
         assert_serialize::<FilesystemSnapshot>();
         assert_serialize::<NetIoSnapshot>();
@@ -392,5 +404,59 @@ mod tests {
         let second = collector.sample_masked(LiveMask::CPU | LiveMask::MEMORY);
         assert!(second.elapsed_secs >= 0.0);
         assert!(second.memory.unwrap().total_bytes > 0);
+    }
+
+    #[test]
+    fn live_collector_all_subsystems_round_trip() {
+        let hw = StaticHardware::detect();
+        assert!(!hw.os.is_empty());
+
+        let mut collector = LiveCollector::new();
+        let first = collector.sample();
+        assert!(first.cpu.is_some());
+        assert!(first.memory.is_some());
+        assert!(first.gpus.is_some());
+        assert!(first.npus.is_some());
+        assert!(first.disk_io.is_some());
+        assert!(first.filesystems.is_some());
+        assert!(first.net_io.is_some());
+        assert!(first.sensors.is_some());
+        assert!(first.processes.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let second = collector.sample();
+        assert!(second.elapsed_secs > 0.0);
+        let cpu = second.cpu.expect("cpu snapshot");
+        assert!(cpu.total.total_pct.is_finite());
+        assert!(second.memory.expect("memory snapshot").total_bytes > 0);
+        if let Some(gpus) = second.gpus {
+            for gpu in gpus {
+                for engine in gpu.engines {
+                    assert!(!engine.name.is_empty());
+                    assert!(
+                        (0.0..=100.0).contains(&engine.util_pct),
+                        "out-of-range engine util: {engine:?}"
+                    );
+                }
+            }
+        }
+        if let Some(npus) = second.npus {
+            for npu in npus {
+                assert!(!npu.name.is_empty());
+                if let Some(pct) = npu.util_pct {
+                    assert!(pct <= 100);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(sensors) = second.sensors {
+                for temp in sensors.temperatures {
+                    if temp.label.to_ascii_lowercase().contains("nand") {
+                        assert_eq!(temp.category, SensorCategory::Storage);
+                    }
+                }
+            }
+        }
     }
 }
