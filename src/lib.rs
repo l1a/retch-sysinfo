@@ -22,6 +22,7 @@ pub mod gamepad;
 pub mod gpu;
 pub mod gpu_api;
 pub mod gpu_usage;
+pub(crate) mod http;
 pub mod input;
 pub mod io;
 pub mod media;

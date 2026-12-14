@@ -1358,19 +1358,12 @@ pub fn detect_gpu_apis() -> GpuApis {
     }
 }
 
-/// Windows: Vulkan and OpenCL, but not OpenGL.
+/// Windows: Vulkan, OpenGL (via WGL hidden window), and OpenCL.
 ///
-/// The Vulkan and OpenCL probes are the *same code* as Linux — those APIs are identical
-/// across platforms and only the loader filename differs, which is why the split lives in
-/// `dl` and the two `*_LIB` constants rather than in duplicated probes.
-///
-/// **OpenGL is absent here deliberately, not by oversight.** The Linux path gets a headless
-/// context through EGL (`EGL_DEFAULT_DISPLAY` plus a surfaceless `eglMakeCurrent`), and
-/// **stock Windows ships no `libEGL.dll`** — checked on a Windows 11 box that has
-/// `vulkan-1.dll`, `opengl32.dll` and `OpenCL.dll` in `System32` but no EGL at all. A
-/// Windows OpenGL version therefore needs WGL against a hidden window, which is a different
-/// mechanism rather than a different library name, so it is tracked as separate work
-/// (NOTES.md §6a) instead of being half-done here.
+/// The Vulkan and OpenCL probes share the same core logic as Linux and macOS — those APIs
+/// are identical across platforms and only the loader filename differs (`dl` + `*_LIB` constants).
+/// Stock Windows does not ship `libEGL.dll`, so OpenGL queries WGL against a temporary hidden
+/// window and cleans up the registered window class via a Drop guard.
 #[cfg(target_os = "windows")]
 pub fn detect_gpu_apis() -> GpuApis {
     GpuApis {

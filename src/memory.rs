@@ -366,7 +366,7 @@ fn detect_linux() -> Option<String> {
 /// Apple Silicon publishes the unified memory's size and type on `IODeviceTree:/chosen`
 /// (`dram-size`, `dram-type`), which is where `system_profiler` itself reads them. Asking
 /// IOKit directly costs well under a millisecond; spawning `system_profiler` cost
-/// 87–147 ms on chani (M3 Pro) and was the whole critical path of the default mode.
+/// 87–147 ms on an Apple M3 Pro Mac and was the whole critical path of the default mode.
 /// Intel Macs have no such properties, so they (and anything else the device tree
 /// cannot answer) still go through `system_profiler`.
 #[cfg(target_os = "macos")]
@@ -998,7 +998,7 @@ Memory Device
 
     #[test]
     fn device_tree_dram_formats_like_system_profiler() {
-        // chani (M3 Pro, macOS 27): `dram-size` = 0x4_8000_0000, `dram-type` = "LPDDR5",
+        // Apple M3 Pro: `dram-size` = 0x4_8000_0000, `dram-type` = "LPDDR5",
         // `dram-vendor` = "Hynix".
         let slot = dimm_from_device_tree(0x4_8000_0000, "LPDDR5", Some("Hynix")).unwrap();
         assert_eq!(

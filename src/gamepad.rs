@@ -150,7 +150,7 @@ mod windows_predicate_tests {
 
     #[test]
     fn rejects_the_hid_controllers_that_are_not_gamepads() {
-        // Verbatim from arrakis (ASUS ProArt PX13, Windows 11): both are HIDClass nodes
+        // Verbatim from a Windows 11 laptop (ASUS ProArt PX13): both are HIDClass nodes
         // with "controller" in the name, and the machine has no gamepad attached.
         let multi_axis = ids(&[
             r"HID\VEN_ASUS&DEV_2020&Col01",

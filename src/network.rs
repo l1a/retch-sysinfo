@@ -121,24 +121,54 @@ fn match_active_interface(
         .map(|(name, _)| name)
 }
 
+const PUBLIC_IP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PUBLIC_IP_CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(800);
+const PUBLIC_IP_DIRECT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1100);
+
+fn resolve_public_ip_with(
+    has_https_proxy: bool,
+    direct: impl FnOnce() -> Option<String>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if has_https_proxy {
+        return fallback();
+    }
+    direct().and_then(|b| parse_public_ip(&b)).or_else(fallback)
+}
+
 /// Fetches the public IP address from `ipinfo.io/ip` (best-effort, 2 s timeout).
 ///
 /// ipinfo.io rather than ipify since v0.20.2: ~96 ms against ~123 ms, 30 runs each, and
 /// steadier (sd 5 vs 14 ms); it is the probe that bounds `--long`'s concurrent scope. Both
 /// publish only IPv4 addresses, so the field still reports the IPv4 address.
 ///
-/// `curl -f` makes an HTTP error a failure, and `parse_public_ip` rejects anything that
-/// is not a single address. Until v0.20.2 neither check existed, so an error page, a
-/// rate-limit notice or a captive portal's HTML would have been printed as the IP.
+/// Plain HTTP/1.1 runs in-process with IPv4-first DNS resolution (avoiding `curl` fork+TLS
+/// and dual-stack `AAAA` races), falling back to HTTPS `curl` if an HTTPS/HTTP proxy is
+/// configured, direct transport or HTTP returns an error/redirect, or the port-80 body is
+/// not a single valid IP address. `parse_public_ip` rejects anything that is not a single
+/// address so an error page, rate-limit notice, or captive portal HTML is never printed as
+/// the IP.
 pub fn detect_public_ip() -> Option<String> {
-    let out = std::process::Command::new("curl")
-        .args(["-sf", "--max-time", "2", "https://ipinfo.io/ip"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_public_ip(&String::from_utf8_lossy(&out.stdout))
+    let now = std::time::Instant::now();
+    let deadline = now + PUBLIC_IP_TIMEOUT;
+    let direct_deadline = now + PUBLIC_IP_DIRECT_BUDGET;
+    resolve_public_ip_with(
+        crate::http::has_https_proxy(),
+        || {
+            crate::http::http_get_plain(
+                "ipinfo.io",
+                "/ip",
+                PUBLIC_IP_CONNECT_BUDGET,
+                direct_deadline,
+            )
+        },
+        || {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let max_time = crate::http::remaining_curl_max_time(remaining, PUBLIC_IP_TIMEOUT)?;
+            crate::http::curl_get("https://ipinfo.io/ip", &max_time)
+                .and_then(|b| parse_public_ip(&b))
+        },
+    )
 }
 
 /// Accepts a response only if, trimmed, it is exactly one IPv4 or IPv6 address.
@@ -2168,7 +2198,7 @@ mod tests {
 
     #[test]
     fn interfaces_sort_by_name_with_numbers_in_numeric_order() {
-        // Names from chani's `--long` (macOS 27), deliberately out of order, plus the
+        // Names from a macOS Apple Silicon `--long` run, deliberately out of order, plus the
         // cases a plain string sort gets wrong: en10 before en2, utun100 before utun2.
         let input = [
             "utun100", "en10", "en2", "lo0", "bridge0", "utun2", "awdl0", "en0", "anpi1", "gif0",
@@ -2246,6 +2276,48 @@ mod tests {
             "two values"
         );
         assert_eq!(parse_public_ip("203.0.113.999"), None, "not an address");
+    }
+
+    #[test]
+    fn resolve_public_ip_with_handles_fallback_and_proxy() {
+        // Direct Ok with valid IP returns without touching fallback.
+        assert_eq!(
+            resolve_public_ip_with(
+                false,
+                || Some("203.0.113.7\n".to_string()),
+                || panic!("fallback must not run on valid direct IP")
+            )
+            .as_deref(),
+            Some("203.0.113.7")
+        );
+
+        // Plain HTTP captive-portal / interception HTML falls through to HTTPS fallback.
+        assert_eq!(
+            resolve_public_ip_with(
+                false,
+                || Some("<html>blocked</html>".to_string()),
+                || Some("198.51.100.42".to_string())
+            )
+            .as_deref(),
+            Some("198.51.100.42")
+        );
+
+        // Plain-HTTP failure (non-200 status, timeout, or redirect) falls back to HTTPS.
+        assert_eq!(
+            resolve_public_ip_with(false, || None, || Some("198.51.100.77".to_string())).as_deref(),
+            Some("198.51.100.77")
+        );
+
+        // HTTPS proxy skips direct plain HTTP and goes straight to fallback.
+        assert_eq!(
+            resolve_public_ip_with(
+                true,
+                || panic!("direct plain HTTP must be skipped when HTTPS proxy is set"),
+                || Some("198.51.100.99".to_string())
+            )
+            .as_deref(),
+            Some("198.51.100.99")
+        );
     }
 
     // ── parse_sockaddr ────────────────────────────────────────────────────────

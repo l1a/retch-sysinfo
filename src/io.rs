@@ -636,7 +636,7 @@ mod mac_ffi {
 mod tests {
     use super::*;
 
-    /// Verbatim `/proc/diskstats` excerpt from a Fedora 44 host (corrino): one NVMe whole
+    /// Verbatim `/proc/diskstats` excerpt from a Fedora x86_64 host: one NVMe whole
     /// disk, three of its partitions, and a zram device.
     const DISKSTATS: &str = "\
  259       0 nvme0n1 881658 6545 23259904 398678 110634 278 3327562 320368 0 53695 721779 6070 0 2002840 1798 2314 934

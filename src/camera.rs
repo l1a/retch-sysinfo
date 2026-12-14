@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn test_collect_v4l2_cameras_filters_intel_ipu6_pipeline() {
-        // Verbatim `/sys/class/video4linux/*` inventory from `rabban`
-        // (Dell XPS 13 Plus 9320, 12th Gen Intel Core i7-1260P with IPU6 MIPI camera):
+        // Verbatim `/sys/class/video4linux/*` inventory from a Dell XPS 13 Plus 9320
+        // (12th Gen Intel Core i7-1260P with IPU6 MIPI camera):
         // 4 CSI-2 receivers, 1 MEI IVSC CSI bridge, 1 I2C camera sensor (`ov01a10 17-0036`
         // with `device/physical_location/panel` = `"front\n"`), and 32 ISP DMA capture queues
         // (`Intel IPU6 ISYS Capture 0..31`).

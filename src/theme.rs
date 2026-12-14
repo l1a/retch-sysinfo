@@ -1776,7 +1776,7 @@ output * bg /usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png fill
 
     #[test]
     fn test_parse_noctalia_wallpaper() {
-        // Verbatim [wallpaper] section from corrino's ~/.local/state/noctalia/settings.toml
+        // Verbatim [wallpaper] section from a Linux host's ~/.local/state/noctalia/settings.toml
         let settings = r#"
 [theme]
 builtin = "Noctalia"

@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(decode_sockaddr_inet(&raw_unknown), None);
     }
 
-    /// Verbatim `GetIfTable2` rows from a Windows 11 host (arrakis), as
+    /// Verbatim `GetIfTable2` rows from a Windows 11 x86_64 host, as
     /// `(alias, Type, InterfaceAndOperStatusFlags)`. Kept as data rather than reading the
     /// live table so the test asserts against a fixed machine's interfaces rather than
     /// whatever is plugged into the one running it — the #155/v0.6.2 pattern.

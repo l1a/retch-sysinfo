@@ -214,7 +214,7 @@ fn terminal_from_process_name(name: &str) -> Option<&'static str> {
 ///    processes inherit it — a terminal launched *from* a Windows Terminal tab still carries
 ///    it — and an ancestor that really is a terminal is the stronger evidence. It is still
 ///    needed because the walk is bounded: from an agent or a nested shell, Windows Terminal
-///    can sit above the walk's reach (six levels up, measured on arrakis). It is deliberately
+///    can sit above the walk's reach (six levels up on Windows). It is deliberately
 ///    not Windows-only: Windows Terminal forwards it into WSL through `WSLENV`, where no
 ///    process walk can see the Windows side at all.
 /// 4. `TERM`, when it names something more specific than a generic xterm.
@@ -317,7 +317,7 @@ fn resolve_terminal(env: impl Fn(&str) -> Option<String>, ancestors: &[String]) 
 /// A Store (MSIX) install runs from
 /// `…\WindowsApps\<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>\WindowsTerminal.exe`,
 /// and `<Version>` is the version Windows Terminal reports for itself — `1.24.11911.0` on
-/// arrakis, matching fastfetch. The executable's own file-version resource says
+/// a Windows 11 laptop, matching fastfetch. The executable's own file-version resource says
 /// `1.24.2607.10001` for that same install, an internal build number that matches neither,
 /// so it is deliberately not used. An unpackaged install has no such folder: `None`.
 #[cfg(any(target_os = "windows", test))]
@@ -2160,7 +2160,7 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The process chain above a `retch` launched from an agent session on arrakis,
+    /// The process chain above a `retch` launched from an agent session on Windows 11,
     /// verbatim and nearest first, cut at 6 processes as `detect_terminal` originally cut it.
     /// `WindowsTerminal.exe` was the next process up — one past the 6-process reach.
     const ARRAKIS_AGENT_CHAIN: [&str; 6] = [
@@ -2296,7 +2296,7 @@ mod tests {
 
     #[test]
     fn test_windows_terminal_package_version() {
-        // Verbatim from arrakis: the Store install fastfetch reports as 1.24.11911.0.
+        // Verbatim from Windows 11 x86_64: the Store install fastfetch reports as 1.24.11911.0.
         assert_eq!(
             windows_terminal_package_version(
                 r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.11911.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe"

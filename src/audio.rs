@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn hda_codec_names_match_the_proc_codec_line() {
-        // Verbatim from arrakis: `/proc/asound/card0/codec#0` says `Codec: ATI R6xx HDMI`,
+        // Verbatim from an AMD Ryzen Linux laptop: `/proc/asound/card0/codec#0` says `Codec: ATI R6xx HDMI`,
         // and `/sys/bus/hdaudio/devices/hdaudioC0D0` has vendor `ATI`, chip `R6xx HDMI`.
         let bus = fake_bus("one", &[("hdaudioC0D0", Some("ATI"), Some("R6xx HDMI"))]);
         assert_eq!(hda_codec_names(&bus), vec!["ATI R6xx HDMI".to_string()]);

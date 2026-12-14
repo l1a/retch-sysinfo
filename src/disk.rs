@@ -835,7 +835,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_format_macos_disk_apple_silicon() {
-        // chani (M-series), disk0: IOEmbeddedNVMeBlockDevice, `Physical Interconnect` =
+        // Apple M-series, disk0: IOEmbeddedNVMeBlockDevice, `Physical Interconnect` =
         // "Apple Fabric", `Medium Type` = "Solid State". Same label the diskutil parser gave.
         let d = mac_disk(
             "APPLE SSD AP1024Z",
@@ -901,7 +901,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_macos_volume_entry_keeps_what_sysinfo_kept() {
-        // The 13 mounts of chani (macOS 27), with CoreFoundation's flags. sysinfo kept
+        // The 13 mounts of a macOS Apple Silicon host, with CoreFoundation's flags. sysinfo kept
         // exactly `/` and `/System/Volumes/Data`; note Data is browsable to CoreFoundation
         // although its statfs flags carry MNT_DONTBROWSE, which is why the flag is read
         // from CoreFoundation and not from f_flags.

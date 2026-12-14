@@ -870,7 +870,7 @@ garbage line without commas
         assert_eq!(lookup_amdgpu_ids_in("", "1586", "C1"), None);
     }
 
-    // Verbatim /run/udev/data/+pci:0000:01:00.0 from corrino (Fedora 44, NVIDIA MX550).
+    // Verbatim /run/udev/data/+pci:0000:01:00.0 from a Fedora x86_64 host with NVIDIA MX550.
     const UDEV_PCI_NVIDIA: &str = "\
 I:8821999
 E:SYSTEMD_WANTS=nvidia-fallback.service
@@ -902,7 +902,7 @@ V:1
         assert_eq!(parse_udev_pci_model(""), None);
     }
 
-    // Verbatim head of /proc/driver/nvidia/gpus/0000:01:00.0/information from corrino.
+    // Verbatim head of /proc/driver/nvidia/gpus/0000:01:00.0/information from the same NVIDIA MX550 host.
     const NVIDIA_PROC_INFO: &str = "\
 Model: \t\t NVIDIA GeForce MX550
 IRQ:   \t\t 234

@@ -3435,7 +3435,7 @@ mod tests {
 
     #[test]
     fn test_parse_apple_silicon_firmware() {
-        // Verbatim from chani (Apple M3 Pro, macOS 27.2): IODeviceTree:/chosen
+        // Verbatim from Apple M3 Pro: IODeviceTree:/chosen
         assert_eq!(
             parse_apple_silicon_firmware("mBoot-20457.41.3"),
             (
@@ -3455,7 +3455,7 @@ mod tests {
 
     #[test]
     fn test_parse_sgx_max_freq_mhz_and_format_gpu() {
-        // Last two 8-byte entries from chani's IODeviceTree:/arm-io/sgx `perf-states`:
+        // Last two 8-byte entries from Apple M3 Pro IODeviceTree:/arm-io/sgx `perf-states`:
         // 0x4a076a80 = 1_242_000_000 Hz (1242 MHz), 0x52412100 = 1_380_000_000 Hz (1380 MHz).
         let bytes: [u8; 16] = [
             0x80, 0x6a, 0x07, 0x4a, 0xc0, 0x03, 0x00, 0x00, 0x00, 0x21, 0x41, 0x52, 0xc0, 0x03,
@@ -3475,7 +3475,7 @@ mod tests {
 
     #[test]
     fn test_format_macos_display() {
-        // Primary external 4K monitor scaled 2x (UI 1920x1080) on chani
+        // Primary external 4K monitor scaled 2x (UI 1920x1080) on macOS arm64
         assert_eq!(
             format_macos_display(
                 "LG HDR 4K",
@@ -3529,7 +3529,7 @@ mod tests {
 
     #[test]
     fn test_format_macos_wifi() {
-        // Redacted SSID on chani: 802.11ax (6), 5 GHz (2) ch 149, WPA3 Personal (11), -58 dBm (84%), 576 Mbps
+        // Redacted SSID on macOS Apple Silicon: 802.11ax (6), 5 GHz (2) ch 149, WPA3 Personal (11), -58 dBm (84%), 576 Mbps
         assert_eq!(
             format_macos_wifi(None, 6, 2, 149, 11, -58, Some(576)),
             Some(

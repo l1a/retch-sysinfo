@@ -204,6 +204,183 @@ fn audio_server_from_names(names: impl IntoIterator<Item = String>) -> &'static 
     server
 }
 
+/// Maps `pid` -> `(total_cpu_ticks, starttime_ticks)` plus the monotonic capture timestamp.
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxTopSample {
+    pub(crate) taken_at: std::time::Instant,
+    procs: std::collections::HashMap<u32, (u64, u64)>,
+}
+
+/// Parses `(comm, total_cpu_ticks, starttime_ticks, rss_pages)` from `/proc/<pid>/stat`.
+///
+/// Field indices after the closing `)` of `comm`:
+/// `11` = `utime`, `12` = `stime`, `19` = `starttime`, `21` = `rss` (in pages).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_top_stat(stat: &str) -> Option<(String, u64, u64, u64)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_string();
+    let mut rest = stat[close + 1..].split_ascii_whitespace();
+    let utime: u64 = rest.nth(11)?.parse().ok()?;
+    let stime: u64 = rest.next()?.parse().ok()?;
+    let starttime: u64 = rest.nth(6)?.parse().ok()?;
+    let rss: i64 = rest.nth(1)?.parse().ok()?;
+    let rss_pages = rss.max(0) as u64;
+    Some((comm, utime.saturating_add(stime), starttime, rss_pages))
+}
+
+/// Ranks current Linux process samples against `baseline`, returning top `limit`
+/// `(comm, pid, cpu_percent, mem_bytes)` tuples sorted by CPU% desc, memory desc, PID asc.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_linux_top_entries(
+    baseline: &std::collections::HashMap<u32, (u64, u64)>,
+    current: &[(u32, String, u64, u64, u64)],
+    elapsed_secs: f64,
+    clk_tck: u64,
+    page_size: u64,
+    limit: usize,
+) -> Vec<(String, u32, f32, u64)> {
+    let denom = if elapsed_secs > 0.0 && clk_tck > 0 {
+        elapsed_secs * (clk_tck as f64)
+    } else {
+        0.0
+    };
+    let mut entries: Vec<(String, u32, f32, u64)> = current
+        .iter()
+        .filter_map(|(pid, comm, cpu_ticks, starttime, rss_pages)| {
+            let cpu_pct = match baseline.get(pid) {
+                Some(&(prev_ticks, prev_start)) if prev_start == *starttime && denom > 0.0 => {
+                    let delta = cpu_ticks.saturating_sub(prev_ticks);
+                    (delta as f64 / denom * 100.0) as f32
+                }
+                _ => 0.0,
+            };
+            let mem_bytes = rss_pages.saturating_mul(page_size);
+            if cpu_pct <= 0.0 && mem_bytes == 0 {
+                return None;
+            }
+            Some((comm.clone(), *pid, cpu_pct, mem_bytes))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    entries.truncate(limit);
+    entries
+}
+
+/// Reads `/proc/<pid>/stat` into a reusable stack buffer in a single `read` syscall when possible.
+#[cfg(target_os = "linux")]
+fn read_proc_stat_buf(pid: u32, buf: &mut [u8; 1024]) -> Option<&str> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[total - 1] == b'\n' {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    std::str::from_utf8(&buf[..total]).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clk_tck_and_page_size() -> (u64, u64) {
+    // SAFETY: `libc::sysconf` with valid `_SC_CLK_TCK` / `_SC_PAGESIZE` constants has no
+    // memory-safety preconditions and returns a positive value or `-1` on failure.
+    let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    // SAFETY: valid POSIX `sysconf` constant, checked for `> 0` before conversion.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let clk_tck = if clk > 0 { clk as u64 } else { 100 };
+    let page_size = if page > 0 { page as u64 } else { 4096 };
+    (clk_tck, page_size)
+}
+
+/// Captures a fast `/proc/<pid>/stat` baseline across all live processes for `top` CPU% computation.
+#[cfg(target_os = "linux")]
+pub(crate) fn sample_linux_top_baseline(own_pid: u32) -> LinuxTopSample {
+    let taken_at = std::time::Instant::now();
+    let mut procs = std::collections::HashMap::with_capacity(512);
+    let mut buf = [0u8; 1024];
+    for pid in pids() {
+        if pid == own_pid {
+            continue;
+        }
+        let Some(stat) = read_proc_stat_buf(pid, &mut buf) else {
+            continue;
+        };
+        let Some((_, cpu_ticks, starttime, _)) = parse_linux_top_stat(stat) else {
+            continue;
+        };
+        procs.insert(pid, (cpu_ticks, starttime));
+    }
+    LinuxTopSample { taken_at, procs }
+}
+
+/// Finishes a `top` measurement against `baseline`, returning up to `limit` formatted
+/// `(name, pid, cpu_percent, mem_bytes)` entries alongside the next-tick baseline snapshot.
+#[cfg(target_os = "linux")]
+pub(crate) fn finish_linux_top_sample_with_next(
+    baseline: &LinuxTopSample,
+    own_pid: u32,
+    limit: usize,
+) -> (Vec<(String, u32, f32, u64)>, LinuxTopSample) {
+    let t1 = std::time::Instant::now();
+    let elapsed_secs = t1
+        .saturating_duration_since(baseline.taken_at)
+        .as_secs_f64();
+    let (clk_tck, page_size) = linux_clk_tck_and_page_size();
+    let mut next_procs = std::collections::HashMap::with_capacity(baseline.procs.len().max(256));
+    let mut current = Vec::with_capacity(baseline.procs.len().max(256));
+    let mut buf = [0u8; 1024];
+
+    for pid in pids() {
+        if pid == own_pid {
+            continue;
+        }
+        let Some(stat) = read_proc_stat_buf(pid, &mut buf) else {
+            continue;
+        };
+        let Some((comm, cpu_ticks, starttime, rss_pages)) = parse_linux_top_stat(stat) else {
+            continue;
+        };
+        next_procs.insert(pid, (cpu_ticks, starttime));
+        current.push((pid, comm, cpu_ticks, starttime, rss_pages));
+    }
+
+    let entries = compute_linux_top_entries(
+        &baseline.procs,
+        &current,
+        elapsed_secs,
+        clk_tck,
+        page_size,
+        limit,
+    );
+    (
+        entries,
+        LinuxTopSample {
+            taken_at: t1,
+            procs: next_procs,
+        },
+    )
+}
+
 /// Every process id in `/proc` (the numeric entries; threads live under each one's
 /// `task/` and are not listed here).
 #[cfg(target_os = "linux")]
@@ -419,5 +596,60 @@ mod tests {
             tasks + 16 >= processes,
             "{tasks} tasks < {processes} processes"
         );
+    }
+
+    fn full_stat(pid: u32, comm: &str, utime: u64, stime: u64, starttime: u64, rss: i64) -> String {
+        format!(
+            "{pid} ({comm}) S 1 {pid} {pid} 0 -1 4194560 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 {starttime} 1024 {rss} 0"
+        )
+    }
+
+    #[test]
+    fn parse_linux_top_stat_handles_spaces_parens_and_edge_cases() {
+        let line = full_stat(77, "Web Content) (1", 120, 30, 9988, 2500);
+        assert_eq!(
+            parse_linux_top_stat(&line),
+            Some(("Web Content) (1".to_string(), 150, 9988, 2500))
+        );
+
+        let neg_rss = full_stat(88, "kworker/0:1", 5, 1, 42, -3);
+        assert_eq!(
+            parse_linux_top_stat(&neg_rss),
+            Some(("kworker/0:1".to_string(), 6, 42, 0))
+        );
+
+        assert_eq!(parse_linux_top_stat("12 () R 1 2 3"), None);
+        assert_eq!(parse_linux_top_stat("12 (short) S 1 2 3"), None);
+    }
+
+    #[test]
+    fn compute_linux_top_entries_ranks_and_rejects_pid_reuse() {
+        let mut baseline = HashMap::new();
+        baseline.insert(10, (100, 1000));
+        baseline.insert(20, (500, 2000)); // different starttime -> PID reused!
+        baseline.insert(30, (10, 3000));
+
+        let current = vec![
+            (10, "worker".to_string(), 125, 1000, 100), // delta 25 ticks over 0.5s @100Hz = 50% CPU
+            (20, "reused".to_string(), 999, 9999, 200), // starttime mismatch -> 0% CPU, 800 KiB
+            (30, "idler".to_string(), 10, 3000, 400),   // 0% CPU, 1600 KiB
+            (40, "zero".to_string(), 0, 4000, 0),       // 0% CPU, 0 mem -> filtered out
+        ];
+
+        let top = compute_linux_top_entries(&baseline, &current, 0.5, 100, 4096, 3);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].0, "worker");
+        assert_eq!(top[0].1, 10);
+        assert!((top[0].2 - 50.0).abs() < 0.01);
+        assert_eq!(top[0].3, 100 * 4096);
+
+        // Zero-CPU processes tie-break descending by resident memory, then ascending by PID.
+        assert_eq!(top[1].0, "idler");
+        assert_eq!(top[1].2, 0.0);
+        assert_eq!(top[1].3, 400 * 4096);
+
+        assert_eq!(top[2].0, "reused");
+        assert_eq!(top[2].2, 0.0);
+        assert_eq!(top[2].3, 200 * 4096);
     }
 }
