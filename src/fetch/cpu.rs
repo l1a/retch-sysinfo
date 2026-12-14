@@ -48,7 +48,7 @@ pub(super) fn cpu_refresh_kind(
 /// What the concurrent `cpu` probe asks sysinfo for when `sys` has no CPU list: the list
 /// alone. Never frequency — on Windows that first touches performance counters, ~195 ms
 /// for a field `cpu` does not display — and never usage, which nothing there reads.
-pub(super) fn own_cpu_refresh_kind() -> sysinfo::CpuRefreshKind {
+pub(crate) fn own_cpu_refresh_kind() -> sysinfo::CpuRefreshKind {
     sysinfo::CpuRefreshKind::nothing()
 }
 
@@ -57,7 +57,7 @@ pub(super) fn own_cpu_refresh_kind() -> sysinfo::CpuRefreshKind {
 /// x86 `CPUID` brand strings are fixed 48-byte fields often padded with trailing spaces
 /// (e.g. `"AMD Ryzen 7 PRO 7840U w/ Radeon 780M Graphics  "`), which otherwise render extra
 /// spaces before `(8C / 16T)`.
-pub(super) fn trim_cpu_brand(raw: &str) -> Option<String> {
+pub(crate) fn trim_cpu_brand(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -67,7 +67,7 @@ pub(super) fn trim_cpu_brand(raw: &str) -> Option<String> {
 /// On Windows an empty brand falls back to the registry's `ProcessorNameString`: sysinfo
 /// reads the brand only through the x86 `CPUID` instruction, so on Windows on ARM it is
 /// always empty, and until v0.20.4 the field rendered as `CPU:  (12 cores)`.
-pub(super) fn cpu_brand(cpus: &[sysinfo::Cpu]) -> String {
+pub(crate) fn cpu_brand(cpus: &[sysinfo::Cpu]) -> String {
     if let Some(brand) = cpus.first().and_then(|c| trim_cpu_brand(c.brand())) {
         return brand;
     }

@@ -164,7 +164,7 @@ pub fn detect_gpu_usage() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod nvml {
+pub(crate) mod nvml {
     use super::{GpuUsageEntry, NvmlMemory, NvmlUtilization};
     use crate::gpu_api::dl;
     use std::ffi::{c_char, c_int, c_uint, c_void, CStr};

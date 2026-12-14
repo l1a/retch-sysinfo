@@ -29,6 +29,8 @@ pub(crate) mod gpu_usage;
 pub(crate) mod http;
 pub(crate) mod input;
 pub(crate) mod io;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod media;
 pub(crate) mod memory;
 pub(crate) mod motherboard;
@@ -67,6 +69,13 @@ pub use battery::{get_battery_info, BatteryInfo, BatteryState};
 pub use fetch::{CollectOptions, CollectState, SystemInfo, TempUnit};
 pub use gpu::{detect_gpus, GpuInfo};
 pub use gpu_api::{detect_gpu_apis, GpuApis};
+#[cfg(feature = "live")]
+pub use live::{
+    BatteryLiveSnapshot, CoreKind, CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage,
+    DiskIoSnapshot, FanReading, FilesystemSnapshot, GpuLiveSnapshot, LiveCollector, LiveMask,
+    LiveOptions, LiveSnapshot, MemorySnapshot, NetIoSnapshot, PowerReading, SensorCategory,
+    SensorsSnapshot, StaticHardware, TempReading, ZramSnapshot,
+};
 pub use media::{detect_media, detect_media_info, MediaInfo};
 pub use network::NetworkInterface;
 pub use weather::WeatherUnit;

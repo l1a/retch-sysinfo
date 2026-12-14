@@ -250,7 +250,7 @@ pub fn sample_disk_io() -> Vec<IoCounters> {
 /// sysfs tests `disk::detect_linux` uses: partitions carry a `partition` file, and a real
 /// block device has a `queue` directory.
 #[cfg(target_os = "linux")]
-fn is_physical_disk(name: &str) -> bool {
+pub(crate) fn is_physical_disk(name: &str) -> bool {
     if crate::disk::is_virtual_block_name(name) {
         return false;
     }
@@ -284,6 +284,11 @@ fn is_physical_disk(name: &str) -> bool {
 /// reports it, and it is `MIB_IF_ROW2.Alias`. On macOS both are the BSD interface name
 /// (`en9`): sysinfo reports it, and `if_indextoname` returns it.
 pub fn sample_net_io() -> Vec<IoCounters> {
+    sample_net_io_with_loopback(false)
+}
+
+/// Samples cumulative network byte counters per interface, optionally including loopback.
+pub(crate) fn sample_net_io_with_loopback(include_loopback: bool) -> Vec<IoCounters> {
     #[cfg(target_os = "linux")]
     {
         let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
@@ -292,7 +297,7 @@ pub fn sample_net_io() -> Vec<IoCounters> {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == "lo" || name.starts_with("lo:") {
+            if !include_loopback && (name == "lo" || name.starts_with("lo:")) {
                 continue;
             }
             let stats = entry.path().join("statistics");
@@ -312,16 +317,52 @@ pub fn sample_net_io() -> Vec<IoCounters> {
 
     #[cfg(target_os = "windows")]
     {
-        win_ffi::sample_interfaces()
+        win_ffi::sample_interfaces_with_loopback(include_loopback)
     }
 
     #[cfg(target_os = "macos")]
     {
-        mac_ffi::sample_interfaces()
+        mac_ffi::sample_interfaces_with_loopback(include_loopback)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
+        let _ = include_loopback;
+        Vec::new()
+    }
+}
+
+/// Detailed network interface counters and link state for live telemetry consumers.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NetInterfaceSample {
+    pub interface: String,
+    pub is_up: bool,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: Option<u64>,
+    pub tx_packets: Option<u64>,
+    pub rx_errors: Option<u64>,
+    pub tx_errors: Option<u64>,
+    pub link_speed_mbps: Option<u64>,
+}
+
+/// Samples detailed network interface stats off Linux, optionally including loopback.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sample_net_stats_with_loopback(include_loopback: bool) -> Vec<NetInterfaceSample> {
+    #[cfg(target_os = "windows")]
+    {
+        win_ffi::sample_interfaces_detailed(include_loopback)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        mac_ffi::sample_interfaces_detailed(include_loopback)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = include_loopback;
         Vec::new()
     }
 }
@@ -489,14 +530,32 @@ mod win_ffi {
     }
 
     /// Reads cumulative per-interface byte counters via the shared `GetIfTable2`
-    /// enumeration, which has already excluded NDIS filter instances and loopback.
-    pub fn sample_interfaces() -> Vec<IoCounters> {
-        crate::win_iftable::interfaces()
+    /// enumeration, excluding NDIS filter instances and optionally including loopback.
+    pub fn sample_interfaces_with_loopback(include_loopback: bool) -> Vec<IoCounters> {
+        crate::win_iftable::interfaces_with_loopback(include_loopback)
             .into_iter()
             .map(|row| IoCounters {
                 device: row.name,
                 read: row.in_octets,
                 write: row.out_octets,
+            })
+            .collect()
+    }
+
+    /// Reads detailed per-interface counters and operational state via `GetIfTable2`.
+    pub fn sample_interfaces_detailed(include_loopback: bool) -> Vec<super::NetInterfaceSample> {
+        crate::win_iftable::interfaces_with_loopback(include_loopback)
+            .into_iter()
+            .map(|row| super::NetInterfaceSample {
+                interface: row.name,
+                is_up: row.is_up,
+                rx_bytes: row.in_octets,
+                tx_bytes: row.out_octets,
+                rx_packets: Some(row.in_packets),
+                tx_packets: Some(row.out_packets),
+                rx_errors: Some(row.in_errors),
+                tx_errors: Some(row.out_errors),
+                link_speed_mbps: row.link_speed_mbps,
             })
             .collect()
     }
@@ -557,7 +616,20 @@ mod mac_ffi {
     /// That keeps the vocabulary identical to `active_interface`'s (`en9` here, confirmed
     /// against the live `Net` field) without this module having to know the sockaddr
     /// layout at all.
-    pub(super) fn sample_interfaces() -> Vec<IoCounters> {
+    pub(super) fn sample_interfaces_with_loopback(include_loopback: bool) -> Vec<IoCounters> {
+        sample_interfaces_detailed(include_loopback)
+            .into_iter()
+            .map(|s| IoCounters {
+                device: s.interface,
+                read: s.rx_bytes,
+                write: s.tx_bytes,
+            })
+            .collect()
+    }
+
+    pub(super) fn sample_interfaces_detailed(
+        include_loopback: bool,
+    ) -> Vec<super::NetInterfaceSample> {
         let mut out = Vec::new();
         let mut mib: [i32; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0];
 
@@ -604,8 +676,8 @@ mod mac_ffi {
                 // NOTE: read these fields by COPY, never by reference. `if_data64` is
                 // 4-byte aligned but its counters are `u64`, so `&hdr.ifm_data.ifi_ibytes`
                 // is a misaligned reference — undefined behaviour even if never
-                // dereferenced, and rejected by rustc as E0793. Copying into the struct
-                // literal below is what keeps this sound.
+                // dereferenced, and rejected by rustc as E0793. Copying into locals and
+                // struct fields below is what keeps this sound.
                 if hdr.ifm_type == RTM_IFINFO2 {
                     let mut namebuf = [0i8; libc::IF_NAMESIZE];
                     let np = libc::if_indextoname(hdr.ifm_index as u32, namebuf.as_mut_ptr());
@@ -613,11 +685,22 @@ mod mac_ffi {
                         let name = CStr::from_ptr(namebuf.as_ptr())
                             .to_string_lossy()
                             .to_string();
-                        if !is_loopback(&name) {
-                            out.push(IoCounters {
-                                device: name,
-                                read: hdr.ifm_data.ifi_ibytes,
-                                write: hdr.ifm_data.ifi_obytes,
+                        if include_loopback || !is_loopback(&name) {
+                            let flags = hdr.ifm_flags;
+                            let bps = hdr.ifm_data.ifi_baudrate;
+                            out.push(super::NetInterfaceSample {
+                                interface: name,
+                                is_up: (flags & (libc::IFF_UP | libc::IFF_RUNNING))
+                                    == (libc::IFF_UP | libc::IFF_RUNNING),
+                                rx_bytes: hdr.ifm_data.ifi_ibytes,
+                                tx_bytes: hdr.ifm_data.ifi_obytes,
+                                rx_packets: Some(hdr.ifm_data.ifi_ipackets),
+                                tx_packets: Some(hdr.ifm_data.ifi_opackets),
+                                rx_errors: Some(hdr.ifm_data.ifi_ierrors),
+                                tx_errors: Some(hdr.ifm_data.ifi_oerrors),
+                                link_speed_mbps: (bps > 0)
+                                    .then_some(bps / 1_000_000)
+                                    .filter(|&m| m > 0),
                             });
                         }
                     }
@@ -625,7 +708,7 @@ mod mac_ffi {
                 off += msglen;
             }
         }
-        out.sort_by(|a, b| a.device.cmp(&b.device));
+        out.sort_by(|a, b| a.interface.cmp(&b.interface));
         out
     }
 

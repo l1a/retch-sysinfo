@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: 2026 Ken Tobias
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Numeric, stateful live-telemetry engine for interactive monitors (Linux, macOS, Windows).
+//!
+//! Unlike [`crate::SystemInfo::collect`], which formats one-shot strings for CLI display,
+//! this module exposes raw numeric snapshots (`#[non_exhaustive]`, [`serde::Serialize`]) and
+//! a persistent [`LiveCollector`] that carries counter baselines across ticks with zero sleeps.
+//!
+//! Enable only this surface (without bundled C SQLite used by Linux package counting) via:
+//!
+//! ```toml
+//! [dependencies]
+//! retch-sysinfo = { version = "0.3", default-features = false, features = ["live"] }
+//! ```
+
+mod cpu;
+mod gpu;
+mod io;
+mod memory;
+mod sensors;
+
+use std::ops::{BitAnd, BitOr};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+pub use cpu::{CoreKind, CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage};
+pub use gpu::GpuLiveSnapshot;
+pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
+pub use memory::{MemorySnapshot, ZramSnapshot};
+pub use sensors::{
+    BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
+};
+
+/// Bitmask selecting which telemetry subsystems [`LiveCollector::sample_masked`] refreshes.
+///
+/// Each subsystem maintains its own timestamp baseline, so polling slow groups (such as
+/// filesystems or battery) less frequently than CPU/network/disk keeps rate calculations exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LiveMask(u16);
+
+impl LiveMask {
+    /// Empty mask (refreshes only timestamp, uptime, and load average).
+    pub const EMPTY: Self = Self(0);
+    /// Aggregate and per-core CPU utilization, frequency, and scheduler counters.
+    pub const CPU: Self = Self(1 << 0);
+    /// RAM breakdown, swap, and Linux ZRAM compression metrics.
+    pub const MEMORY: Self = Self(1 << 1);
+    /// Live GPU utilization, VRAM, thermals, clocks, and power draw.
+    pub const GPU: Self = Self(1 << 2);
+    /// Physical whole-disk throughput, IOPS, and busy time.
+    pub const DISK_IO: Self = Self(1 << 3);
+    /// Logical mounted filesystem capacities and utilization.
+    pub const FILESYSTEMS: Self = Self(1 << 4);
+    /// Per-interface network throughput, packet rates, errors, and link state.
+    pub const NET_IO: Self = Self(1 << 5);
+    /// Hardware temperatures, fan RPMs, and RAPL/hwmon power readings.
+    pub const SENSORS: Self = Self(1 << 6);
+    /// Primary battery charge, health, electrical draw, and cycle count.
+    pub const BATTERY: Self = Self(1 << 7);
+    /// All supported live telemetry subsystems.
+    pub const ALL: Self = Self(0x00FF);
+
+    /// Returns an empty [`LiveMask`].
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    /// Returns `true` if every bit in `other` is set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns the union of two masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl Default for LiveMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl BitOr for LiveMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitAnd for LiveMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+/// Configuration controlling optional live-telemetry probes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveOptions {
+    /// Include `fuse.*` mounts in filesystem snapshots (disabled by default to avoid blocking).
+    pub include_fuse: bool,
+    /// Include loopback (`lo` / `lo0`) interfaces in network snapshots.
+    pub include_loopback: bool,
+}
+
+impl LiveOptions {
+    /// Creates default [`LiveOptions`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables `fuse.*` filesystem inclusion.
+    pub fn with_include_fuse(mut self, include_fuse: bool) -> Self {
+        self.include_fuse = include_fuse;
+        self
+    }
+
+    /// Enables or disables loopback interface inclusion.
+    pub fn with_include_loopback(mut self, include_loopback: bool) -> Self {
+        self.include_loopback = include_loopback;
+        self
+    }
+}
+
+/// Static hardware and OS metadata intended to be probed once at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct StaticHardware {
+    /// Operating system name and version.
+    pub os: String,
+    /// Kernel version string, if available.
+    pub kernel: Option<String>,
+    /// System hostname, if available.
+    pub hostname: Option<String>,
+    /// CPU instruction set architecture (for example `"x86_64"` or `"aarch64"`).
+    pub arch: String,
+    /// CPU model brand string.
+    pub cpu_brand: String,
+    /// Core counts and optional P/E hybrid topology.
+    pub cpu_topology: CpuTopology,
+    /// Formatted CPU cache hierarchy summary, if available.
+    pub cpu_cache: Option<String>,
+    /// Overall `(min_khz, max_khz)` CPU frequency range, if available.
+    pub cpu_freq_range_khz: Option<(u64, u64)>,
+    /// Detected graphics adapters.
+    pub gpus: Vec<crate::GpuInfo>,
+    /// Detected Neural Processing Units (NPUs).
+    pub npus: Vec<String>,
+    /// Formatted physical memory DIMM summary, if available.
+    pub dimm_info: Option<String>,
+    /// Formatted descriptions of detected physical storage drives.
+    pub physical_disks: Vec<String>,
+    /// Total physical RAM in bytes.
+    pub total_memory_bytes: u64,
+    /// Total configured swap space in bytes.
+    pub total_swap_bytes: u64,
+}
+
+impl StaticHardware {
+    /// Probes static OS and hardware metadata once for reuse across live refresh ticks.
+    pub fn detect() -> Self {
+        let os = sysinfo::System::long_os_version()
+            .ok()
+            .or_else(|| sysinfo::System::name().ok())
+            .unwrap_or_else(|| "Unknown OS".to_string());
+        let kernel = sysinfo::System::kernel_version().ok();
+        let hostname = sysinfo::System::host_name().ok();
+        let arch = sysinfo::System::cpu_arch();
+
+        let (cpu_brand, total_memory_bytes, total_swap_bytes) =
+            match sysinfo::System::new_with_specifics(
+                sysinfo::RefreshKind::nothing()
+                    .with_cpu(crate::fetch::cpu::own_cpu_refresh_kind())
+                    .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram().with_swap()),
+            ) {
+                Ok(sys) => (
+                    crate::fetch::cpu::cpu_brand(sys.cpus()),
+                    sys.total_memory(),
+                    sys.total_swap(),
+                ),
+                Err(_) => ("Unknown CPU".to_string(), 0, 0),
+            };
+
+        Self {
+            os,
+            kernel,
+            hostname,
+            arch,
+            cpu_brand,
+            cpu_topology: cpu::detect_cpu_topology(),
+            cpu_cache: crate::fetch::detect_cpu_cache(),
+            cpu_freq_range_khz: crate::fetch::detect_cpu_freq_range(),
+            gpus: crate::detect_gpus(),
+            npus: crate::npu::detect_npus(),
+            dimm_info: crate::memory::detect_physical_memory(),
+            physical_disks: crate::disk::detect_physical_disks(),
+            total_memory_bytes,
+            total_swap_bytes,
+        }
+    }
+}
+
+/// One sampled frame of numeric live system telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LiveSnapshot {
+    /// Wall-clock capture timestamp in milliseconds since the Unix epoch.
+    pub timestamp_ms: u64,
+    /// Seconds elapsed since the previous call to [`LiveCollector::sample_masked`] (`0.0` on first tick).
+    pub elapsed_secs: f64,
+    /// System uptime in seconds.
+    pub uptime_secs: u64,
+    /// 1-, 5-, and 15-minute load averages (omitted on Windows where PDH synthesizes zero).
+    pub load_avg: Option<[f64; 3]>,
+    /// CPU snapshot when [`LiveMask::CPU`] was requested.
+    pub cpu: Option<CpuSnapshot>,
+    /// Memory snapshot when [`LiveMask::MEMORY`] was requested.
+    pub memory: Option<MemorySnapshot>,
+    /// GPU snapshots when [`LiveMask::GPU`] was requested.
+    pub gpus: Option<Vec<GpuLiveSnapshot>>,
+    /// Disk I/O snapshots when [`LiveMask::DISK_IO`] was requested.
+    pub disk_io: Option<Vec<DiskIoSnapshot>>,
+    /// Filesystem snapshots when [`LiveMask::FILESYSTEMS`] was requested.
+    pub filesystems: Option<Vec<FilesystemSnapshot>>,
+    /// Network I/O snapshots when [`LiveMask::NET_IO`] was requested.
+    pub net_io: Option<Vec<NetIoSnapshot>>,
+    /// Sensor readings when [`LiveMask::SENSORS`] was requested.
+    pub sensors: Option<SensorsSnapshot>,
+    /// Battery snapshot when [`LiveMask::BATTERY`] was requested and a battery is present.
+    pub battery: Option<BatteryLiveSnapshot>,
+}
+
+/// Stateful, zero-sleep telemetry collector intended to be ticked by a monitor loop.
+pub struct LiveCollector {
+    last_sample: Option<Instant>,
+    cpu: cpu::CpuCollector,
+    memory: memory::MemoryCollector,
+    gpu: gpu::GpuCollector,
+    io: io::IoCollector,
+    sensors: sensors::SensorsCollector,
+}
+
+impl Default for LiveCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveCollector {
+    /// Creates a new [`LiveCollector`] with default [`LiveOptions`].
+    pub fn new() -> Self {
+        Self::with_options(LiveOptions::default())
+    }
+
+    /// Creates a new [`LiveCollector`] configured with `options`.
+    pub fn with_options(options: LiveOptions) -> Self {
+        let topology = cpu::detect_cpu_topology();
+        Self {
+            last_sample: None,
+            cpu: cpu::CpuCollector::new(&topology),
+            memory: memory::MemoryCollector::new(),
+            gpu: gpu::GpuCollector::new(),
+            io: io::IoCollector::new(options.include_fuse, options.include_loopback),
+            sensors: sensors::SensorsCollector::new(),
+        }
+    }
+
+    /// Samples every telemetry subsystem enabled in [`LiveMask::ALL`].
+    pub fn sample(&mut self) -> LiveSnapshot {
+        self.sample_masked(LiveMask::ALL)
+    }
+
+    /// Samples only the telemetry subsystems selected by `mask`.
+    pub fn sample_masked(&mut self, mask: LiveMask) -> LiveSnapshot {
+        let now = Instant::now();
+        let elapsed_secs = self
+            .last_sample
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(0.0);
+        self.last_sample = Some(now);
+
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let uptime_secs = sysinfo::System::uptime().unwrap_or(0);
+
+        #[cfg(not(target_os = "windows"))]
+        let load_avg = sysinfo::System::load_average()
+            .ok()
+            .map(|avg| [avg.one, avg.five, avg.fifteen]);
+        #[cfg(target_os = "windows")]
+        let load_avg = None;
+
+        LiveSnapshot {
+            timestamp_ms,
+            elapsed_secs,
+            uptime_secs,
+            load_avg,
+            cpu: mask.contains(LiveMask::CPU).then(|| self.cpu.sample()),
+            memory: mask
+                .contains(LiveMask::MEMORY)
+                .then(|| self.memory.sample()),
+            gpus: mask.contains(LiveMask::GPU).then(|| self.gpu.sample()),
+            disk_io: mask
+                .contains(LiveMask::DISK_IO)
+                .then(|| self.io.sample_disk_io()),
+            filesystems: mask
+                .contains(LiveMask::FILESYSTEMS)
+                .then(|| self.io.sample_filesystems()),
+            net_io: mask
+                .contains(LiveMask::NET_IO)
+                .then(|| self.io.sample_net_io()),
+            sensors: mask
+                .contains(LiveMask::SENSORS)
+                .then(|| self.sensors.sample_sensors()),
+            battery: if mask.contains(LiveMask::BATTERY) {
+                sensors::sample_battery_live()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_serialize<T: Serialize>() {}
+
+    #[test]
+    fn public_live_types_implement_serialize() {
+        assert_serialize::<StaticHardware>();
+        assert_serialize::<LiveSnapshot>();
+        assert_serialize::<CpuTopology>();
+        assert_serialize::<CpuSnapshot>();
+        assert_serialize::<MemorySnapshot>();
+        assert_serialize::<ZramSnapshot>();
+        assert_serialize::<GpuLiveSnapshot>();
+        assert_serialize::<DiskIoSnapshot>();
+        assert_serialize::<FilesystemSnapshot>();
+        assert_serialize::<NetIoSnapshot>();
+        assert_serialize::<SensorsSnapshot>();
+        assert_serialize::<BatteryLiveSnapshot>();
+    }
+
+    #[test]
+    fn live_mask_operations_work() {
+        let mask = LiveMask::CPU | LiveMask::MEMORY;
+        assert!(mask.contains(LiveMask::CPU));
+        assert!(mask.contains(LiveMask::MEMORY));
+        assert!(!mask.contains(LiveMask::GPU));
+        assert_eq!(mask & LiveMask::CPU, LiveMask::CPU);
+        assert_eq!(LiveMask::empty(), LiveMask::EMPTY);
+    }
+
+    #[test]
+    fn static_hardware_and_masked_collector_round_trip() {
+        let hw = StaticHardware::detect();
+        assert!(!hw.os.is_empty());
+        assert!(!hw.arch.is_empty());
+
+        let mut collector = LiveCollector::new();
+        let first = collector.sample_masked(LiveMask::CPU | LiveMask::MEMORY);
+        assert_eq!(first.elapsed_secs, 0.0);
+        assert!(first.cpu.is_some());
+        assert!(first.memory.is_some());
+        assert!(first.gpus.is_none());
+        assert!(first.disk_io.is_none());
+
+        let second = collector.sample_masked(LiveMask::CPU | LiveMask::MEMORY);
+        assert!(second.elapsed_secs >= 0.0);
+        assert!(second.memory.unwrap().total_bytes > 0);
+    }
+}

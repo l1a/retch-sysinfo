@@ -34,7 +34,32 @@ Add `retch-sysinfo` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-retch-sysinfo = "0.2"
+retch-sysinfo = "0.3"
+```
+
+To depend only on the numeric live-telemetry engine without bundled C SQLite (used for Linux RPM package counting):
+
+```toml
+[dependencies]
+retch-sysinfo = { version = "0.3", default-features = false, features = ["live"] }
+```
+
+### Live Telemetry Example
+
+```rust,no_run
+# #[cfg(feature = "live")]
+# fn main() {
+use retch_sysinfo::live::{LiveCollector, StaticHardware};
+
+let hw = StaticHardware::detect();
+println!("{} ({} logical cores)", hw.cpu_brand, hw.cpu_topology.logical_cores);
+
+let mut collector = LiveCollector::new();
+let snap = collector.sample();
+println!("RAM used: {} / {} bytes", snap.memory.unwrap().used_bytes, hw.total_memory_bytes);
+# }
+# #[cfg(not(feature = "live"))]
+# fn main() {}
 ```
 
 ### Basic Example
@@ -73,6 +98,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`, `TempUnit`) |
 | [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting (`GpuInfo`, `detect_gpus`) |
 | [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL, and OpenCL API versions via the platform loaders (`GpuApis`, `detect_gpu_apis`) |
+| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`) |
 | [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata (`MediaInfo`, `detect_media`, `detect_media_info`) |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, active IP/interface, DNS, domain, and Wi-Fi link status (`NetworkInterface`, `detect_*`) |
 | [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Weather temperature units (`WeatherUnit`) |

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::fs;
 
 /// Information about a detected GPU.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct GpuInfo {
     /// The marketing or model name of the GPU.

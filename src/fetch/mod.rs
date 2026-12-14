@@ -422,7 +422,7 @@ pub struct SystemInfo {
     pub npu: Vec<String>,
 }
 
-mod cpu;
+pub(crate) mod cpu;
 mod system;
 #[cfg(test)]
 mod tests;

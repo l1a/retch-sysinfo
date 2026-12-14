@@ -1,0 +1,1021 @@
+// SPDX-FileCopyrightText: 2026 Ken Tobias
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Live CPU topology, utilization breakdown, frequency, and scheduler metrics.
+
+use serde::Serialize;
+
+/// Classification of a logical CPU core within a heterogeneous or uniform topology.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+#[non_exhaustive]
+pub enum CoreKind {
+    /// Uniform core (or topology could not distinguish performance tiers).
+    #[default]
+    Standard,
+    /// High-performance (P) core.
+    Performance,
+    /// High-efficiency (E) core.
+    Efficiency,
+}
+
+/// Static CPU core topology and optional P/E hybrid classification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CpuTopology {
+    /// Number of physical cores, if reported by the OS.
+    pub physical_cores: Option<usize>,
+    /// Total number of logical CPU threads.
+    pub logical_cores: usize,
+    /// Logical thread count on performance cores, when hybrid topology is detected.
+    pub p_cores: Option<usize>,
+    /// Logical thread count on efficiency cores, when hybrid topology is detected.
+    pub e_cores: Option<usize>,
+    /// Per-logical-core classification indexed by OS CPU id.
+    pub per_core_kind: Vec<CoreKind>,
+}
+
+/// Percentage breakdown of CPU time over the last sampling interval (`0.0..=100.0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct CpuUsage {
+    /// Total busy CPU percentage (excluding idle and iowait).
+    pub total_pct: f32,
+    /// Un-niced user-space execution percentage.
+    pub user_pct: f32,
+    /// Niced user-space execution percentage.
+    pub nice_pct: f32,
+    /// Kernel-space execution percentage.
+    pub system_pct: f32,
+    /// Percentage waiting for outstanding I/O operations.
+    pub iowait_pct: f32,
+    /// Hardware interrupt servicing percentage.
+    pub irq_pct: f32,
+    /// Software interrupt servicing percentage.
+    pub softirq_pct: f32,
+    /// Time stolen by a hypervisor for other virtual CPUs.
+    pub steal_pct: f32,
+    /// Idle CPU percentage.
+    pub idle_pct: f32,
+}
+
+/// Live metrics for a single logical CPU core.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct CoreSnapshot {
+    /// Zero-based logical CPU identifier.
+    pub id: usize,
+    /// Core performance tier classification.
+    pub kind: CoreKind,
+    /// Utilization breakdown for this logical core.
+    pub usage: CpuUsage,
+    /// Current operating frequency in MHz, if reported.
+    pub freq_mhz: Option<u64>,
+}
+
+/// Aggregate and per-core CPU telemetry over the last sampling interval.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct CpuSnapshot {
+    /// System-wide aggregate utilization across all logical cores.
+    pub total: CpuUsage,
+    /// Per-logical-core snapshots sorted by core id.
+    pub cores: Vec<CoreSnapshot>,
+    /// Average current frequency across reporting cores, in MHz.
+    pub avg_freq_mhz: Option<u64>,
+    /// Context switches per second, when reported by the OS.
+    pub context_switches_per_sec: Option<f64>,
+    /// Hardware interrupts per second, when reported by the OS.
+    pub interrupts_per_sec: Option<f64>,
+    /// Number of currently runnable tasks, when reported by the OS.
+    pub procs_running: Option<u32>,
+    /// Number of tasks blocked waiting on I/O, when reported by the OS.
+    pub procs_blocked: Option<u32>,
+}
+
+/// Raw cumulative jiffies parsed from a `/proc/stat` `cpu` line.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CpuJiffies {
+    pub user: u64,
+    pub nice: u64,
+    pub system: u64,
+    pub idle: u64,
+    pub iowait: u64,
+    pub irq: u64,
+    pub softirq: u64,
+    pub steal: u64,
+}
+
+/// Parsed snapshot of `/proc/stat`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProcStat {
+    pub total: CpuJiffies,
+    pub cores: Vec<(usize, CpuJiffies)>,
+    pub intr: Option<u64>,
+    pub ctxt: Option<u64>,
+    pub procs_running: Option<u32>,
+    pub procs_blocked: Option<u32>,
+}
+
+/// Parses a single `/proc/stat` `cpu*` counter tuple (supports 7-field and 8+-field kernels).
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_jiffies_fields(fields: &[&str]) -> Option<CpuJiffies> {
+    if fields.len() < 4 {
+        return None;
+    }
+    let parse = |idx: usize| -> u64 { fields.get(idx).and_then(|s| s.parse().ok()).unwrap_or(0) };
+    Some(CpuJiffies {
+        user: fields[0].parse().ok()?,
+        nice: fields[1].parse().ok()?,
+        system: fields[2].parse().ok()?,
+        idle: fields[3].parse().ok()?,
+        iowait: parse(4),
+        irq: parse(5),
+        softirq: parse(6),
+        steal: parse(7),
+    })
+}
+
+/// Parses `/proc/stat` into aggregate/per-core CPU counters and scheduler totals.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_stat(content: &str) -> Option<ProcStat> {
+    let mut out = ProcStat::default();
+    let mut saw_total = false;
+
+    for line in content.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        if key == "cpu" {
+            let fields: Vec<&str> = parts.collect();
+            out.total = parse_cpu_jiffies_fields(&fields)?;
+            saw_total = true;
+        } else if let Some(rest) = key.strip_prefix("cpu") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = rest.parse::<usize>() {
+                    let fields: Vec<&str> = parts.collect();
+                    if let Some(jiffies) = parse_cpu_jiffies_fields(&fields) {
+                        out.cores.push((id, jiffies));
+                    }
+                }
+            }
+        } else if key == "intr" {
+            out.intr = parts.next().and_then(|s| s.parse().ok());
+        } else if key == "ctxt" {
+            out.ctxt = parts.next().and_then(|s| s.parse().ok());
+        } else if key == "procs_running" {
+            out.procs_running = parts.next().and_then(|s| s.parse().ok());
+        } else if key == "procs_blocked" {
+            out.procs_blocked = parts.next().and_then(|s| s.parse().ok());
+        }
+    }
+
+    if !saw_total {
+        return None;
+    }
+    out.cores.sort_by_key(|(id, _)| *id);
+    Some(out)
+}
+
+/// Computes percentage CPU utilization between two `/proc/stat` counter samples.
+///
+/// Counter decreases clamp to zero via `saturating_sub`, and zero elapsed deltas yield
+/// [`CpuUsage::default`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn diff_cpu_jiffies(prev: CpuJiffies, curr: CpuJiffies) -> CpuUsage {
+    let user = curr.user.saturating_sub(prev.user);
+    let nice = curr.nice.saturating_sub(prev.nice);
+    let system = curr.system.saturating_sub(prev.system);
+    let idle = curr.idle.saturating_sub(prev.idle);
+    let iowait = curr.iowait.saturating_sub(prev.iowait);
+    let irq = curr.irq.saturating_sub(prev.irq);
+    let softirq = curr.softirq.saturating_sub(prev.softirq);
+    let steal = curr.steal.saturating_sub(prev.steal);
+
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(idle)
+        .saturating_add(iowait)
+        .saturating_add(irq)
+        .saturating_add(softirq)
+        .saturating_add(steal);
+    if total == 0 {
+        return CpuUsage::default();
+    }
+
+    let pct = |v: u64| ((v as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    let busy = total.saturating_sub(idle.saturating_add(iowait));
+    CpuUsage {
+        total_pct: pct(busy),
+        user_pct: pct(user),
+        nice_pct: pct(nice),
+        system_pct: pct(system),
+        iowait_pct: pct(iowait),
+        irq_pct: pct(irq),
+        softirq_pct: pct(softirq),
+        steal_pct: pct(steal),
+        idle_pct: pct(idle),
+    }
+}
+
+/// Parses per-core `cpu MHz` readings from `/proc/cpuinfo` as a fallback when cpufreq is absent.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_cpuinfo_mhz(content: &str) -> Vec<(usize, u64)> {
+    let mut out = Vec::new();
+    let mut current_id: Option<usize> = None;
+
+    for line in content.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key == "processor" {
+            current_id = val.parse::<usize>().ok();
+        } else if key == "cpu MHz" {
+            if let (Some(id), Ok(mhz)) = (current_id, val.parse::<f64>()) {
+                if mhz.is_finite() && mhz > 0.0 {
+                    out.push((id, mhz.round() as u64));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+/// Classifies logical CPU cores into P/E tiers from `(max_freq_khz, cpu_ids)` cpufreq policies.
+///
+/// Only distinguishes hybrid cores when exactly two distinct max-frequency tiers cover every
+/// logical CPU `0..logical` exactly once.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_linux_core_kinds(
+    logical: usize,
+    policies: &[(u64, Vec<usize>)],
+) -> (Option<usize>, Option<usize>, Vec<CoreKind>) {
+    let mut kinds = vec![CoreKind::Standard; logical];
+    if logical == 0 || policies.is_empty() {
+        return (None, None, kinds);
+    }
+
+    let mut freqs: Vec<u64> = policies.iter().map(|(f, _)| *f).collect();
+    freqs.sort_unstable();
+    freqs.dedup();
+    if freqs.len() != 2 {
+        return (None, None, kinds);
+    }
+    let high_freq = freqs[1];
+
+    let mut seen = vec![false; logical];
+    let mut p_count = 0usize;
+    let mut e_count = 0usize;
+    for (freq, cpus) in policies {
+        for &cpu in cpus {
+            if cpu >= logical || seen[cpu] {
+                return (None, None, vec![CoreKind::Standard; logical]);
+            }
+            seen[cpu] = true;
+            if *freq == high_freq {
+                kinds[cpu] = CoreKind::Performance;
+                p_count += 1;
+            } else {
+                kinds[cpu] = CoreKind::Efficiency;
+                e_count += 1;
+            }
+        }
+    }
+
+    if p_count + e_count != logical || p_count == 0 || e_count == 0 {
+        return (None, None, vec![CoreKind::Standard; logical]);
+    }
+    (Some(p_count), Some(e_count), kinds)
+}
+
+/// Computes per-core and aggregate CPU usage from two Mach `PROCESSOR_CPU_LOAD_INFO` samples.
+///
+/// Each element is `[user, system, idle, nice]` (matching `CPU_STATE_*`). Wrapping subtraction
+/// handles 32-bit `natural_t` counter rollover cleanly.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn diff_mach_cpu_ticks(
+    prev: &[[u32; 4]],
+    curr: &[[u32; 4]],
+) -> (CpuUsage, Vec<CpuUsage>) {
+    let mut per_core = Vec::with_capacity(curr.len());
+    let mut sum_user = 0u64;
+    let mut sum_sys = 0u64;
+    let mut sum_idle = 0u64;
+    let mut sum_nice = 0u64;
+
+    let ticks_to_usage = |u: u64, s: u64, i: u64, n: u64| -> CpuUsage {
+        let total = u.saturating_add(s).saturating_add(i).saturating_add(n);
+        if total == 0 {
+            return CpuUsage::default();
+        }
+        let pct = |v: u64| ((v as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        let busy = u.saturating_add(s).saturating_add(n);
+        CpuUsage {
+            total_pct: pct(busy),
+            user_pct: pct(u),
+            nice_pct: pct(n),
+            system_pct: pct(s),
+            idle_pct: pct(i),
+            ..CpuUsage::default()
+        }
+    };
+
+    for (idx, c) in curr.iter().enumerate() {
+        let Some(p) = prev.get(idx) else {
+            per_core.push(CpuUsage::default());
+            continue;
+        };
+        let u = u64::from(c[0].wrapping_sub(p[0]));
+        let s = u64::from(c[1].wrapping_sub(p[1]));
+        let i = u64::from(c[2].wrapping_sub(p[2]));
+        let n = u64::from(c[3].wrapping_sub(p[3]));
+        sum_user = sum_user.saturating_add(u);
+        sum_sys = sum_sys.saturating_add(s);
+        sum_idle = sum_idle.saturating_add(i);
+        sum_nice = sum_nice.saturating_add(n);
+        per_core.push(ticks_to_usage(u, s, i, n));
+    }
+
+    (
+        ticks_to_usage(sum_user, sum_sys, sum_idle, sum_nice),
+        per_core,
+    )
+}
+
+/// Detects static CPU core topology, including P/E classification where supported.
+pub(crate) fn detect_cpu_topology() -> CpuTopology {
+    let physical_cores = sysinfo::System::physical_core_count().ok();
+    let logical_cores = detect_os_logical_cores();
+
+    #[cfg(target_os = "linux")]
+    {
+        let policies = read_linux_cpufreq_policies();
+        let (p_cores, e_cores, per_core_kind) = classify_linux_core_kinds(logical_cores, &policies);
+        CpuTopology {
+            physical_cores,
+            logical_cores,
+            p_cores,
+            e_cores,
+            per_core_kind,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (p_cores, e_cores, per_core_kind) = detect_macos_core_kinds(logical_cores);
+        CpuTopology {
+            physical_cores,
+            logical_cores,
+            p_cores,
+            e_cores,
+            per_core_kind,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        CpuTopology {
+            physical_cores,
+            logical_cores,
+            p_cores: None,
+            e_cores: None,
+            per_core_kind: vec![CoreKind::Standard; logical_cores],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpufreq_policies() -> Vec<(u64, Vec<usize>)> {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
+        return Vec::new();
+    };
+    let mut policies = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(max_raw) = std::fs::read_to_string(path.join("cpuinfo_max_freq")) else {
+            continue;
+        };
+        let Ok(max_freq) = max_raw.trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(cpus_raw) = std::fs::read_to_string(path.join("affected_cpus")) else {
+            continue;
+        };
+        let cpus: Vec<usize> = cpus_raw
+            .split_whitespace()
+            .filter_map(|s| s.parse::<usize>().ok())
+            .collect();
+        if !cpus.is_empty() {
+            policies.push((max_freq, cpus));
+        }
+    }
+    policies
+}
+
+fn fallback_available_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(0)
+}
+
+/// Returns the OS-reported logical CPU count (ignoring affinity masks and cgroup quotas)
+/// so `per_core_kind` stays aligned with `/proc/stat` and Mach CPU indices.
+fn detect_os_logical_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+            if let Some(parsed) = parse_proc_stat(&stat) {
+                if let Some(max_id) = parsed.cores.iter().map(|(id, _)| *id).max() {
+                    return max_id + 1;
+                }
+            }
+        }
+        // SAFETY: `sysconf(_SC_NPROCESSORS_CONF)` has no memory-safety preconditions.
+        let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+        if n > 0 {
+            return n as usize;
+        }
+        fallback_available_parallelism()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(n) = macos_sysctl_u32("hw.logicalcpu") {
+            if n > 0 {
+                return n as usize;
+            }
+        }
+        // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` has no memory-safety preconditions.
+        let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if n > 0 {
+            return n as usize;
+        }
+        fallback_available_parallelism()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if let Ok(sys) = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
+        ) {
+            let count = sys.cpus().len();
+            if count > 0 {
+                return count;
+            }
+        }
+        fallback_available_parallelism()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sysctl_u32(key: &str) -> Option<u32> {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let name = std::ffi::CString::new(key).ok()?;
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `name` is NUL-terminated; `value` holds `size` writable bytes.
+    let ret = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut u32 as *mut std::ffi::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ret == 0).then_some(value)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_core_kinds(logical: usize) -> (Option<usize>, Option<usize>, Vec<CoreKind>) {
+    let default_kinds = || (None, None, vec![CoreKind::Standard; logical]);
+    let Some(2) = macos_sysctl_u32("hw.nperflevels") else {
+        return default_kinds();
+    };
+    let (Some(p), Some(e)) = (
+        macos_sysctl_u32("hw.perflevel0.logicalcpu"),
+        macos_sysctl_u32("hw.perflevel1.logicalcpu"),
+    ) else {
+        return default_kinds();
+    };
+    let (p, e) = (p as usize, e as usize);
+    if p == 0 || e == 0 || p + e != logical {
+        return default_kinds();
+    }
+    // `hw.perflevel0`/`hw.perflevel1` report counts only, not logical CPU index order
+    // (XNU enumerates E-cores first on single-die chips and interleaves E/P per die on
+    // Ultra parts). Preserve the accurate counts while leaving per-core labels `Standard`
+    // rather than guessing wrong indices without per-CPU IORegistry `cluster-type` lookup.
+    (Some(p), Some(e), vec![CoreKind::Standard; logical])
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_core_freqs(core_ids: &[usize]) -> Vec<Option<u64>> {
+    let mut freqs = Vec::with_capacity(core_ids.len());
+    let mut missing_any = false;
+    for &id in core_ids {
+        let base = format!("/sys/devices/system/cpu/cpu{id}/cpufreq");
+        let khz = std::fs::read_to_string(format!("{base}/scaling_cur_freq"))
+            .or_else(|_| std::fs::read_to_string(format!("{base}/cpuinfo_cur_freq")))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(khz) = khz {
+            freqs.push(Some(khz / 1000));
+        } else {
+            missing_any = true;
+            freqs.push(None);
+        }
+    }
+
+    if missing_any {
+        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+            let fallback = parse_proc_cpuinfo_mhz(&cpuinfo);
+            for (slot, &id) in freqs.iter_mut().zip(core_ids.iter()) {
+                if slot.is_none() {
+                    if let Ok(pos) = fallback.binary_search_by_key(&id, |(cid, _)| *cid) {
+                        *slot = Some(fallback[pos].1);
+                    }
+                }
+            }
+        }
+    }
+    freqs
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+struct MachHostPort(libc::mach_port_t);
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+impl Drop for MachHostPort {
+    fn drop(&mut self) {
+        extern "C" {
+            fn mach_port_deallocate(
+                task: libc::mach_port_t,
+                name: libc::mach_port_t,
+            ) -> libc::kern_return_t;
+        }
+        if self.0 != 0 {
+            // SAFETY: releases the send right returned by `mach_host_self()`.
+            unsafe {
+                mach_port_deallocate(libc::mach_task_self(), self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn sample_mach_cpu_ticks() -> Option<Vec<[u32; 4]>> {
+    let mut cpu_count: libc::natural_t = 0;
+    let mut info_array: libc::processor_info_array_t = std::ptr::null_mut();
+    let mut info_count: libc::mach_msg_type_number_t = 0;
+    // SAFETY: `mach_host_self()` returns a send right; `MachHostPort` releases it on drop.
+    let host = MachHostPort(unsafe { libc::mach_host_self() });
+
+    // SAFETY: Mach allocates `info_array` on success; we copy out and immediately
+    // release it via `vm_deallocate` before returning.
+    let kr = unsafe {
+        libc::host_processor_info(
+            host.0,
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut cpu_count,
+            &mut info_array,
+            &mut info_count,
+        )
+    };
+    if kr != 0 || info_array.is_null() {
+        return None;
+    }
+
+    let expected = (cpu_count as usize).saturating_mul(libc::CPU_STATE_MAX as usize);
+    let mut out = Vec::new();
+    if info_count as usize >= expected {
+        // SAFETY: `info_array` contains at least `info_count` initialized `integer_t` elements.
+        let slice = unsafe { std::slice::from_raw_parts(info_array, expected) };
+        out.reserve(cpu_count as usize);
+        for chunk in slice.as_chunks::<{ libc::CPU_STATE_MAX as usize }>().0 {
+            out.push([
+                chunk[libc::CPU_STATE_USER as usize] as u32,
+                chunk[libc::CPU_STATE_SYSTEM as usize] as u32,
+                chunk[libc::CPU_STATE_IDLE as usize] as u32,
+                chunk[libc::CPU_STATE_NICE as usize] as u32,
+            ]);
+        }
+    }
+
+    let alloc_size = (info_count as usize).saturating_mul(std::mem::size_of::<libc::integer_t>());
+    // SAFETY: releases the exact VM buffer returned by `host_processor_info`.
+    unsafe {
+        libc::vm_deallocate(
+            libc::mach_task_self(),
+            info_array as libc::vm_address_t,
+            alloc_size,
+        );
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Stateful per-subsystem CPU sampler carrying previous counter baselines across ticks.
+pub(crate) struct CpuCollector {
+    per_core_kind: Vec<CoreKind>,
+    #[cfg(target_os = "linux")]
+    prev_stat: Option<(ProcStat, std::time::Instant)>,
+    #[cfg(target_os = "linux")]
+    stat_buf: String,
+    #[cfg(target_os = "macos")]
+    prev_mach: Option<Vec<[u32; 4]>>,
+    #[cfg(not(target_os = "linux"))]
+    sys: Option<sysinfo::System>,
+}
+
+impl CpuCollector {
+    pub(crate) fn new(topology: &CpuTopology) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let sys = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing().with_cpu(
+                sysinfo::CpuRefreshKind::nothing()
+                    .with_usage()
+                    .with_frequency(),
+            ),
+        )
+        .ok();
+
+        Self {
+            per_core_kind: topology.per_core_kind.clone(),
+            #[cfg(target_os = "linux")]
+            prev_stat: None,
+            #[cfg(target_os = "linux")]
+            stat_buf: String::with_capacity(4096),
+            #[cfg(target_os = "macos")]
+            prev_mach: None,
+            #[cfg(not(target_os = "linux"))]
+            sys,
+        }
+    }
+
+    pub(crate) fn sample(&mut self) -> CpuSnapshot {
+        #[cfg(target_os = "linux")]
+        {
+            self.sample_linux()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.sample_macos()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            self.sample_sysinfo()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn core_kind(&self, id: usize) -> CoreKind {
+        self.per_core_kind
+            .get(id)
+            .copied()
+            .unwrap_or(CoreKind::Standard)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sample_linux(&mut self) -> CpuSnapshot {
+        use std::io::Read;
+
+        let now = std::time::Instant::now();
+        self.stat_buf.clear();
+        if let Ok(mut file) = std::fs::File::open("/proc/stat") {
+            let _ = file.read_to_string(&mut self.stat_buf);
+        }
+        let Some(curr) = parse_proc_stat(&self.stat_buf) else {
+            return CpuSnapshot::default();
+        };
+
+        let core_ids: Vec<usize> = curr.cores.iter().map(|(id, _)| *id).collect();
+        let freqs = read_linux_core_freqs(&core_ids);
+        let avg_freq_mhz = average_u64(freqs.iter().copied().flatten());
+
+        let (total, cores, context_switches_per_sec, interrupts_per_sec) =
+            if let Some((ref prev, prev_at)) = self.prev_stat {
+                let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                let total = diff_cpu_jiffies(prev.total, curr.total);
+                let cores = curr
+                    .cores
+                    .iter()
+                    .zip(freqs.iter().copied())
+                    .map(|((id, cj), freq_mhz)| {
+                        let usage = prev
+                            .cores
+                            .binary_search_by_key(id, |(pid, _)| *pid)
+                            .ok()
+                            .map(|pos| diff_cpu_jiffies(prev.cores[pos].1, *cj))
+                            .unwrap_or_default();
+                        CoreSnapshot {
+                            id: *id,
+                            kind: self.core_kind(*id),
+                            usage,
+                            freq_mhz,
+                        }
+                    })
+                    .collect();
+                let rate = |prev_v: Option<u64>, curr_v: Option<u64>| -> Option<f64> {
+                    if !elapsed.is_finite() || elapsed <= 0.0 {
+                        return None;
+                    }
+                    Some(curr_v?.saturating_sub(prev_v?) as f64 / elapsed)
+                };
+                (
+                    total,
+                    cores,
+                    rate(prev.ctxt, curr.ctxt),
+                    rate(prev.intr, curr.intr),
+                )
+            } else {
+                let cores = curr
+                    .cores
+                    .iter()
+                    .zip(freqs.iter().copied())
+                    .map(|((id, _), freq_mhz)| CoreSnapshot {
+                        id: *id,
+                        kind: self.core_kind(*id),
+                        usage: CpuUsage::default(),
+                        freq_mhz,
+                    })
+                    .collect();
+                (CpuUsage::default(), cores, None, None)
+            };
+
+        let procs_running = curr.procs_running;
+        let procs_blocked = curr.procs_blocked;
+        self.prev_stat = Some((curr, now));
+
+        CpuSnapshot {
+            total,
+            cores,
+            avg_freq_mhz,
+            context_switches_per_sec,
+            interrupts_per_sec,
+            procs_running,
+            procs_blocked,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sample_macos(&mut self) -> CpuSnapshot {
+        let freq_kind = sysinfo::CpuRefreshKind::nothing().with_frequency();
+        let freqs: Vec<Option<u64>> = if let Some(ref mut sys) = self.sys {
+            sys.refresh_cpu_specifics(freq_kind);
+            sys.cpus()
+                .iter()
+                .map(|c| (c.frequency() > 0).then_some(c.frequency()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let avg_freq_mhz = average_u64(freqs.iter().copied().flatten());
+
+        let Some(curr) = sample_mach_cpu_ticks() else {
+            return CpuSnapshot {
+                avg_freq_mhz,
+                ..CpuSnapshot::default()
+            };
+        };
+
+        let (total, usages) = if let Some(ref prev) = self.prev_mach {
+            diff_mach_cpu_ticks(prev, &curr)
+        } else {
+            (CpuUsage::default(), vec![CpuUsage::default(); curr.len()])
+        };
+        let cores = usages
+            .into_iter()
+            .enumerate()
+            .map(|(id, usage)| CoreSnapshot {
+                id,
+                kind: self.core_kind(id),
+                usage,
+                freq_mhz: freqs.get(id).copied().flatten(),
+            })
+            .collect();
+        self.prev_mach = Some(curr);
+
+        CpuSnapshot {
+            total,
+            cores,
+            avg_freq_mhz,
+            context_switches_per_sec: None,
+            interrupts_per_sec: None,
+            procs_running: None,
+            procs_blocked: None,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn sample_sysinfo(&mut self) -> CpuSnapshot {
+        let Some(ref mut sys) = self.sys else {
+            return CpuSnapshot::default();
+        };
+        sys.refresh_cpu_specifics(
+            sysinfo::CpuRefreshKind::nothing()
+                .with_usage()
+                .with_frequency(),
+        );
+        let cpus = sys.cpus();
+        let per_core_kind = &self.per_core_kind;
+        let mut total_sum = 0.0f32;
+        let mut cores = Vec::with_capacity(cpus.len());
+        let mut freq_iter = Vec::with_capacity(cpus.len());
+
+        for (id, cpu) in cpus.iter().enumerate() {
+            let pct = cpu.usage().clamp(0.0, 100.0);
+            total_sum += pct;
+            let freq_mhz = (cpu.frequency() > 0).then_some(cpu.frequency());
+            if let Some(f) = freq_mhz {
+                freq_iter.push(f);
+            }
+            cores.push(CoreSnapshot {
+                id,
+                kind: per_core_kind.get(id).copied().unwrap_or(CoreKind::Standard),
+                usage: CpuUsage {
+                    total_pct: pct,
+                    idle_pct: (100.0 - pct).clamp(0.0, 100.0),
+                    ..CpuUsage::default()
+                },
+                freq_mhz,
+            });
+        }
+        let avg_pct = if cpus.is_empty() {
+            0.0
+        } else {
+            (total_sum / cpus.len() as f32).clamp(0.0, 100.0)
+        };
+        CpuSnapshot {
+            total: CpuUsage {
+                total_pct: avg_pct,
+                idle_pct: (100.0 - avg_pct).clamp(0.0, 100.0),
+                ..CpuUsage::default()
+            },
+            cores,
+            avg_freq_mhz: average_u64(freq_iter.into_iter()),
+            context_switches_per_sec: None,
+            interrupts_per_sec: None,
+            procs_running: None,
+            procs_blocked: None,
+        }
+    }
+}
+
+fn average_u64(iter: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut sum = 0u128;
+    let mut count = 0u128;
+    for v in iter {
+        sum += u128::from(v);
+        count += 1;
+    }
+    (count > 0).then(|| (sum / count) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_reads_10_col_and_7_col_lines() {
+        let fixture = "\
+cpu  1000 50 300 8000 100 20 10 5 0 0
+cpu0 600 20 150 4000 50 10 5
+cpu1 400 30 150 4000 50 10 5 5 0 0
+intr 987654 12 34
+ctxt 12345678
+procs_running 3
+procs_blocked 1
+";
+        let stat = parse_proc_stat(fixture).expect("must parse /proc/stat");
+        assert_eq!(stat.total.user, 1000);
+        assert_eq!(stat.total.steal, 5);
+        assert_eq!(stat.cores.len(), 2);
+        assert_eq!(stat.cores[0].0, 0);
+        assert_eq!(stat.cores[0].1.steal, 0);
+        assert_eq!(stat.cores[1].1.steal, 5);
+        assert_eq!(stat.intr, Some(987_654));
+        assert_eq!(stat.ctxt, Some(12_345_678));
+        assert_eq!(stat.procs_running, Some(3));
+        assert_eq!(stat.procs_blocked, Some(1));
+        assert!(parse_proc_stat("intr 1\n").is_none());
+    }
+
+    #[test]
+    fn diff_cpu_jiffies_computes_breakdown_and_clamps_resets() {
+        let prev = CpuJiffies {
+            user: 100,
+            nice: 10,
+            system: 50,
+            idle: 800,
+            iowait: 20,
+            irq: 5,
+            softirq: 10,
+            steal: 5,
+        };
+        let curr = CpuJiffies {
+            user: 130,   // +30
+            nice: 15,    // +5
+            system: 60,  // +10
+            idle: 840,   // +40
+            iowait: 25,  // +5
+            irq: 7,      // +2
+            softirq: 13, // +3
+            steal: 10,   // +5  => total +100, busy +55
+        };
+        let usage = diff_cpu_jiffies(prev, curr);
+        assert!((usage.total_pct - 55.0).abs() < 0.01);
+        assert!((usage.user_pct - 30.0).abs() < 0.01);
+        assert!((usage.nice_pct - 5.0).abs() < 0.01);
+        assert!((usage.system_pct - 10.0).abs() < 0.01);
+        assert!((usage.iowait_pct - 5.0).abs() < 0.01);
+        assert!((usage.irq_pct - 2.0).abs() < 0.01);
+        assert!((usage.softirq_pct - 3.0).abs() < 0.01);
+        assert!((usage.steal_pct - 5.0).abs() < 0.01);
+        assert!((usage.idle_pct - 40.0).abs() < 0.01);
+
+        // Zero delta returns all zeroes.
+        assert_eq!(diff_cpu_jiffies(curr, curr), CpuUsage::default());
+        // Counter decrease clamps cleanly without panicking or wrapping.
+        assert_eq!(diff_cpu_jiffies(curr, prev), CpuUsage::default());
+    }
+
+    #[test]
+    fn classify_linux_core_kinds_handles_asymmetric_hybrid_and_uniform() {
+        let policies = vec![(5_200_000, vec![0, 1]), (3_600_000, vec![2, 3, 4, 5, 6, 7])];
+        let (p, e, kinds) = classify_linux_core_kinds(8, &policies);
+        assert_eq!((p, e), (Some(2), Some(6)));
+        assert_eq!(kinds[0], CoreKind::Performance);
+        assert_eq!(kinds[1], CoreKind::Performance);
+        assert!(kinds[2..].iter().all(|&k| k == CoreKind::Efficiency));
+
+        // Uniform single tier stays Standard.
+        let uniform = vec![(4_500_000, vec![0, 1, 2, 3])];
+        let (p, e, kinds) = classify_linux_core_kinds(4, &uniform);
+        assert_eq!((p, e), (None, None));
+        assert!(kinds.iter().all(|&k| k == CoreKind::Standard));
+
+        // Incomplete coverage rejects classification rather than guessing.
+        let partial = vec![(5_200_000, vec![0]), (3_600_000, vec![1])];
+        let (p, e, kinds) = classify_linux_core_kinds(4, &partial);
+        assert_eq!((p, e), (None, None));
+        assert!(kinds.iter().all(|&k| k == CoreKind::Standard));
+    }
+
+    #[test]
+    fn parse_proc_cpuinfo_mhz_extracts_per_core_frequencies() {
+        let fixture = "\
+processor\t: 0
+model name\t: Example CPU
+cpu MHz\t\t: 3412.500
+
+processor\t: 1
+cpu MHz\t\t: 2100.123
+";
+        assert_eq!(parse_proc_cpuinfo_mhz(fixture), vec![(0, 3413), (1, 2100)]);
+    }
+
+    #[test]
+    fn diff_mach_cpu_ticks_computes_aggregate_and_handles_wrap() {
+        let prev = vec![[u32::MAX - 9, 10, 100, 0], [50, 20, 30, 10]];
+        let curr = vec![[10, 20, 169, 0], [70, 30, 90, 20]];
+        // Core 0 deltas: u=20, s=10, i=69, n=0 => total=99 (use clean numbers on core 1: u=20,s=10,i=60,n=10 => total=100)
+        let (total, cores) = diff_mach_cpu_ticks(&prev, &curr);
+        assert_eq!(cores.len(), 2);
+        assert!((cores[0].user_pct - (20.0 / 99.0 * 100.0)).abs() < 0.05);
+        assert!((cores[1].total_pct - 40.0).abs() < 0.05);
+        assert!((cores[1].nice_pct - 10.0).abs() < 0.05);
+        assert!(total.total_pct > 30.0 && total.total_pct < 40.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_cpu_sample_matches_logical_core_count() {
+        let topo = detect_cpu_topology();
+        assert!(topo.logical_cores >= 1);
+        let mut collector = CpuCollector::new(&topo);
+        let s1 = collector.sample();
+        let s2 = collector.sample();
+        assert_eq!(s1.cores.len(), topo.logical_cores);
+        assert_eq!(s2.cores.len(), topo.logical_cores);
+        assert!((0.0..=100.0).contains(&s2.total.total_pct));
+    }
+}

@@ -35,10 +35,22 @@ pub(crate) struct IfRow {
     /// The adapter's friendly name (`MIB_IF_ROW2.Alias`), e.g. `Wi-Fi`. This is the same
     /// vocabulary sysinfo reports interfaces in, which is what lets the two be matched.
     pub name: String,
+    /// Whether `MIB_IF_ROW2.OperStatus == IfOperStatusUp` (`1`).
+    pub is_up: bool,
     /// Cumulative bytes received (`InOctets`).
     pub in_octets: u64,
     /// Cumulative bytes transmitted (`OutOctets`).
     pub out_octets: u64,
+    /// Cumulative packets received (`InUcastPkts + InNUcastPkts`).
+    pub in_packets: u64,
+    /// Cumulative packets transmitted (`OutUcastPkts + OutNUcastPkts`).
+    pub out_packets: u64,
+    /// Cumulative receive errors (`InErrors`).
+    pub in_errors: u64,
+    /// Cumulative transmit errors (`OutErrors`).
+    pub out_errors: u64,
+    /// Negotiated link speed in Mbit/s, when known and positive.
+    pub link_speed_mbps: Option<u64>,
 }
 
 /// One reportable interface from `GetIfTable2` joined with its unicast IP addresses from
@@ -80,6 +92,19 @@ pub(crate) fn decode_sockaddr_inet(raw: &[u8; 28]) -> Option<std::net::IpAddr> {
     }
 }
 
+/// Converts NDIS transmit/receive bit rates to Mbit/s, filtering `0` and `u64::MAX` per side.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_link_speed_mbps(tx_bps: u64, rx_bps: u64) -> Option<u64> {
+    let valid = |bps: u64| (bps > 0 && bps != u64::MAX).then_some(bps);
+    let best = match (valid(tx_bps), valid(rx_bps)) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let mbps = best / 1_000_000;
+    (mbps > 0).then_some(mbps)
+}
+
 /// Decides whether a `GetIfTable2` row is a real interface worth reporting.
 ///
 /// **This is the Windows equivalent of excluding partitions, and it is not cosmetic.**
@@ -98,9 +123,20 @@ pub(crate) fn decode_sockaddr_inet(raw: &[u8; 28]) -> Option<std::net::IpAddr> {
 /// reports. Filter rows are the thing that is duplicated, so filter rows are what to drop.
 ///
 /// Loopback is excluded to match the Linux arms dropping `lo`.
+/// Same as [`is_reportable_interface`], optionally retaining software loopback rows.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_reportable_interface_with_loopback(
+    if_type: u32,
+    flags: u8,
+    include_loopback: bool,
+) -> bool {
+    (include_loopback || if_type != IF_TYPE_SOFTWARE_LOOPBACK)
+        && (flags & FILTER_INTERFACE_FLAG) == 0
+}
+
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_reportable_interface(if_type: u32, flags: u8) -> bool {
-    if_type != IF_TYPE_SOFTWARE_LOOPBACK && (flags & FILTER_INTERFACE_FLAG) == 0
+    is_reportable_interface_with_loopback(if_type, flags, false)
 }
 
 /// Enumerates the real network interfaces, filter instances and loopback excluded.
@@ -108,8 +144,16 @@ pub(crate) fn is_reportable_interface(if_type: u32, flags: u8) -> bool {
 /// Returns an empty vector if the table cannot be read, so callers degrade to "no
 /// information" rather than to a confident wrong answer.
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub(crate) fn interfaces() -> Vec<IfRow> {
-    ffi::enumerate()
+    ffi::enumerate_filtered(false)
+}
+
+/// Enumerates the real network interfaces, excluding filter instances and optionally
+/// retaining software loopback rows.
+#[cfg(target_os = "windows")]
+pub(crate) fn interfaces_with_loopback(include_loopback: bool) -> Vec<IfRow> {
+    ffi::enumerate_filtered(include_loopback)
 }
 
 /// Enumerates the real network interfaces joined with their unicast IP addresses from
@@ -134,7 +178,10 @@ pub(crate) fn excluded_interface_names() -> Vec<String> {
 
 #[cfg(target_os = "windows")]
 mod ffi {
-    use super::{decode_sockaddr_inet, is_reportable_interface, IfRow, IfRowWithIps};
+    use super::{
+        decode_sockaddr_inet, is_reportable_interface, is_reportable_interface_with_loopback,
+        IfRow, IfRowWithIps,
+    };
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::net::IpAddr;
@@ -283,19 +330,31 @@ mod ffi {
     }
 
     /// Real interfaces with their counters, sorted by name for stable output.
-    pub(super) fn enumerate() -> Vec<IfRow> {
+    pub(super) fn enumerate_filtered(include_loopback: bool) -> Vec<IfRow> {
         let mut out = with_rows(|row| {
-            if !is_reportable_interface(row.if_type, row.interface_and_oper_status_flags) {
+            if !is_reportable_interface_with_loopback(
+                row.if_type,
+                row.interface_and_oper_status_flags,
+                include_loopback,
+            ) {
                 return None;
             }
             let name = wide_to_string(&row.alias);
             if name.is_empty() {
                 return None;
             }
+            let link_speed_mbps =
+                super::compute_link_speed_mbps(row.transmit_link_speed, row.receive_link_speed);
             Some(IfRow {
                 name,
+                is_up: row.oper_status == IF_OPER_STATUS_UP,
                 in_octets: row.in_octets,
                 out_octets: row.out_octets,
+                in_packets: row.in_ucast_pkts.saturating_add(row.in_nucast_pkts),
+                out_packets: row.out_ucast_pkts.saturating_add(row.out_nucast_pkts),
+                in_errors: row.in_errors,
+                out_errors: row.out_errors,
+                link_speed_mbps,
             })
         });
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -503,6 +562,25 @@ mod tests {
         assert!(!is_reportable_interface(IF_TYPE_SOFTWARE_LOOPBACK, 0));
     }
 
+    #[test]
+    fn test_is_reportable_interface_with_loopback_keeps_loopback_and_drops_filters() {
+        assert!(is_reportable_interface_with_loopback(
+            IF_TYPE_SOFTWARE_LOOPBACK,
+            0,
+            true
+        ));
+        assert!(!is_reportable_interface_with_loopback(
+            IF_TYPE_SOFTWARE_LOOPBACK,
+            0,
+            false
+        ));
+        assert!(!is_reportable_interface_with_loopback(
+            71,
+            FILTER_INTERFACE_FLAG,
+            true
+        ));
+    }
+
     /// The exclusion set `detect_networks` uses is the complement of the kept set, and it
     /// must contain the filter rows by their **full** name — the names sysinfo also
     /// reports them under, since that is what the two lists are matched on.
@@ -518,5 +596,24 @@ mod tests {
         // The real adapter must never land in the exclusion set, or `net` loses it.
         assert!(!excluded.contains(&"Wi-Fi"));
         assert!(!excluded.contains(&"wt0"));
+    }
+
+    #[test]
+    fn test_compute_link_speed_mbps_filters_unknown_per_direction() {
+        assert_eq!(
+            compute_link_speed_mbps(1_000_000_000, u64::MAX),
+            Some(1_000)
+        );
+        assert_eq!(
+            compute_link_speed_mbps(u64::MAX, 2_500_000_000),
+            Some(2_500)
+        );
+        assert_eq!(
+            compute_link_speed_mbps(1_000_000_000, 2_500_000_000),
+            Some(2_500)
+        );
+        assert_eq!(compute_link_speed_mbps(u64::MAX, u64::MAX), None);
+        assert_eq!(compute_link_speed_mbps(0, 0), None);
+        assert_eq!(compute_link_speed_mbps(500_000, 0), None);
     }
 }

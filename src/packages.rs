@@ -18,13 +18,19 @@
 /// lets it skip locking and sidecars entirely, so the count succeeds as a normal user.
 ///
 /// This is why `Packages` previously appeared only under `sudo`.
-#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+#[cfg(all(
+    feature = "packages",
+    any(not(any(target_os = "macos", target_os = "windows")), test)
+))]
 fn rpm_db_uri(path: &str) -> String {
     format!("file:{path}?immutable=1")
 }
 
 /// Selects the active RPM SQLite database path and display label (`"rpm"` or `"rpm-ostree"`).
-#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+#[cfg(all(
+    feature = "packages",
+    any(not(any(target_os = "macos", target_os = "windows")), test)
+))]
 fn select_rpm_db_and_label(
     primary_exists: bool,
     ostree_db_exists: bool,
@@ -532,44 +538,47 @@ fn detect_os_packages() -> Vec<(&'static str, usize)> {
             }
         }
 
-        let primary_rpm = std::path::Path::new("/var/lib/rpm/rpmdb.sqlite").exists();
-        let ostree_rpm = std::path::Path::new("/usr/share/rpm/rpmdb.sqlite").exists();
-        let ostree_booted = std::path::Path::new("/run/ostree-booted").exists();
-        if let Some((rpm_db, rpm_label)) =
-            select_rpm_db_and_label(primary_rpm, ostree_rpm, ostree_booted)
+        #[cfg(feature = "packages")]
         {
-            use rusqlite::OpenFlags;
-            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            match rusqlite::Connection::open_with_flags(rpm_db_uri(rpm_db), flags) {
-                Ok(conn) => {
-                    // Exclude `gpg-pubkey` pseudo-packages (imported RPM signing keys) when the
-                    // `Name` index table is present, matching `fastfetch` and `rpm -qa`.
-                    let query_res = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM Name WHERE key != 'gpg-pubkey'",
-                            [],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .or_else(|_| {
-                            conn.query_row("SELECT COUNT(*) FROM Packages", [], |row| {
-                                row.get::<_, i64>(0)
-                            })
-                        });
-                    match query_res {
-                        Ok(count) if count > 0 => counts.push((rpm_label, count as usize)),
-                        Ok(_) => {}
-                        // Surfaced rather than swallowed: the read-only-database failure this
-                        // URI exists to prevent used to land here and vanish silently, so the
-                        // field simply disappeared with no clue why.
-                        Err(e) => {
-                            eprintln!("warning: failed to query RPM database at {rpm_db}: {e}");
+            let primary_rpm = std::path::Path::new("/var/lib/rpm/rpmdb.sqlite").exists();
+            let ostree_rpm = std::path::Path::new("/usr/share/rpm/rpmdb.sqlite").exists();
+            let ostree_booted = std::path::Path::new("/run/ostree-booted").exists();
+            if let Some((rpm_db, rpm_label)) =
+                select_rpm_db_and_label(primary_rpm, ostree_rpm, ostree_booted)
+            {
+                use rusqlite::OpenFlags;
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                match rusqlite::Connection::open_with_flags(rpm_db_uri(rpm_db), flags) {
+                    Ok(conn) => {
+                        // Exclude `gpg-pubkey` pseudo-packages (imported RPM signing keys) when the
+                        // `Name` index table is present, matching `fastfetch` and `rpm -qa`.
+                        let query_res = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM Name WHERE key != 'gpg-pubkey'",
+                                [],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .or_else(|_| {
+                                conn.query_row("SELECT COUNT(*) FROM Packages", [], |row| {
+                                    row.get::<_, i64>(0)
+                                })
+                            });
+                        match query_res {
+                            Ok(count) if count > 0 => counts.push((rpm_label, count as usize)),
+                            Ok(_) => {}
+                            // Surfaced rather than swallowed: the read-only-database failure this
+                            // URI exists to prevent used to land here and vanish silently, so the
+                            // field simply disappeared with no clue why.
+                            Err(e) => {
+                                eprintln!("warning: failed to query RPM database at {rpm_db}: {e}");
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to open RPM database at {rpm_db}: {e}");
+                    Err(e) => {
+                        eprintln!("warning: failed to open RPM database at {rpm_db}: {e}");
+                    }
                 }
             }
         }
@@ -689,6 +698,7 @@ fn detect_os_packages() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "packages")]
     #[test]
     fn test_rpm_db_uri_requests_immutable() {
         // `immutable=1` is the load-bearing part: without it an unprivileged read of the
@@ -699,6 +709,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "packages")]
     #[test]
     fn test_rpm_db_uri_is_a_file_uri() {
         // The `file:` scheme is what makes SQLITE_OPEN_URI parse the query string at all;
@@ -750,6 +761,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "packages")]
     #[test]
     fn test_select_rpm_db_and_label() {
         assert_eq!(

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 /// Charging state of a system battery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum BatteryState {
     /// Battery is actively charging from external power.
