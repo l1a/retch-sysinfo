@@ -18,6 +18,7 @@ mod cpu;
 mod gpu;
 mod io;
 mod memory;
+mod process;
 mod sensors;
 
 use std::ops::{BitAnd, BitOr};
@@ -29,6 +30,7 @@ pub use cpu::{CoreKind, CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage};
 pub use gpu::GpuLiveSnapshot;
 pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
+pub use process::{send_process_signal, ProcessSignal, ProcessSnapshot, ProcessState, SignalError};
 pub use sensors::{
     BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
 };
@@ -59,8 +61,10 @@ impl LiveMask {
     pub const SENSORS: Self = Self(1 << 6);
     /// Primary battery charge, health, electrical draw, and cycle count.
     pub const BATTERY: Self = Self(1 << 7);
+    /// Full process table with CPU/memory/I/O rates and PID-reuse discriminators.
+    pub const PROCESSES: Self = Self(1 << 8);
     /// All supported live telemetry subsystems.
-    pub const ALL: Self = Self(0x00FF);
+    pub const ALL: Self = Self(0x01FF);
 
     /// Returns an empty [`LiveMask`].
     pub const fn empty() -> Self {
@@ -235,6 +239,8 @@ pub struct LiveSnapshot {
     pub sensors: Option<SensorsSnapshot>,
     /// Battery snapshot when [`LiveMask::BATTERY`] was requested and a battery is present.
     pub battery: Option<BatteryLiveSnapshot>,
+    /// Process snapshots sorted by CPU desc when [`LiveMask::PROCESSES`] was requested.
+    pub processes: Option<Vec<ProcessSnapshot>>,
 }
 
 /// Stateful, zero-sleep telemetry collector intended to be ticked by a monitor loop.
@@ -245,6 +251,7 @@ pub struct LiveCollector {
     gpu: gpu::GpuCollector,
     io: io::IoCollector,
     sensors: sensors::SensorsCollector,
+    process: process::ProcessCollector,
 }
 
 impl Default for LiveCollector {
@@ -269,6 +276,7 @@ impl LiveCollector {
             gpu: gpu::GpuCollector::new(),
             io: io::IoCollector::new(options.include_fuse, options.include_loopback),
             sensors: sensors::SensorsCollector::new(),
+            process: process::ProcessCollector::new(),
         }
     }
 
@@ -326,6 +334,9 @@ impl LiveCollector {
             } else {
                 None
             },
+            processes: mask
+                .contains(LiveMask::PROCESSES)
+                .then(|| self.process.sample()),
         }
     }
 }
@@ -350,6 +361,8 @@ mod tests {
         assert_serialize::<NetIoSnapshot>();
         assert_serialize::<SensorsSnapshot>();
         assert_serialize::<BatteryLiveSnapshot>();
+        assert_serialize::<ProcessState>();
+        assert_serialize::<ProcessSnapshot>();
     }
 
     #[test]

@@ -3406,6 +3406,97 @@ pub fn finish_top_sample_with_next(
     )
 }
 
+/// Raw per-process snapshot collected directly from macOS `libproc` for live monitoring.
+#[cfg(feature = "live")]
+#[derive(Debug, Clone)]
+pub(crate) struct MacLiveProcRaw {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub status: u32,
+    pub nice: i32,
+    pub start_tvsec: u64,
+    pub start_id: u64,
+    pub cpu_time_ticks: u64,
+    pub rss_bytes: u64,
+    pub virt_bytes: u64,
+    pub threads: u32,
+    pub name: String,
+}
+
+/// Enumerates all readable macOS processes via `PROC_PIDTASKALLINFO`, returning the
+/// Mach timebase `(numer, denom)` alongside the rows.
+#[cfg(feature = "live")]
+pub(crate) fn list_live_procs() -> (Vec<MacLiveProcRaw>, u32, u32) {
+    let (numer, denom) = mach_timebase();
+    let pids = list_pids();
+    let mut out = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let Some(info) = get_proc_taskallinfo(pid) else {
+            continue;
+        };
+        let name = bsd_proc_name(&info.pbsd.pbi_name, &info.pbsd.pbi_comm)
+            .unwrap_or_else(|| pid.to_string());
+        let start_id = info
+            .pbsd
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbsd.pbi_start_tvusec);
+        out.push(MacLiveProcRaw {
+            pid: pid as u32,
+            ppid: info.pbsd.pbi_ppid,
+            uid: info.pbsd.pbi_uid,
+            status: info.pbsd.pbi_status,
+            nice: info.pbsd.pbi_nice,
+            start_tvsec: info.pbsd.pbi_start_tvsec,
+            start_id,
+            cpu_time_ticks: info
+                .ptinfo
+                .pti_total_user
+                .saturating_add(info.ptinfo.pti_total_system),
+            rss_bytes: info.ptinfo.pti_resident_size,
+            virt_bytes: info.ptinfo.pti_virtual_size,
+            threads: info.ptinfo.pti_threadnum.max(0) as u32,
+            name,
+        });
+    }
+    (out, numer, denom)
+}
+
+/// Returns the PID-reuse discriminator (process start time in microseconds) for `pid`.
+#[cfg(feature = "live")]
+pub(crate) fn get_proc_start_id(pid: i32) -> Option<u64> {
+    let bsd = get_proc_bsdinfo(pid)?;
+    Some(
+        bsd.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(bsd.pbi_start_tvusec),
+    )
+}
+
+/// Returns total physical RAM in bytes on macOS via `sysctl hw.memsize`.
+#[cfg(feature = "live")]
+pub(crate) fn total_mem_bytes() -> u64 {
+    let mut mem: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = c"hw.memsize";
+    // SAFETY: `mem` is writable for `len` bytes and `name` is a valid NUL-terminated C string.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut mem).cast::<c_void>(),
+            &raw mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        mem
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

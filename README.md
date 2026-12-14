@@ -56,7 +56,12 @@ println!("{} ({} logical cores)", hw.cpu_brand, hw.cpu_topology.logical_cores);
 
 let mut collector = LiveCollector::new();
 let snap = collector.sample();
-println!("RAM used: {} / {} bytes", snap.memory.unwrap().used_bytes, hw.total_memory_bytes);
+println!(
+    "RAM used: {} / {} bytes ({} processes)",
+    snap.memory.unwrap().used_bytes,
+    hw.total_memory_bytes,
+    snap.processes.unwrap_or_default().len()
+);
 # }
 # #[cfg(not(feature = "live"))]
 # fn main() {}
