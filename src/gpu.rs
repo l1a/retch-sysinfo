@@ -8,10 +8,12 @@
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::collections::HashSet;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::fs;
 
 /// Information about a detected GPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GpuInfo {
     /// The marketing or model name of the GPU.
     pub name: String,
@@ -70,7 +72,8 @@ impl GpuInfo {
 /// Matching is first-substring-wins, so more specific codenames MUST come before their
 /// prefixes: "Strix Halo" before "Strix" (a `1586` "Strix Halo [...]" pci.ids name once
 /// matched the "Strix" entry and was mislabeled as the Strix Point 880M/890M).
-pub fn improve_amd_gpu_name(name: &str) -> String {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn improve_amd_gpu_name(name: &str) -> String {
     let codenames = [
         ("Phoenix1", "Radeon 780M"),
         ("Phoenix2", "Radeon 740M / 760M"),
@@ -106,7 +109,12 @@ pub fn improve_amd_gpu_name(name: &str) -> String {
 /// IDs are bare uppercase hex; sysfs-style `0x`-prefixed lowercase input is accepted.
 /// Malformed lines are skipped. The name is the remainder after the second comma, so
 /// commas in product names are safe.
-pub fn lookup_amdgpu_ids_in(content: &str, device_id: &str, revision_id: &str) -> Option<String> {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn lookup_amdgpu_ids_in(
+    content: &str,
+    device_id: &str,
+    revision_id: &str,
+) -> Option<String> {
     let device_id = device_id.trim().trim_start_matches("0x");
     let revision_id = revision_id.trim().trim_start_matches("0x");
 
@@ -147,7 +155,8 @@ fn lookup_amdgpu_ids(device_id: &str, revision_id: &str) -> Option<String> {
 /// walking the ~1.6 MB pci.ids costs milliseconds per device: 4 ms for an Intel iGPU near the
 /// end of the file, cold. Returns `None` if the key is missing or empty, so the caller can
 /// fall back to pci.ids.
-pub fn parse_udev_pci_model(data: &str) -> Option<String> {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn parse_udev_pci_model(data: &str) -> Option<String> {
     data.lines()
         .find_map(|line| line.strip_prefix("E:ID_MODEL_FROM_DATABASE="))
         .map(str::trim)
@@ -159,7 +168,8 @@ pub fn parse_udev_pci_model(data: &str) -> Option<String> {
 /// `/proc/driver/nvidia/gpus/<slot>/information` content (`Model: \t\t NVIDIA GeForce MX550`).
 ///
 /// Returns `None` if there is no `Model:` line or its value is empty.
-pub fn parse_nvidia_proc_model(info: &str) -> Option<String> {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn parse_nvidia_proc_model(info: &str) -> Option<String> {
     info.lines()
         .find_map(|line| line.strip_prefix("Model:"))
         .map(str::trim)
@@ -179,7 +189,8 @@ pub fn parse_nvidia_proc_model(info: &str) -> Option<String> {
 /// Each source is a closure so that the expensive ones are never run when a cheaper one has
 /// already answered. That laziness is the point: the pci.ids walk used to be the whole
 /// critical path of `retch --short` on a two-GPU laptop.
-pub fn resolve_gpu_name(
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn resolve_gpu_name(
     vendor_id: &str,
     nvidia_driver_model: impl FnOnce() -> Option<String>,
     amdgpu_ids: impl FnOnce() -> Option<String>,
@@ -236,14 +247,14 @@ fn read_nvidia_proc_model(slot: &str) -> Option<String> {
 ///
 /// Slow: it reads and walks the whole ~1.6 MB file on every call. Prefer
 /// [`resolve_gpu_name`], which only falls back to this when udev has no name.
-pub fn lookup_pci_device(vendor_id: &str, device_id: &str) -> Option<String> {
+pub(crate) fn lookup_pci_device(vendor_id: &str, device_id: &str) -> Option<String> {
     let vendor_id = vendor_id.trim_start_matches("0x").to_lowercase();
     let device_id = device_id.trim_start_matches("0x").to_lowercase();
 
     let paths = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
 
     for path in &paths {
-        if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(content) = std::fs::read_to_string(path) {
             let mut in_vendor = false;
             for line in content.lines() {
                 if line.starts_with('#') || line.is_empty() {
@@ -268,7 +279,8 @@ pub fn lookup_pci_device(vendor_id: &str, device_id: &str) -> Option<String> {
 }
 
 /// Parses VRAM string (e.g. "8 GB", "1536 MB") into bytes.
-pub fn parse_vram_str(s: &str) -> Option<u64> {
+#[cfg(test)]
+pub(crate) fn parse_vram_str(s: &str) -> Option<u64> {
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() >= 2 {
         if let Ok(val) = parts[0].parse::<f64>() {
@@ -286,7 +298,8 @@ pub fn parse_vram_str(s: &str) -> Option<u64> {
 }
 
 /// Parses the output of `system_profiler SPDisplaysDataType` on macOS.
-pub fn parse_system_profiler_displays(stdout: &str) -> Vec<GpuInfo> {
+#[cfg(test)]
+pub(crate) fn parse_system_profiler_displays(stdout: &str) -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
     let mut current_gpu = None;
     for line in stdout.lines() {
@@ -324,7 +337,8 @@ pub fn parse_system_profiler_displays(stdout: &str) -> Vec<GpuInfo> {
 }
 
 /// Parses the output of `wmic path win32_VideoController` or PowerShell CIM query for GPU information.
-pub fn parse_wmi_videocontroller(output: &str) -> Vec<GpuInfo> {
+#[cfg(test)]
+pub(crate) fn parse_wmi_videocontroller(output: &str) -> Vec<GpuInfo> {
     let mut gpus = Vec::new();
     let mut name = String::new();
     let mut vram = None;
@@ -383,8 +397,9 @@ pub fn parse_wmi_videocontroller(output: &str) -> Vec<GpuInfo> {
 
 /// Parsed AMD KFD (`amdkfd`) topology node properties from
 /// `/sys/devices/virtual/kfd/kfd/topology/nodes/*/properties`.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KfdGpuProperties {
+pub(crate) struct KfdGpuProperties {
     /// PCI vendor ID in decimal (`4098` = `0x1002`).
     pub vendor_id: u32,
     /// PCI device ID in decimal (`5510` = `0x1586`).
@@ -399,7 +414,8 @@ pub struct KfdGpuProperties {
 
 /// Parses a single `/sys/devices/virtual/kfd/kfd/topology/nodes/<N>/properties` file.
 /// Returns `None` for CPU-only KFD nodes (`simd_count == 0` or `device_id == 0`).
-pub fn parse_kfd_gpu_properties(content: &str) -> Option<KfdGpuProperties> {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn parse_kfd_gpu_properties(content: &str) -> Option<KfdGpuProperties> {
     let mut vendor_id: u32 = 0;
     let mut device_id: u32 = 0;
     let mut simd_count: u32 = 0;
@@ -444,7 +460,8 @@ pub fn parse_kfd_gpu_properties(content: &str) -> Option<KfdGpuProperties> {
 
 /// Parses the highest clock frequency in MHz from AMD's `/sys/class/drm/cardN/device/pp_dpm_sclk`
 /// (e.g. `"0: 600Mhz *\n1: 1100Mhz \n2: 2900Mhz \n"` -> `Some(2900)`).
-pub fn parse_pp_dpm_sclk_max_mhz(content: &str) -> Option<u32> {
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn parse_pp_dpm_sclk_max_mhz(content: &str) -> Option<u32> {
     content
         .lines()
         .filter_map(|line| {

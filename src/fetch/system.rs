@@ -1279,7 +1279,7 @@ pub(super) fn format_tpm_version(major: &str) -> Option<String> {
 /// Formats the macOS release string with its marketing codename and build number
 /// (e.g. `"macOS Golden Gate 27.2 (26B123)"` or `"macOS Sequoia 15.4 (24E248)"`).
 #[cfg(any(target_os = "macos", test))]
-pub fn format_macos_os(os_version: Option<&str>, build: Option<&str>) -> Option<String> {
+pub(crate) fn format_macos_os(os_version: Option<&str>, build: Option<&str>) -> Option<String> {
     let ver = os_version.map(str::trim).filter(|s| !s.is_empty())?;
     let major = ver
         .split('.')
@@ -1307,7 +1307,7 @@ pub fn format_macos_os(os_version: Option<&str>, build: Option<&str>) -> Option<
 }
 
 /// Formats used and total memory/swap bytes as `"X.Y / Z.W GB (P%)"`.
-pub fn format_memory_usage(used_bytes: u64, total_bytes: u64) -> String {
+pub(crate) fn format_memory_usage(used_bytes: u64, total_bytes: u64) -> String {
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let used_gb = used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let pct = if total_bytes > 0 {
@@ -1320,7 +1320,12 @@ pub fn format_memory_usage(used_bytes: u64, total_bytes: u64) -> String {
 
 /// Formats a logical disk mount with free space, total capacity, and used percentage
 /// (e.g. `"/ (apfs): 453.9 GB free / 926.4 GB (51%)"`).
-pub fn format_logical_disk(mount: &str, total_bytes: u64, avail_bytes: u64, fs: &str) -> String {
+pub(crate) fn format_logical_disk(
+    mount: &str,
+    total_bytes: u64,
+    avail_bytes: u64,
+    fs: &str,
+) -> String {
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let avail_gb = avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let used_bytes = total_bytes.saturating_sub(avail_bytes);
@@ -1338,7 +1343,7 @@ pub fn format_logical_disk(mount: &str, total_bytes: u64, avail_bytes: u64, fs: 
 /// Extracts the embedded `CFBundleShortVersionString` from `/sbin/launchd`'s `__TEXT,__info_plist`
 /// section bytes.
 #[cfg(any(target_os = "macos", test))]
-pub fn parse_embedded_launchd_version(bytes: &[u8]) -> Option<String> {
+pub(crate) fn parse_embedded_launchd_version(bytes: &[u8]) -> Option<String> {
     const KEY: &[u8] = b"<key>CFBundleShortVersionString</key>";
     let pos = bytes.windows(KEY.len()).position(|w| w == KEY)?;
     let window_end = (pos + 256).min(bytes.len());
@@ -1349,7 +1354,7 @@ pub fn parse_embedded_launchd_version(bytes: &[u8]) -> Option<String> {
 /// Classifies a Mac's chassis type from `IODeviceTree` properties (`product-name`,
 /// `product-description`, `model`, and `builtin-battery`).
 #[cfg(any(target_os = "macos", test))]
-pub fn classify_macos_chassis(
+pub(crate) fn classify_macos_chassis(
     product_name: Option<&str>,
     product_description: Option<&str>,
     model: Option<&str>,
@@ -1380,7 +1385,7 @@ pub fn classify_macos_chassis(
 }
 
 /// Parses the first line of an editor's `--version` output into `"<editor> <version>"`.
-pub fn parse_editor_version_output(editor_name: &str, stdout: &str) -> Option<String> {
+pub(crate) fn parse_editor_version_output(editor_name: &str, stdout: &str) -> Option<String> {
     let first_line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
     for token in first_line.split_whitespace() {
         let cleaned = token

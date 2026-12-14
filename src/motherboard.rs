@@ -115,6 +115,7 @@ pub(crate) fn detect_motherboard() -> Option<String> {
 }
 
 /// Return `true` when a DMI string is a non-empty, non-placeholder value.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn is_valid_dmi_field(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -139,6 +140,7 @@ fn is_valid_dmi_field(s: &str) -> bool {
 /// When `product_name` is a superset of `board_name` (e.g. `"ProArt PX13 HN7306EAC"` vs
 /// `"HN7306EAC"`), prefers `product_name` so the laptop/system marketing name is preserved
 /// alongside the board code, and appends `(board_version)` when present.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub fn format_linux_motherboard(
     board_vendor: Option<&str>,
     board_name: Option<&str>,

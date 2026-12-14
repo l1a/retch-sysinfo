@@ -34,7 +34,7 @@ Add `retch-sysinfo` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-retch-sysinfo = "0.1"
+retch-sysinfo = "0.2"
 ```
 
 ### Basic Example
@@ -65,41 +65,17 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 
 ## Modules
 
-`retch-sysinfo` provides modular subsystem detectors:
+`retch-sysinfo` exposes a focused public module surface; all other subsystem probes (CPU topology, storage, displays, audio, input, power, security, virtualization, shell/terminal/WM, etc.) are accessed through `SystemInfo::collect` / `SystemInfo::collect_with_state` using `CollectOptions::with_fields(...)`:
 
 | Module | Description |
 | :--- | :--- |
-| [`audio`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/audio/) | Audio server (PipeWire, PulseAudio, ALSA, CoreAudio, WASAPI) and output devices |
-| [`battery`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/battery/) | Battery status, charge level, health, time remaining, and power supplies |
-| [`bios`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/bios/) | BIOS/firmware vendor, version, and release date |
-| [`bluetooth`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/bluetooth/) | Bluetooth adapter power state, name, and connected devices |
-| [`btrfs`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/btrfs/) | Btrfs filesystem pools, allocation, and snapshot counts |
-| [`camera`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/camera/) | Connected webcams and video capture devices |
-| [`codec`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/codec/) | Hardware video decode/encode capabilities (VA-API, VideoToolbox, Media Foundation) |
-| [`disk`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/disk/) | Filesystem mount usage and physical drive models (SSD/NVMe/HDD) |
-| [`display`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/display/) | Display connector resolution, refresh rate, and EDID model parsing |
-| [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`) |
-| [`gamepad`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gamepad/) | Connected gamepads, joysticks, and controllers |
-| [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting |
-| [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL and OpenCL API versions via the platform loaders |
-| [`gpu_usage`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_usage/) | Live GPU utilization and VRAM usage (Linux sysfs/NVML, macOS IOKit, Windows NVML) |
-| [`input`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/input/) | Input devices (keyboards, mice, touchpads, graphics tablets) |
-| [`io`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/io/) | Disk and network throughput sampling |
-| [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata |
-| [`memory`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/memory/) | RAM usage, swap, and physical memory DIMM details |
-| [`motherboard`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/motherboard/) | Motherboard / system vendor and model name |
-| [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, IP addresses, DNS domain, and Wi-Fi link status |
-| [`npu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/npu/) | Neural Processing Unit detection (Linux `/sys/class/accel`, macOS IOKit ANE, Windows SetupAPI) |
-| [`packages`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/packages/) | Installed package counts (`pacman`/MSYS2, `dpkg`, `rpm`/`rpm-ostree`, `flatpak`, `snap`, `apk`, `nix`, `brew`, `macports`, `scoop`, `choco`, `winget`, `cargo`) |
-| [`power`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/power/) | Active OS power profile (Linux ACPI/EPP, macOS Low Power Mode, Windows scheme/overlay) |
-| [`security`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/security/) | OS security posture (Secure Boot, SELinux/AppArmor, LUKS/dm-crypt, SIP/FileVault, HVCI/BitLocker) |
-| [`shell`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/shell/) | Current user shell and version |
-| [`terminal`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/terminal/) | Terminal emulator detection (including Windows Terminal's package version), window size, font and theme |
-| [`theme`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/theme/) | Desktop theme, icons, cursor, and system fonts |
-| [`virtualization`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/virtualization/) | Hypervisor/VM (`KVM/QEMU`, `VMware`, `VirtualBox`, `Hyper-V`), WSL1/WSL2, containers, and Flatpak sandbox detection |
-| [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Current weather conditions |
-| [`wm`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/wm/) | Window manager and desktop environment detection |
-| [`zfs`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/zfs/) | ZFS storage pool health and capacity |
+| [`battery`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/battery/) | Battery status, charge level, health, time remaining, and identity (`BatteryInfo`, `BatteryState`, `get_battery_info`) |
+| [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`, `TempUnit`) |
+| [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting (`GpuInfo`, `detect_gpus`) |
+| [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL, and OpenCL API versions via the platform loaders (`GpuApis`, `detect_gpu_apis`) |
+| [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata (`MediaInfo`, `detect_media`, `detect_media_info`) |
+| [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, active IP/interface, DNS, domain, and Wi-Fi link status (`NetworkInterface`, `detect_*`) |
+| [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Weather temperature units (`WeatherUnit`) |
 
 ---
 

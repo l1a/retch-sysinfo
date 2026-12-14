@@ -19,14 +19,22 @@ use sysinfo::Users;
 pub enum TempUnit {
     /// Degrees Celsius (default).
     #[default]
-    #[serde(alias = "c")]
+    #[serde(alias = "c", alias = "C", alias = "Celsius", alias = "CELSIUS")]
     Celsius,
     /// Degrees Fahrenheit.
-    #[serde(alias = "f")]
+    #[serde(alias = "f", alias = "F", alias = "Fahrenheit", alias = "FAHRENHEIT")]
     Fahrenheit,
 }
 
 impl TempUnit {
+    /// Canonical lowercase name (`"celsius"` or `"fahrenheit"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Celsius => "celsius",
+            Self::Fahrenheit => "fahrenheit",
+        }
+    }
+
     /// Format a temperature measured in degrees Celsius using this unit (`"42°C"` or `"108°F"`).
     pub fn format_celsius(self, temp_c: f32) -> String {
         match self {
@@ -41,6 +49,7 @@ impl TempUnit {
 /// This decouples the collection logic from the CLI argument parser,
 /// allowing `retch-sysinfo` to be used as a standalone library.
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct CollectOptions {
     /// Show all disk mounts (long/full mode); when false, shows only the home-directory mount.
     pub long: bool,
@@ -60,6 +69,67 @@ pub struct CollectOptions {
     pub private: bool,
     /// Temperature unit for hardware sensor readings (defaults to Celsius).
     pub temp_unit: TempUnit,
+}
+
+impl CollectOptions {
+    /// Creates default collection options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enables or disables long-mode disk/probe collection.
+    pub fn with_long(mut self, long: bool) -> Self {
+        self.long = long;
+        self
+    }
+
+    /// Enables or disables full-mode collection (including FUSE mounts).
+    pub fn with_full(mut self, full: bool) -> Self {
+        self.full = full;
+        self
+    }
+
+    /// Restricts collection to the specified field keys (`None` collects all fields).
+    pub fn with_fields(mut self, fields: Option<Vec<String>>) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    /// Sets an explicit weather location override (city, ZIP, airport code, or coordinates).
+    pub fn with_weather_location(mut self, location: Option<String>) -> Self {
+        self.weather_location = location;
+        self
+    }
+
+    /// Sets the temperature unit used for weather formatting.
+    pub fn with_weather_unit(mut self, unit: crate::weather::WeatherUnit) -> Self {
+        self.weather_unit = unit;
+        self
+    }
+
+    /// Enables or disables per-probe timing output on stderr.
+    pub fn with_timing(mut self, timing: bool) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Skips or enables outbound network probes (`public-ip`, `weather`).
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Skips or enables identifying network/domain/DNS probes for redaction.
+    pub fn with_private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
+    }
+
+    /// Sets the temperature unit used for hardware sensor readings.
+    pub fn with_temp_unit(mut self, unit: TempUnit) -> Self {
+        self.temp_unit = unit;
+        self
+    }
 }
 
 /// Persistent counter baselines carried across [`SystemInfo::collect_with_state`] ticks.
@@ -180,7 +250,8 @@ impl CollectState {
 ///
 /// This struct holds all the metrics collected from the system,
 /// ranging from OS details to hardware specs and network status.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[non_exhaustive]
 pub struct SystemInfo {
     /// Operating system name and version.
     pub os: String,
@@ -214,7 +285,7 @@ pub struct SystemInfo {
     pub networks: Vec<crate::network::NetworkInterface>,
     /// System boot time in ISO 8601 format.
     pub boot_time: String,
-    /// Battery status (currently placeholder for future feature).
+    /// Battery status, charge level, time remaining, and health.
     pub battery: Option<String>,
     /// Path to the current user's shell.
     pub shell: Option<String>,
@@ -270,11 +341,11 @@ pub struct SystemInfo {
     pub cpu_usage: Option<String>,
     /// Physical disk models, sizes, and types.
     pub physical_disks: Vec<String>,
-    /// Vulkan API version and driver, e.g. `1.4.354 - radv [Mesa 26.1.8]`. Linux only.
+    /// Vulkan API version and driver, e.g. `1.4.354 - radv [Mesa 26.1.8]`.
     pub vulkan: Option<String>,
-    /// OpenGL version string from a headless context. Linux only.
+    /// OpenGL version string from a headless/hidden context.
     pub opengl: Option<String>,
-    /// OpenCL platform version, provider, and the device it exposes (if any). Linux only.
+    /// OpenCL platform version, provider, and the device it exposes (if any).
     pub opencl: Option<String>,
     /// Per-disk read/write throughput over the collection window. Linux, macOS, and Windows.
     pub disk_io: Vec<String>,
@@ -316,8 +387,8 @@ pub struct SystemInfo {
     pub brightness: Option<String>,
     /// AC power adapter name and connection state.
     pub power_adapter: Option<String>,
-    /// Connected keyboards; see [`crate::input`] for why a device can be
-    /// deliberately absent from both this and [`Self::mouse`].
+    /// Connected keyboards; ambiguous merged-capability receiver devices (such as Logitech
+    /// Unifying/Bolt) may be deliberately omitted from both this field and [`Self::mouse`].
     pub keyboard: Vec<String>,
     /// Connected pointing devices (mice, touchpads, tablets).
     pub mouse: Vec<String>,
@@ -361,10 +432,8 @@ use cpu::*;
 use system::*;
 use time::*;
 
+#[doc(hidden)]
 pub use cpu::{detect_cpu_cache, detect_cpu_freq_range, format_cpu_cores};
-#[cfg(any(target_os = "macos", test))]
-pub use system::{classify_macos_chassis, format_macos_os, parse_embedded_launchd_version};
-pub use system::{format_logical_disk, format_memory_usage, parse_editor_version_output};
 
 impl SystemInfo {
     /// Collects system information using sysinfo and environment probes.

@@ -83,6 +83,7 @@ pub(crate) fn detect_bios() -> Option<String> {
 
 /// Format Linux DMI BIOS fields into a human-readable firmware string, appending `[UEFI]`
 /// when the system booted via UEFI (`/sys/firmware/efi` exists).
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 pub fn format_linux_bios(
     vendor: Option<&str>,
     version: Option<&str>,

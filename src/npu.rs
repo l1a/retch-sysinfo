@@ -8,11 +8,15 @@
 //! (`H11ANEIn` / `IODeviceTree:/arm-io/ane`), and Windows `ComputeAccelerator` devices via
 //! SetupAPI without spawning external subprocesses.
 
+#[cfg(any(target_os = "windows", test))]
 use std::collections::HashSet;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 use std::fs;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 use std::path::Path;
 
 /// Parsed metadata for a Linux `/sys/class/accel/accel*` device.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LinuxAccelInfo {
     /// Kernel driver name from `DRIVER=` in `device/uevent`.
@@ -33,11 +37,13 @@ pub struct LinuxAccelInfo {
     pub of_compatible: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn non_empty_trimmed(s: &str) -> Option<String> {
     let trimmed = s.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_hex_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let hex = trimmed
@@ -49,6 +55,7 @@ fn parse_hex_id(raw: &str) -> Option<String> {
 }
 
 /// Parses a Linux `/sys/class/accel/accel*/device/uevent` file into [`LinuxAccelInfo`].
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub fn parse_linux_accel_uevent(content: &str) -> LinuxAccelInfo {
     let mut info = LinuxAccelInfo::default();
     for line in content.lines() {
@@ -75,6 +82,7 @@ pub fn parse_linux_accel_uevent(content: &str) -> LinuxAccelInfo {
     info
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn linux_npu_vendor_prefix(vendor: Option<&str>) -> Option<&'static str> {
     match vendor? {
         "1022" => Some("AMD"),
@@ -86,6 +94,7 @@ fn linux_npu_vendor_prefix(vendor: Option<&str>) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn prepend_vendor_if_missing(vendor: Option<&str>, model: &str) -> String {
     let trimmed = model.trim();
     match vendor {
@@ -104,6 +113,7 @@ fn prepend_vendor_if_missing(vendor: Option<&str>, model: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn linux_npu_pci_model(vendor: &str, device: &str) -> Option<&'static str> {
     match (vendor, device) {
         ("1022", "1502") => Some("AMD Ryzen AI NPU (Phoenix/Hawk Point)"),
@@ -116,6 +126,7 @@ fn linux_npu_pci_model(vendor: &str, device: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn format_linux_driver_fallback(driver: &str, vendor: Option<&str>) -> String {
     match driver {
         "amdxdna" => "AMD XDNA NPU".to_string(),
@@ -134,6 +145,7 @@ fn format_linux_driver_fallback(driver: &str, vendor: Option<&str>) -> String {
 /// 3. Vendor-prefixed udev `ID_MODEL_FROM_DATABASE`.
 /// 4. Device Tree `OF_COMPATIBLE_0` / `OF_NAME`.
 /// 5. Driver name fallback (`amdxdna`, `intel_vpu`, `qaic`, `habanalabs`, or raw driver).
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub fn format_linux_npu_name(info: &LinuxAccelInfo) -> Option<String> {
     let vendor_prefix = linux_npu_vendor_prefix(info.pci_vendor.as_deref());
 
@@ -166,6 +178,7 @@ pub fn format_linux_npu_name(info: &LinuxAccelInfo) -> Option<String> {
 }
 
 /// Formats the macOS Apple Neural Engine display string with an optional core count.
+#[cfg(any(target_os = "macos", test))]
 pub fn format_macos_ane(cores: Option<u64>) -> String {
     match cores.filter(|&n| n > 0) {
         Some(n) => format!("Apple Neural Engine ({n} cores)"),
@@ -173,6 +186,7 @@ pub fn format_macos_ane(cores: Option<u64>) -> String {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, value: String) {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -185,6 +199,7 @@ fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, value: String)
 }
 
 /// Filters, trims, and deduplicates raw Windows `ComputeAccelerator` device names.
+#[cfg(any(target_os = "windows", test))]
 pub fn filter_windows_npu_names(raw: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -195,6 +210,7 @@ pub fn filter_windows_npu_names(raw: Vec<String>) -> Vec<String> {
 }
 
 /// Enumerates and formats Linux accel devices inside `accel_dir` using `udev_dir` for PCI hints.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub fn detect_linux_npus_in(accel_dir: &Path, udev_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(accel_dir) else {
         return Vec::new();

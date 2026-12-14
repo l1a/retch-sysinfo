@@ -10,6 +10,7 @@ use std::path::Path;
 
 /// Charging state of a system battery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BatteryState {
     /// Battery is actively charging from external power.
     Charging,
@@ -23,6 +24,7 @@ pub enum BatteryState {
 
 /// Snapshot of the primary battery's charge, health, state, and identity.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BatteryInfo {
     /// Current state of charge as a percentage (`0.0` to `100.0`).
     pub percentage: f32,

@@ -37,7 +37,7 @@ pub struct DimmSlot {
 }
 
 /// Parses `dmidecode --type 17` text output into a list of populated DIMM slots.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub fn parse_dmidecode_type17(output: &str) -> Vec<DimmSlot> {
     let mut slots = Vec::new();
     let mut size_mb: Option<u64> = None;

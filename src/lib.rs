@@ -8,40 +8,44 @@
 #![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
 
+#[doc(hidden)]
 pub mod audio;
 pub mod battery;
-pub mod bios;
-pub mod bluetooth;
-pub mod btrfs;
+pub(crate) mod bios;
+pub(crate) mod bluetooth;
+pub(crate) mod btrfs;
+#[doc(hidden)]
 pub mod camera;
-pub mod codec;
-pub mod disk;
+pub(crate) mod codec;
+pub(crate) mod disk;
+#[doc(hidden)]
 pub mod display;
 pub mod fetch;
+#[doc(hidden)]
 pub mod gamepad;
 pub mod gpu;
 pub mod gpu_api;
-pub mod gpu_usage;
+pub(crate) mod gpu_usage;
 pub(crate) mod http;
-pub mod input;
-pub mod io;
+pub(crate) mod input;
+pub(crate) mod io;
 pub mod media;
-pub mod memory;
-pub mod motherboard;
+pub(crate) mod memory;
+pub(crate) mod motherboard;
 pub mod network;
-pub mod npu;
-pub mod packages;
-pub mod power;
+pub(crate) mod npu;
+pub(crate) mod packages;
+pub(crate) mod power;
 pub(crate) mod proc_tree;
-pub mod security;
-pub mod shell;
-pub mod terminal;
-pub mod theme;
+pub(crate) mod security;
+pub(crate) mod shell;
+pub(crate) mod terminal;
+pub(crate) mod theme;
 pub(crate) mod timing;
-pub mod virtualization;
+pub(crate) mod virtualization;
 pub mod weather;
-pub mod wm;
-pub mod zfs;
+pub(crate) mod wm;
+pub(crate) mod zfs;
 
 // Gated on `test` as well as `windows` so the pure interface-classification rule (which
 // decides whether a `GetIfTable2` row is a real adapter or an NDIS filter instance) is
@@ -59,4 +63,10 @@ pub(crate) mod win_users;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_ffi;
 
+pub use battery::{get_battery_info, BatteryInfo, BatteryState};
 pub use fetch::{CollectOptions, CollectState, SystemInfo, TempUnit};
+pub use gpu::{detect_gpus, GpuInfo};
+pub use gpu_api::{detect_gpu_apis, GpuApis};
+pub use media::{detect_media, detect_media_info, MediaInfo};
+pub use network::NetworkInterface;
+pub use weather::WeatherUnit;

@@ -17,12 +17,15 @@
 //! character, so a tampered reply cannot put terminal escape sequences on the screen.
 
 /// Temperature unit for weather display.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WeatherUnit {
     /// Degrees Fahrenheit (default).
     #[default]
+    #[serde(alias = "f", alias = "F", alias = "Fahrenheit", alias = "FAHRENHEIT")]
     Fahrenheit,
     /// Degrees Celsius.
+    #[serde(alias = "c", alias = "C", alias = "Celsius", alias = "CELSIUS")]
     Celsius,
 }
 
@@ -37,6 +40,14 @@ impl std::str::FromStr for WeatherUnit {
 }
 
 impl WeatherUnit {
+    /// Canonical lowercase name (`"fahrenheit"` or `"celsius"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fahrenheit => "fahrenheit",
+            Self::Celsius => "celsius",
+        }
+    }
+
     /// wttr.in's unit switch: `u` for USCS (°F), `m` for metric (°C).
     fn wttr_flag(self) -> &'static str {
         match self {
@@ -302,6 +313,33 @@ mod tests {
             "nonsense".parse::<WeatherUnit>().unwrap(),
             WeatherUnit::Fahrenheit
         );
+    }
+
+    #[test]
+    fn test_weather_unit_serde_aliases_and_errors() {
+        use serde::de::value::{Error as DeError, StrDeserializer};
+        use serde::Deserialize;
+
+        for (raw, expected) in [
+            ("fahrenheit", WeatherUnit::Fahrenheit),
+            ("f", WeatherUnit::Fahrenheit),
+            ("F", WeatherUnit::Fahrenheit),
+            ("Fahrenheit", WeatherUnit::Fahrenheit),
+            ("FAHRENHEIT", WeatherUnit::Fahrenheit),
+            ("celsius", WeatherUnit::Celsius),
+            ("c", WeatherUnit::Celsius),
+            ("C", WeatherUnit::Celsius),
+            ("Celsius", WeatherUnit::Celsius),
+            ("CELSIUS", WeatherUnit::Celsius),
+        ] {
+            let parsed = WeatherUnit::deserialize(StrDeserializer::<DeError>::new(raw)).expect(raw);
+            assert_eq!(parsed, expected, "raw={raw:?}");
+        }
+        assert_eq!(WeatherUnit::Fahrenheit.as_str(), "fahrenheit");
+        assert_eq!(WeatherUnit::Celsius.as_str(), "celsius");
+
+        assert!(WeatherUnit::deserialize(StrDeserializer::<DeError>::new("kelvin")).is_err());
+        assert!(WeatherUnit::deserialize(StrDeserializer::<DeError>::new(" celsius ")).is_err());
     }
 
     // Fixtures below are verbatim wttr.in responses captured 2026-09-28.

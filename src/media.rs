@@ -14,6 +14,7 @@
 
 /// Information about the active media player and currently playing track.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct MediaInfo {
     /// Normalized media player name (e.g. "Spotify", "VLC media player", "Firefox").
     pub player: Option<String>,

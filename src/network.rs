@@ -192,7 +192,8 @@ fn parse_public_ip(body: &str) -> Option<String> {
 /// `[`+`\x1b[32m`+`Up`+`\x1b[39m`+`]` and the literal `[Up]` never appears.
 ///
 /// Carrying the facts alongside the presentation makes both questions exact.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct NetworkInterface {
     /// Kernel/adapter interface name, exactly as the OS reports it (`eth0`, `Wi-Fi`).
     /// This is the same vocabulary `active_interface` uses, so the two compare directly.
@@ -201,6 +202,17 @@ pub struct NetworkInterface {
     pub is_up: bool,
     /// The formatted display line, including the name, addresses, status and RX/TX.
     pub line: String,
+}
+
+impl NetworkInterface {
+    /// Creates a new [`NetworkInterface`] entry.
+    pub fn new(name: impl Into<String>, is_up: bool, line: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            is_up,
+            line: line.into(),
+        }
+    }
 }
 
 /// Formats a single [`NetworkInterface`] from its raw counters and assigned addresses.
@@ -815,7 +827,7 @@ fn interface_sort_key(name: &str) -> (&str, Option<u64>, &str) {
 }
 
 /// Formats a byte count into human-readable form (KB, MB, GB, etc.)
-pub fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
     const GB: u64 = MB * 1024;
@@ -834,7 +846,7 @@ pub fn format_bytes(bytes: u64) -> String {
 /// Looks up a PCI vendor name from `/usr/share/hwdata/pci.ids` (or fallback paths).
 ///
 /// `vendor_id` should be a lowercase hex string without the `0x` prefix.
-pub fn lookup_pci_vendor(vendor_id: &str) -> Option<String> {
+pub(crate) fn lookup_pci_vendor(vendor_id: &str) -> Option<String> {
     let vendor_id = vendor_id.trim_start_matches("0x").to_lowercase();
     let paths = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
     for path in &paths {
@@ -979,6 +991,7 @@ pub fn detect_wifi() -> Option<String> {
 
 /// Extracts the interface carrying the IPv4 default route from `/proc/net/route`.
 #[cfg(any(target_os = "linux", test))]
+#[doc(hidden)]
 pub fn parse_proc_net_route(content: &str) -> Option<String> {
     for line in content.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -1062,6 +1075,7 @@ fn clean_rate(rate: &str) -> String {
 
 /// Wi-Fi radio and link telemetry parsed for a connected wireless interface.
 #[derive(Debug, Clone, Default)]
+#[doc(hidden)]
 pub struct WifiLink {
     /// Channel center frequency in MHz (when reported).
     pub freq: Option<f64>,
@@ -1077,7 +1091,7 @@ pub struct WifiLink {
 
 /// Extract the 802.11 PHY generation standard from an `iw dev <iface> link` bitrate line.
 #[allow(dead_code)]
-pub fn parse_iw_phy_standard(bitrate_line: &str) -> Option<&'static str> {
+pub(crate) fn parse_iw_phy_standard(bitrate_line: &str) -> Option<&'static str> {
     if bitrate_line.contains("EHT-MCS") {
         Some("802.11be")
     } else if bitrate_line.contains("HE-MCS") {
@@ -1093,14 +1107,14 @@ pub fn parse_iw_phy_standard(bitrate_line: &str) -> Option<&'static str> {
 
 /// Convert an RSSI signal level in dBm (e.g. `-64`) into a 0..=100% link quality percentage.
 #[allow(dead_code)]
-pub fn dbm_to_signal_pct(dbm: i32) -> u32 {
+pub(crate) fn dbm_to_signal_pct(dbm: i32) -> u32 {
     (2 * (dbm + 100)).clamp(0, 100) as u32
 }
 
 /// Format a single [`WifiLink`] into its parenthesised link summary
 /// (e.g. `"802.11ax, 5.2 GHz ch36 [↓960.7 Mbps ↑1081.7 Mbps], 72%"`).
 #[allow(dead_code)]
-pub fn format_wifi_link(link: &WifiLink) -> Option<String> {
+pub(crate) fn format_wifi_link(link: &WifiLink) -> Option<String> {
     let freq_str = link.freq.map(|f| {
         let ghz_mhz = if f >= 1000.0 {
             format!("{:.1} GHz", f / 1000.0)
@@ -1149,6 +1163,7 @@ pub fn format_wifi_link(link: &WifiLink) -> Option<String> {
 
 /// Parses connected SSID and link metrics from `iw dev <iface> link` output.
 #[allow(dead_code)]
+#[doc(hidden)]
 pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
     let mut ssid = None;
     let mut links = Vec::new();
@@ -1210,6 +1225,7 @@ pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
 
 /// Parses Wi-Fi connection summary from `netsh wlan show interfaces` output.
 #[allow(dead_code)]
+#[doc(hidden)]
 pub fn parse_netsh_output(stdout: &str) -> Option<String> {
     let mut ssid = None;
     let mut rx = None;
@@ -1327,7 +1343,10 @@ pub fn detect_dns() -> Vec<String> {
 /// from `/run/systemd/resolve/resolv.conf` when `/etc/resolv.conf` only lists a local
 /// stub/loopback resolver (`127.0.0.53`, `127.0.0.54`, `127.0.0.1`, `::1`).
 #[cfg(any(target_os = "linux", test))]
-pub fn resolve_linux_dns(etc_resolv: Option<&str>, systemd_resolv: Option<&str>) -> Vec<String> {
+pub(crate) fn resolve_linux_dns(
+    etc_resolv: Option<&str>,
+    systemd_resolv: Option<&str>,
+) -> Vec<String> {
     let etc_servers = etc_resolv.map(parse_resolv_conf).unwrap_or_default();
     let only_stub = etc_servers.is_empty()
         || etc_servers.iter().all(|s| {
@@ -1348,7 +1367,7 @@ pub fn resolve_linux_dns(etc_resolv: Option<&str>, systemd_resolv: Option<&str>)
 
 /// Extracts configured `nameserver` IP addresses from `resolv.conf` contents.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn parse_resolv_conf(content: &str) -> Vec<String> {
+pub(crate) fn parse_resolv_conf(content: &str) -> Vec<String> {
     content
         .lines()
         .filter_map(|line| {
@@ -1913,7 +1932,7 @@ const GLOBAL_SEARCH_SCOPE: &str = "global";
 /// Renders a scope-less (global) search-domain list in the same shape as the per-link
 /// resolvectl path: one entry of `"<scope>: a, b"`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
-pub fn format_global_search_domains(domains: &[String]) -> Vec<String> {
+pub(crate) fn format_global_search_domains(domains: &[String]) -> Vec<String> {
     if domains.is_empty() {
         Vec::new()
     } else {
@@ -1924,7 +1943,7 @@ pub fn format_global_search_domains(domains: &[String]) -> Vec<String> {
 /// Parses the `domain` directive (or first `search` entry as fallback) from
 /// `/etc/resolv.conf` content.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn parse_domain_from_resolv_conf(content: &str) -> Option<String> {
+pub(crate) fn parse_domain_from_resolv_conf(content: &str) -> Option<String> {
     let mut first_search: Option<String> = None;
     for line in content.lines() {
         let line = line.trim();
@@ -1951,7 +1970,7 @@ pub fn parse_domain_from_resolv_conf(content: &str) -> Option<String> {
 
 /// Parses all entries from the `search` directive in `/etc/resolv.conf` content.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn parse_search_from_resolv_conf(content: &str) -> Vec<String> {
+pub(crate) fn parse_search_from_resolv_conf(content: &str) -> Vec<String> {
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with(';') {
@@ -1971,7 +1990,7 @@ pub fn parse_search_from_resolv_conf(content: &str) -> Vec<String> {
 /// One link's DNS search domains, as reported by `resolvectl status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
-pub struct LinkDomains {
+pub(crate) struct LinkDomains {
     /// Interface name, e.g. `wlp194s0`.
     pub interface: String,
     /// Search domains in report order, with routing-only (`~`-prefixed) entries removed.
@@ -1982,7 +2001,7 @@ pub struct LinkDomains {
 /// DNS search domains from `resolvectl status`, split by scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
-pub struct ResolvectlDomains {
+pub(crate) struct ResolvectlDomains {
     /// Domains from the `Global` section (e.g. `resolved.conf`'s `Domains=`), which belong
     /// to no particular interface.
     pub global: Vec<String>,
@@ -1993,7 +2012,7 @@ pub struct ResolvectlDomains {
 /// Outcome of looking up the default-route link in [`ResolvectlDomains`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg(any(target_os = "linux", test))]
-pub enum DefaultRouteDomain {
+pub(crate) enum DefaultRouteDomain {
     /// systemd-resolved manages the link, so its answer is authoritative. `None` means the
     /// link genuinely has no domain — the caller must **not** fall back to the merged
     /// `/etc/resolv.conf` search list, which would resurrect another link's (e.g. a VPN's)
@@ -2010,7 +2029,7 @@ pub enum DefaultRouteDomain {
 /// so it cannot be another link's). Never returns a *different* link's domain — that is the
 /// whole point: the default route's domain must win over a VPN's.
 #[cfg(any(target_os = "linux", test))]
-pub fn resolve_default_route_domain(
+pub(crate) fn resolve_default_route_domain(
     domains: &ResolvectlDomains,
     interface: &str,
 ) -> DefaultRouteDomain {
@@ -2039,7 +2058,7 @@ pub fn resolve_default_route_domain(
 /// header always creates an entry, even with no domain line, so callers can distinguish
 /// "managed, no domain" from "not managed at all".
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_resolvectl_domains(content: &str) -> ResolvectlDomains {
+pub(crate) fn parse_resolvectl_domains(content: &str) -> ResolvectlDomains {
     let mut out = ResolvectlDomains::default();
     // `None` = the Global section, `Some(iface)` = that link's section.
     let mut section: Option<String> = None;
@@ -2124,7 +2143,7 @@ fn push_resolvectl_domains(out: &mut ResolvectlDomains, section: Option<&str>, v
 /// Formats [`parse_resolvectl_domains`] as `"wlan0: home.local"` entries, one per link,
 /// skipping links with no search domain of their own.
 #[cfg(any(target_os = "linux", test))]
-pub fn parse_resolvectl_search(content: &str) -> Vec<String> {
+pub(crate) fn parse_resolvectl_search(content: &str) -> Vec<String> {
     parse_resolvectl_domains(content)
         .links
         .into_iter()

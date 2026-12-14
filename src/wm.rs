@@ -261,28 +261,6 @@ fn format_macos_wm_with_plugin(
     format!("{} (with {})", base_wm, plugin_str)
 }
 
-/// Enriches the base macOS WM string with any running third-party window/tiling manager
-/// (`Rectangle`, `AeroSpace`, `yabai`, `Amethyst`, `Loop`, `Magnet`, `Swish`,
-/// `BetterTouchTool`) and its bundle version when present.
-#[cfg(target_os = "macos")]
-pub fn enrich_macos_wm(base_wm: String, sys: &sysinfo::System) -> String {
-    if base_wm.contains("(with ") {
-        return base_wm;
-    }
-
-    for (pid, proc_info) in sys.processes() {
-        let name = proc_info.name().to_string_lossy();
-        if let Some(display_name) = match_macos_wm_plugin(&name) {
-            let exe_path = proc_info
-                .exe()
-                .and_then(|p| p.to_str().map(ToString::to_string))
-                .or_else(|| crate::macos_ffi::get_proc_pidpath(pid.as_u32() as i32));
-            return format_macos_wm_with_plugin(base_wm, display_name, exe_path.as_deref());
-        }
-    }
-    base_wm
-}
-
 /// Enriches the base macOS WM string using direct `libproc` (`PROC_PIDTBSDINFO`) process
 /// lookup instead of scanning `sysinfo::System::processes()`.
 #[cfg(target_os = "macos")]

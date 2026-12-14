@@ -20,6 +20,7 @@ pub(crate) struct Guid {
 }
 
 /// Converts a snake-case or kebab-case power profile token into Title Case words.
+#[cfg(any(target_os = "linux", test))]
 fn title_case_tokens(raw: &str) -> Option<String> {
     let words: Vec<String> = raw
         .trim()
@@ -41,6 +42,7 @@ fn title_case_tokens(raw: &str) -> Option<String> {
 }
 
 /// Formats Linux `/sys/firmware/acpi/platform_profile` values for display.
+#[cfg(any(target_os = "linux", test))]
 pub fn format_linux_platform_profile(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -58,6 +60,7 @@ pub fn format_linux_platform_profile(raw: &str) -> Option<String> {
 }
 
 /// Formats Linux `energy_performance_preference` values for display.
+#[cfg(any(target_os = "linux", test))]
 pub fn format_linux_epp(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -74,6 +77,7 @@ pub fn format_linux_epp(raw: &str) -> Option<String> {
 }
 
 /// Formats macOS Low Power Mode state (`NSProcessInfo.isLowPowerModeEnabled`).
+#[cfg(any(target_os = "macos", test))]
 pub fn format_macos_low_power(low_power: bool) -> &'static str {
     if low_power {
         "Low Power"
@@ -119,6 +123,7 @@ pub(crate) fn classify_windows_overlay_guid(guid: &Guid) -> Option<&'static str>
 }
 
 /// Formats a Windows power plan friendly name and optional overlay mode into one display string.
+#[cfg(any(target_os = "windows", test))]
 pub fn format_windows_power_profile(
     scheme_name: Option<&str>,
     overlay: Option<&str>,

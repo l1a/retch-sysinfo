@@ -61,14 +61,17 @@ pub struct IoRate {
 /// papered over:** the host used for that check has `hw_sector_size` 512 itself, so the
 /// result confirms the value without discriminating the two rules. A device with a 4 KiB
 /// logical sector would separate them.
+#[cfg(any(target_os = "linux", test))]
 const DISKSTATS_SECTOR_BYTES: u64 = 512;
 
 /// Field index of "sectors read" in a `/proc/diskstats` line (0-based, after splitting on
 /// whitespace): major, minor, name, reads completed, reads merged, **sectors read**.
+#[cfg(any(target_os = "linux", test))]
 const DISKSTATS_SECTORS_READ: usize = 5;
 
 /// Field index of "sectors written": … ms reading, writes completed, writes merged,
 /// **sectors written**.
+#[cfg(any(target_os = "linux", test))]
 const DISKSTATS_SECTORS_WRITTEN: usize = 9;
 
 /// Parses `/proc/diskstats` into per-device byte counters.
@@ -80,6 +83,7 @@ const DISKSTATS_SECTORS_WRITTEN: usize = 9;
 ///
 /// Lines with too few fields or unparsable counters are skipped rather than defaulted to
 /// zero: a zero would render as a confident `0 B/s` for a device that was never read.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_diskstats<F>(content: &str, keep: F) -> Vec<IoCounters>
 where
     F: Fn(&str) -> bool,

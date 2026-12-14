@@ -31,6 +31,7 @@
 //! reported in **neither** field rather than asserted into the wrong one.
 
 /// What a device was classified as.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
     /// A key-entry device: `kbd` handler plus the full alphabetic key block.
@@ -40,6 +41,7 @@ pub enum DeviceKind {
 }
 
 /// One record from `/proc/bus/input/devices`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InputDevice {
     /// Device name from the `N: Name="…"` line.
@@ -56,6 +58,7 @@ pub struct InputDevice {
 ///
 /// A device claiming all of these is offering real text entry rather than the handful of
 /// consumer-control or power-button keys that also register a `kbd` handler.
+#[cfg(any(target_os = "linux", test))]
 const ALPHA_KEYS: &[u32] = &[
     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, // Q W E R T Y U I O P
     30, 31, 32, 33, 34, 35, 36, 37, 38, // A S D F G H J K L
@@ -67,6 +70,7 @@ const ALPHA_KEYS: &[u32] = &[
 /// The kernel prints these words most-significant first (the last word covers bits 0–63), so
 /// the order is reversed here. Getting this backwards silently inverts every capability test,
 /// which is why it is a separate, directly-tested function.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_bitmap(value: &str) -> Vec<u64> {
     let mut words: Vec<u64> = value
         .split_whitespace()
@@ -77,6 +81,7 @@ pub fn parse_bitmap(value: &str) -> Vec<u64> {
 }
 
 /// Returns whether `bit` is set in a low-word-first bitmap.
+#[cfg(any(target_os = "linux", test))]
 fn bit_set(bits: &[u64], bit: u32) -> bool {
     let word = (bit / 64) as usize;
     let offset = bit % 64;
@@ -84,6 +89,7 @@ fn bit_set(bits: &[u64], bit: u32) -> bool {
 }
 
 /// Returns whether a key bitmap covers the whole alphabetic block (`ALPHA_KEYS`).
+#[cfg(any(target_os = "linux", test))]
 pub fn has_alpha_block(key_bits: &[u64]) -> bool {
     ALPHA_KEYS.iter().all(|&k| bit_set(key_bits, k))
 }
@@ -93,6 +99,7 @@ pub fn has_alpha_block(key_bits: &[u64]) -> bool {
 /// Records are separated by blank lines; unrecognised lines are ignored, and a record with no
 /// name is dropped (it cannot be displayed anyway). Pure, so it is tested against a fixture
 /// rather than the host's real hardware.
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_input_devices(content: &str) -> Vec<InputDevice> {
     let mut out = Vec::new();
     let mut cur = InputDevice::default();
@@ -134,6 +141,7 @@ pub fn parse_input_devices(content: &str) -> Vec<InputDevice> {
 ///
 /// Returns `None` for a device that is neither (a power button, a consumer-control endpoint)
 /// **and** for one that claims both capabilities with no model string to break the tie.
+#[cfg(any(target_os = "linux", test))]
 pub fn classify_device<F>(dev: &InputDevice, model_name: F) -> Option<DeviceKind>
 where
     F: Fn(&str) -> Option<String>,
@@ -165,6 +173,7 @@ where
 /// De-duplication matters on real hardware: one physical peripheral routinely registers
 /// several evdev nodes under the same name (a receiver exposing separate endpoints), and
 /// listing it repeatedly is noise rather than information.
+#[cfg(any(target_os = "linux", test))]
 pub fn classify_input_devices_with<F>(
     devices: &[InputDevice],
     model_name: F,
@@ -221,10 +230,13 @@ fn hidpp_model_name(sysfs: &str) -> Option<String> {
 /// interfaces on the development machine, 20 sat on vendor pages carrying backlight,
 /// sensor and management endpoints. Filtering to page 1 is what separates input devices
 /// from everything else the HID stack exposes.
+#[cfg(any(target_os = "macos", test))]
 pub const HID_PAGE_GENERIC_DESKTOP: i64 = 1;
 /// HID usage 6 on page 1 — Keyboard.
+#[cfg(any(target_os = "macos", test))]
 pub const HID_USAGE_KEYBOARD: i64 = 6;
 /// HID usage 2 on page 1 — Mouse.
+#[cfg(any(target_os = "macos", test))]
 pub const HID_USAGE_MOUSE: i64 = 2;
 
 /// Classifies macOS HID interfaces into `(keyboards, mice)`, de-duplicated by name.
@@ -244,6 +256,7 @@ pub const HID_USAGE_MOUSE: i64 = 2;
 ///
 /// Pure and injectable for the usual reason — the test feeds it a verbatim fixture from a
 /// real machine rather than consulting whatever is plugged into the one running it.
+#[cfg(any(target_os = "macos", test))]
 pub fn classify_hid_interfaces(interfaces: &[(String, i64, i64)]) -> (Vec<String>, Vec<String>) {
     let mut keyboards: Vec<String> = Vec::new();
     let mut mice: Vec<String> = Vec::new();
@@ -275,6 +288,7 @@ pub fn classify_hid_interfaces(interfaces: &[(String, i64, i64)]) -> (Vec<String
 /// pseudo-devices (`Remote Desktop Keyboard Device`, `Remote Desktop Mouse Device`,
 /// `Hyper-V Virtual Keyboard`, etc.) and de-duplicating case-insensitively while preserving
 /// discovery order.
+#[cfg(any(target_os = "windows", test))]
 pub fn filter_windows_input_names(raw: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in raw {

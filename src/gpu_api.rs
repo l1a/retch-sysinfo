@@ -42,6 +42,7 @@ use std::ffi::{c_char, c_void, CStr};
 ///
 /// A `None` means the loader is absent or answered nothing usable — both are normal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GpuApis {
     /// Vulkan: device `apiVersion`, driver name and driver info, e.g.
     /// `1.4.354 - radv [Mesa 26.1.8]`.
@@ -58,7 +59,7 @@ pub struct GpuApis {
 /// Vulkan packs the version as `variant:3 | major:7 | minor:10 | patch:12`. The variant
 /// field is deliberately ignored: it is non-zero only for non-Khronos derivatives, and
 /// including it would print a leading number no user recognises.
-pub fn format_vulkan_version(packed: u32) -> String {
+pub(crate) fn format_vulkan_version(packed: u32) -> String {
     let major = (packed >> 22) & 0x7F;
     let minor = (packed >> 12) & 0x3FF;
     let patch = packed & 0xFFF;
@@ -72,7 +73,7 @@ pub fn format_vulkan_version(packed: u32) -> String {
 /// `CPU` device, so picking the first enumerated device would report software rendering
 /// on a box with a perfectly good GPU. Observed on this hardware: the AMD 780M enumerates
 /// as `INTEGRATED_GPU` (1) alongside `llvmpipe` as `CPU` (4).
-pub fn device_type_rank(device_type: u32) -> u8 {
+pub(crate) fn device_type_rank(device_type: u32) -> u8 {
     match device_type {
         2 => 0, // DISCRETE_GPU
         1 => 1, // INTEGRATED_GPU
@@ -87,7 +88,7 @@ pub fn device_type_rank(device_type: u32) -> u8 {
 /// `driver_name`/`driver_info` are empty when the driver did not fill the
 /// `VkPhysicalDeviceDriverProperties` chain, which happens on any instance created below
 /// Vulkan 1.2 — silently, with no error. The version alone is still worth printing.
-pub fn format_vulkan(version: &str, driver_name: &str, driver_info: &str) -> String {
+pub(crate) fn format_vulkan(version: &str, driver_name: &str, driver_info: &str) -> String {
     match (driver_name.trim(), driver_info.trim()) {
         ("", _) => version.to_string(),
         (name, "") => format!("{version} - {name}"),
@@ -100,7 +101,7 @@ pub fn format_vulkan(version: &str, driver_name: &str, driver_info: &str) -> Str
 /// A platform that advertises a version while exposing no device cannot run anything, so
 /// saying so is the whole point of the field. See the module docs for why this does not
 /// simply enable rusticl for itself and report the better-looking answer.
-pub fn format_opencl(version: &str, platform: &str, device: Option<&str>) -> String {
+pub(crate) fn format_opencl(version: &str, platform: &str, device: Option<&str>) -> String {
     // CL_PLATFORM_VERSION is specified to start with "OpenCL <major>.<minor>", so the raw
     // string would render as "OpenCL: OpenCL 3.0" under the field's own label.
     let version = version
@@ -134,7 +135,7 @@ pub fn format_opencl(version: &str, platform: &str, device: Option<&str>) -> Str
 /// That is 80+ characters of kernel and driver detail that pushes the line into wrapping
 /// and tells the reader nothing the `GPU` field does not already say, so everything from
 /// the first parenthesised descriptor on is dropped.
-pub fn shorten_device_name(name: &str) -> String {
+pub(crate) fn shorten_device_name(name: &str) -> String {
     match name.find(" (") {
         Some(i) => name[..i].trim().to_string(),
         None => name.trim().to_string(),
@@ -145,7 +146,7 @@ pub fn shorten_device_name(name: &str) -> String {
 ///
 /// Reads up to the first NUL and ignores the rest of the buffer. Returns an empty string
 /// when the field was never written, which is how an unfilled `pNext` chain presents.
-pub fn cstr_field(buf: &[u8]) -> String {
+pub(crate) fn cstr_field(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
