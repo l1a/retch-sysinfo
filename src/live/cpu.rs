@@ -680,6 +680,8 @@ pub(crate) struct CpuCollector {
     stat_buf: String,
     #[cfg(target_os = "macos")]
     prev_mach: Option<Vec<[u32; 4]>>,
+    #[cfg(target_os = "macos")]
+    freq_sampler: Option<crate::macos_ffi::MacCpuFreqSampler>,
     #[cfg(not(target_os = "linux"))]
     sys: Option<sysinfo::System>,
 }
@@ -704,6 +706,8 @@ impl CpuCollector {
             stat_buf: String::with_capacity(4096),
             #[cfg(target_os = "macos")]
             prev_mach: None,
+            #[cfg(target_os = "macos")]
+            freq_sampler: crate::macos_ffi::MacCpuFreqSampler::open(),
             #[cfg(not(target_os = "linux"))]
             sys,
         }
@@ -816,8 +820,10 @@ impl CpuCollector {
 
     #[cfg(target_os = "macos")]
     fn sample_macos(&mut self) -> CpuSnapshot {
-        let freq_kind = sysinfo::CpuRefreshKind::nothing().with_frequency();
-        let freqs: Vec<Option<u64>> = if let Some(ref mut sys) = self.sys {
+        let freqs: Vec<Option<u64>> = if let Some(ref mut sampler) = self.freq_sampler {
+            sampler.sample_core_freqs(&self.per_core_kind)
+        } else if let Some(ref mut sys) = self.sys {
+            let freq_kind = sysinfo::CpuRefreshKind::nothing().with_frequency();
             sys.refresh_cpu_specifics(freq_kind);
             sys.cpus()
                 .iter()

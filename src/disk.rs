@@ -21,10 +21,11 @@ pub fn detect_logical_disks(include_fuse: bool) -> Vec<(String, u64, u64, String
     #[cfg(target_os = "macos")]
     {
         let _ = include_fuse;
-        crate::macos_ffi::get_mounts()
+        let vols: Vec<(String, u64, u64, String)> = crate::macos_ffi::get_mounts()
             .iter()
             .filter_map(macos_volume_entry)
-            .collect()
+            .collect();
+        deduplicate_macos_apfs_volumes(vols)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -32,6 +33,29 @@ pub fn detect_logical_disks(include_fuse: bool) -> Vec<(String, u64, u64, String
         let _ = include_fuse;
         detect_logical_sysinfo()
     }
+}
+
+/// Removes the duplicate APFS `/System/Volumes/Data` entry when it shares the exact total
+/// capacity of the root `/` APFS container mount.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn deduplicate_macos_apfs_volumes(
+    disks: Vec<(String, u64, u64, String)>,
+) -> Vec<(String, u64, u64, String)> {
+    let root_apfs_total = disks
+        .iter()
+        .find(|(mp, _, _, fs)| mp == "/" && fs.eq_ignore_ascii_case("apfs"))
+        .map(|(_, total, _, _)| *total);
+    let Some(root_total) = root_apfs_total else {
+        return disks;
+    };
+    disks
+        .into_iter()
+        .filter(|(mp, total, _, fs)| {
+            !(mp == "/System/Volumes/Data"
+                && fs.eq_ignore_ascii_case("apfs")
+                && *total == root_total)
+        })
+        .collect()
 }
 
 /// Selects and shapes one macOS mount as `(mount point, total, available, fs type)`.
@@ -956,6 +980,59 @@ mod tests {
             .map(|(mp, ..)| mp)
             .collect();
         assert_eq!(kept, vec!["/", "/System/Volumes/Data"]);
+    }
+
+    #[test]
+    fn test_deduplicate_macos_apfs_volumes() {
+        let same = vec![
+            (
+                "/".to_string(),
+                994_662_584_320,
+                400_000,
+                "apfs".to_string(),
+            ),
+            (
+                "/System/Volumes/Data".to_string(),
+                994_662_584_320,
+                400_000,
+                "apfs".to_string(),
+            ),
+            (
+                "/Volumes/Backup".to_string(),
+                2_000_000_000_000,
+                1_000_000,
+                "apfs".to_string(),
+            ),
+        ];
+        let deduped: Vec<String> = super::deduplicate_macos_apfs_volumes(same)
+            .into_iter()
+            .map(|(mp, ..)| mp)
+            .collect();
+        assert_eq!(deduped, vec!["/", "/Volumes/Backup"]);
+
+        let different = vec![
+            (
+                "/".to_string(),
+                500_000_000_000,
+                100_000,
+                "apfs".to_string(),
+            ),
+            (
+                "/System/Volumes/Data".to_string(),
+                994_662_584_320,
+                400_000,
+                "apfs".to_string(),
+            ),
+        ];
+        assert_eq!(super::deduplicate_macos_apfs_volumes(different).len(), 2);
+
+        let no_root = vec![(
+            "/System/Volumes/Data".to_string(),
+            994_662_584_320,
+            400_000,
+            "apfs".to_string(),
+        )];
+        assert_eq!(super::deduplicate_macos_apfs_volumes(no_root).len(), 1);
     }
 
     #[cfg(target_os = "macos")]

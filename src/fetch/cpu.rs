@@ -1098,6 +1098,7 @@ pub(super) fn detect_macos_hybrid_cores(logical: usize) -> Option<String> {
 /// Returns the overall `(min_khz, max_khz)` CPU frequency range.
 ///
 /// - Linux: smallest `cpuinfo_min_freq` and largest `cpuinfo_max_freq` across `/sys/devices/system/cpu/cpufreq` policies.
+/// - macOS: minimum and maximum frequencies across Apple Silicon `pmgr` E/P DVFS tables.
 /// - Windows: combines SMBIOS Type 4 (`CurrentSpeed` base and `MaxSpeed` boost) with per-core `MaxMhz` from `CallNtPowerInformation(ProcessorInformation)`.
 pub fn detect_cpu_freq_range() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
@@ -1140,7 +1141,11 @@ pub fn detect_cpu_freq_range() -> Option<(u64, u64)> {
         let core_max_mhz = win_cpu::query_processor_max_mhz();
         windows_freq_range_khz(smbios_mhz, &core_max_mhz)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::get_apple_silicon_cpu_freq_range_khz()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         None
     }

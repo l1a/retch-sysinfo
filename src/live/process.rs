@@ -516,7 +516,7 @@ pub(crate) fn format_linux_cmdline(raw: &[u8]) -> String {
 }
 
 /// Previous `(cpu_ticks, optional (read_bytes, write_bytes))` sample baseline per process.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 type ProcBaseline = (u64, Option<(u64, u64)>);
 
 /// Computes delta CPU% and optional disk read/write rates keyed by `(pid, start_id)`.
@@ -600,6 +600,26 @@ fn sort_processes(procs: &mut [ProcessSnapshot]) {
     });
 }
 
+/// Computes per-process macOS disk read/write rates in bytes/sec from cumulative
+/// `proc_pid_rusage` counters, clamping resets to zero and omitting rates on tick 1 or errors.
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_proc_disk_rates(
+    prev_io: Option<(u64, u64)>,
+    curr_io: Option<(u64, u64)>,
+    elapsed_secs: f64,
+) -> (Option<f64>, Option<f64>) {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return (None, None);
+    }
+    match (prev_io, curr_io) {
+        (Some((pr, pw)), Some((cr, cw))) => (
+            Some(cr.saturating_sub(pr) as f64 / elapsed_secs),
+            Some(cw.saturating_sub(pw) as f64 / elapsed_secs),
+        ),
+        _ => (None, None),
+    }
+}
+
 /// Stateful cross-platform collector for live per-process telemetry.
 pub(crate) struct ProcessCollector {
     prev_at: Option<Instant>,
@@ -616,7 +636,7 @@ pub(crate) struct ProcessCollector {
     #[cfg(target_os = "linux")]
     mem_total_bytes: u64,
     #[cfg(target_os = "macos")]
-    prev_samples: std::collections::HashMap<(u32, u64), u64>,
+    prev_samples: std::collections::HashMap<(u32, u64), ProcBaseline>,
     #[cfg(target_os = "macos")]
     cmdline_cache: std::collections::HashMap<(u32, u64), String>,
     #[cfg(target_os = "macos")]
@@ -835,7 +855,8 @@ impl ProcessCollector {
         for r in raws {
             let key = (r.pid, r.start_id);
             live_keys.insert(key);
-            let cpu_pct = if let Some(&prev_ticks) = self.prev_samples.get(&key) {
+            let prev = self.prev_samples.get(&key).copied();
+            let cpu_pct = if let Some((prev_ticks, _)) = prev {
                 if denom > 0 && elapsed_ns.is_finite() && elapsed_ns > 0.0 {
                     let delta = r.cpu_time_ticks.saturating_sub(prev_ticks) as f64;
                     let cpu_ns = delta * (f64::from(numer) / f64::from(denom));
@@ -851,7 +872,12 @@ impl ProcessCollector {
             } else {
                 0.0
             };
-            next_samples.insert(key, r.cpu_time_ticks);
+            let (disk_read_bytes_per_sec, disk_write_bytes_per_sec) = compute_macos_proc_disk_rates(
+                prev.and_then(|(_, io)| io),
+                r.disk_io,
+                elapsed_ns / 1e9,
+            );
+            next_samples.insert(key, (r.cpu_time_ticks, r.disk_io));
 
             let user = self
                 .user_cache
@@ -891,8 +917,8 @@ impl ProcessCollector {
                 mem_rss_bytes: r.rss_bytes,
                 mem_virt_bytes: r.virt_bytes,
                 mem_pct,
-                disk_read_bytes_per_sec: None,
-                disk_write_bytes_per_sec: None,
+                disk_read_bytes_per_sec,
+                disk_write_bytes_per_sec,
                 threads: r.threads,
                 nice: Some(r.nice),
                 uptime_secs: now_unix.saturating_sub(r.start_tvsec),
@@ -1117,6 +1143,30 @@ mod tests {
         assert_eq!(
             send_process_signal(0, 0, ProcessSignal::Terminate),
             Err(SignalError::NotFound)
+        );
+    }
+
+    #[test]
+    fn compute_macos_proc_disk_rates_handles_deltas_first_tick_and_guards() {
+        assert_eq!(
+            compute_macos_proc_disk_rates(None, Some((1024, 2048)), 1.0),
+            (None, None)
+        );
+        assert_eq!(
+            compute_macos_proc_disk_rates(Some((1000, 2000)), None, 1.0),
+            (None, None)
+        );
+        assert_eq!(
+            compute_macos_proc_disk_rates(Some((1000, 2000)), Some((3000, 1500)), 0.0),
+            (None, None)
+        );
+        assert_eq!(
+            compute_macos_proc_disk_rates(Some((1000, 2000)), Some((3000, 1500)), f64::NAN),
+            (None, None)
+        );
+        assert_eq!(
+            compute_macos_proc_disk_rates(Some((1000, 2000)), Some((3000, 1500)), 2.0),
+            (Some(1000.0), Some(0.0))
         );
     }
 }

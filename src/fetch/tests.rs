@@ -772,6 +772,15 @@ fn test_trim_cpu_brand_strips_cpuid_padding() {
 }
 
 #[test]
+fn test_is_ignored_sensor_label_filters_pmu_tcal() {
+    assert!(is_ignored_sensor_label("PMU tcal"));
+    assert!(is_ignored_sensor_label("pmu tcal"));
+    assert!(is_ignored_sensor_label("  PMU tcal "));
+    assert!(!is_ignored_sensor_label("PMU tdie10"));
+    assert!(!is_ignored_sensor_label("NAND CH0 temp"));
+}
+
+#[test]
 fn test_parse_windows_cache_records_counts_instances_and_hybrid_tiers() {
     fn make_cache_record(level: u8, cache_type: u32, size_bytes: u32) -> Vec<u8> {
         let mut rec = vec![0u8; 48];

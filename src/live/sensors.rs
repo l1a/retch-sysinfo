@@ -393,6 +393,9 @@ pub(crate) fn temp_reading_from_sysinfo_component(
     temp_c: Option<f32>,
     crit_c: Option<f32>,
 ) -> Option<TempReading> {
+    if crate::fetch::is_ignored_sensor_label(label) {
+        return None;
+    }
     let temp_c = temp_c.filter(|c| c.is_finite() && (-100.0..=200.0).contains(c))?;
     let crit_c = crit_c.filter(|c| c.is_finite() && (-100.0..=200.0).contains(c));
     let category = classify_sensor("", label);
@@ -412,6 +415,8 @@ pub(crate) struct SensorsCollector {
     prev_rapl: std::collections::HashMap<std::path::PathBuf, (u64, std::time::Instant)>,
     #[cfg(not(target_os = "linux"))]
     components: Option<sysinfo::Components>,
+    #[cfg(target_os = "macos")]
+    smc: Option<crate::macos_ffi::MacSmcConnection>,
 }
 
 impl SensorsCollector {
@@ -421,6 +426,8 @@ impl SensorsCollector {
             prev_rapl: std::collections::HashMap::new(),
             #[cfg(not(target_os = "linux"))]
             components: sysinfo::Components::new_with_refreshed_list().ok(),
+            #[cfg(target_os = "macos")]
+            smc: crate::macos_ffi::MacSmcConnection::open(),
         }
     }
 
@@ -458,10 +465,22 @@ impl SensorsCollector {
                     .then_with(|| a.chip.cmp(&b.chip))
                     .then_with(|| a.label.cmp(&b.label))
             });
+            #[cfg(target_os = "macos")]
+            let (mut fans, mut power) = match self.smc.as_mut() {
+                Some(smc) => (smc.sample_fans(), smc.sample_power()),
+                None => (Vec::new(), Vec::new()),
+            };
+            #[cfg(target_os = "macos")]
+            {
+                fans.sort_by(|a, b| a.chip.cmp(&b.chip).then_with(|| a.label.cmp(&b.label)));
+                power.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.label.cmp(&b.label)));
+            }
+            #[cfg(not(target_os = "macos"))]
+            let (fans, power) = (Vec::new(), Vec::new());
             SensorsSnapshot {
                 temperatures,
-                fans: Vec::new(),
-                power: Vec::new(),
+                fans,
+                power,
             }
         }
     }
@@ -897,6 +916,10 @@ mod tests {
         );
         assert_eq!(
             temp_reading_from_sysinfo_component("CPU", Some(-150.0), None),
+            None
+        );
+        assert_eq!(
+            temp_reading_from_sysinfo_component("PMU tcal", Some(52.0), None),
             None
         );
     }

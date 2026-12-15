@@ -194,6 +194,24 @@ extern "C" {
     ) -> i32;
     /// `name` must point to an `io_name_t`, i.e. a 128-byte buffer.
     pub fn IORegistryEntryGetName(entry: IOService, name: *mut i8) -> i32;
+    #[cfg(feature = "live")]
+    pub fn IOServiceOpen(
+        service: IOService,
+        owning_task: u32,
+        connect_type: u32,
+        connect: *mut u32,
+    ) -> i32;
+    #[cfg(feature = "live")]
+    pub fn IOServiceClose(connect: u32) -> i32;
+    #[cfg(feature = "live")]
+    pub fn IOConnectCallStructMethod(
+        connection: u32,
+        selector: u32,
+        input_struct: *const c_void,
+        input_struct_cnt: usize,
+        output_struct: *mut c_void,
+        output_struct_cnt: *mut usize,
+    ) -> i32;
 }
 
 /// Read an IOKit registry property as a Rust String (handles CFString and CFData).
@@ -513,6 +531,130 @@ pub struct MacGpuRaw {
     pub cores: Option<u32>,
     pub clock_mhz: Option<u32>,
     pub gpu_type: Option<String>,
+}
+
+/// Parse valid MHz frequencies from an Apple Silicon `pmgr` / `sgx` `voltage-states*` or
+/// `perf-states` buffer (8-byte little-endian `(freq_hz: u32, millivolts: u32)` pairs).
+pub fn parse_pmgr_voltage_states_mhz(bytes: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    for chunk in bytes.as_chunks::<8>().0 {
+        let hz = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
+        let mhz = hz / 1_000_000;
+        if (50..=10_000).contains(&mhz) {
+            out.push(mhz);
+        }
+    }
+    out
+}
+
+/// Derive the overall `(min_khz, max_khz)` CPU frequency range from Apple Silicon E/P DVFS tables.
+pub fn apple_silicon_cpu_freq_range_khz(e_mhz: &[u64], p_mhz: &[u64]) -> Option<(u64, u64)> {
+    let mut min_mhz = u64::MAX;
+    let mut max_mhz = 0u64;
+    for f in e_mhz.iter().chain(p_mhz.iter()).copied().filter(|&f| f > 0) {
+        min_mhz = min_mhz.min(f);
+        max_mhz = max_mhz.max(f);
+    }
+    (min_mhz < max_mhz).then_some((min_mhz.saturating_mul(1_000), max_mhz.saturating_mul(1_000)))
+}
+
+/// Raw DVFS frequency tables in MHz read from `IODeviceTree:/arm-io/pmgr` and `sgx`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MacDvfsTables {
+    pub e_core_mhz: Vec<u64>,
+    pub p_core_mhz: Vec<u64>,
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    pub gpu_mhz: Vec<u64>,
+}
+
+/// Read an IOKit `CFData` property as owned bytes, releasing the CF object on return.
+unsafe fn read_iokit_data_property(entry: IOService, key: &str) -> Option<Vec<u8>> {
+    if entry == MACH_PORT_NULL {
+        return None;
+    }
+    let val = with_cfstring(key, |k| {
+        IORegistryEntryCreateCFProperty(entry, k, kCFAllocatorDefault, 0)
+    });
+    if val.is_null() {
+        return None;
+    }
+    let _owned = OwnedCF(val);
+    if CFGetTypeID(val) != CFDataGetTypeID() {
+        return None;
+    }
+    let len = CFDataGetLength(val as CFDataRef);
+    let ptr = CFDataGetBytePtr(val as CFDataRef);
+    if len <= 0 || ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `CFDataGetBytePtr` returns a valid readable buffer of `len` bytes for the
+    // lifetime of `_owned`.
+    Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+}
+
+/// Read Apple Silicon E-core, P-core, and GPU DVFS frequency tables in MHz.
+pub(crate) fn get_apple_silicon_dvfs_tables() -> MacDvfsTables {
+    let mut tables = MacDvfsTables::default();
+    // SAFETY: Paths are NUL-terminated literals; every non-null registry entry is released via
+    // `OwnedIOObject` and every `CFData` property via `OwnedCF` inside `read_iokit_data_property`.
+    unsafe {
+        let pmgr = IORegistryEntryFromPath(IOKIT_MAIN_PORT, c"IODeviceTree:/arm-io/pmgr".as_ptr());
+        let pmgr_guard = (pmgr != MACH_PORT_NULL).then_some(OwnedIOObject(pmgr));
+        if let Some(ref g) = pmgr_guard {
+            for key in ["voltage-states1-sram", "voltage-states1"] {
+                if let Some(bytes) = read_iokit_data_property(g.0, key) {
+                    let parsed = parse_pmgr_voltage_states_mhz(&bytes);
+                    if !parsed.is_empty() {
+                        tables.e_core_mhz = parsed;
+                        break;
+                    }
+                }
+            }
+            for key in ["voltage-states5-sram", "voltage-states5"] {
+                if let Some(bytes) = read_iokit_data_property(g.0, key) {
+                    let parsed = parse_pmgr_voltage_states_mhz(&bytes);
+                    if !parsed.is_empty() {
+                        tables.p_core_mhz = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let sgx = IORegistryEntryFromPath(IOKIT_MAIN_PORT, c"IODeviceTree:/arm-io/sgx".as_ptr());
+        if sgx != MACH_PORT_NULL {
+            let _sgx_guard = OwnedIOObject(sgx);
+            for key in ["perf-states", "voltage-states9"] {
+                if let Some(bytes) = read_iokit_data_property(sgx, key) {
+                    let parsed = parse_pmgr_voltage_states_mhz(&bytes);
+                    if !parsed.is_empty() {
+                        tables.gpu_mhz = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+        if tables.gpu_mhz.is_empty() {
+            if let Some(ref g) = pmgr_guard {
+                for key in ["voltage-states9-sram", "voltage-states9"] {
+                    if let Some(bytes) = read_iokit_data_property(g.0, key) {
+                        let parsed = parse_pmgr_voltage_states_mhz(&bytes);
+                        if !parsed.is_empty() {
+                            tables.gpu_mhz = parsed;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tables
+}
+
+/// Return the `(min_khz, max_khz)` CPU frequency range from Apple Silicon `pmgr` DVFS tables.
+pub fn get_apple_silicon_cpu_freq_range_khz() -> Option<(u64, u64)> {
+    let tables = get_apple_silicon_dvfs_tables();
+    apple_silicon_cpu_freq_range_khz(&tables.e_core_mhz, &tables.p_core_mhz)
 }
 
 /// Read the maximum GPU clock frequency in MHz from `IODeviceTree:/arm-io/sgx`.
@@ -3454,6 +3596,12 @@ struct IoReportFns {
     create_samples:
         unsafe extern "C" fn(CFTypeRef, CFMutableDictionaryRef, *const c_void) -> CFDictionaryRef,
     channel_get_format: unsafe extern "C" fn(CFTypeRef) -> i32,
+    #[cfg(feature = "live")]
+    channel_get_group: unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
+    #[cfg(feature = "live")]
+    channel_get_subgroup: unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
+    #[cfg(feature = "live")]
+    channel_get_name: unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
     state_get_count: unsafe extern "C" fn(CFTypeRef) -> i32,
     state_get_name_for_index: unsafe extern "C" fn(CFTypeRef, i32) -> CFStringRef,
     state_get_residency: unsafe extern "C" fn(CFTypeRef, i32) -> i64,
@@ -3469,6 +3617,12 @@ fn load_ioreport() -> Option<&'static IoReportFns> {
             let create_subscription = dl::sym(lib, c"IOReportCreateSubscription")?;
             let create_samples = dl::sym(lib, c"IOReportCreateSamples")?;
             let channel_get_format = dl::sym(lib, c"IOReportChannelGetFormat")?;
+            #[cfg(feature = "live")]
+            let channel_get_group = dl::sym(lib, c"IOReportChannelGetGroup")?;
+            #[cfg(feature = "live")]
+            let channel_get_subgroup = dl::sym(lib, c"IOReportChannelGetSubGroup")?;
+            #[cfg(feature = "live")]
+            let channel_get_name = dl::sym(lib, c"IOReportChannelGetChannelName")?;
             let state_get_count = dl::sym(lib, c"IOReportStateGetCount")?;
             let state_get_name_for_index = dl::sym(lib, c"IOReportStateGetNameForIndex")?;
             let state_get_residency = dl::sym(lib, c"IOReportStateGetResidency")?;
@@ -3503,6 +3657,21 @@ fn load_ioreport() -> Option<&'static IoReportFns> {
                         *mut c_void,
                         unsafe extern "C" fn(CFTypeRef) -> i32,
                     >(channel_get_format),
+                    #[cfg(feature = "live")]
+                    channel_get_group: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
+                    >(channel_get_group),
+                    #[cfg(feature = "live")]
+                    channel_get_subgroup: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
+                    >(channel_get_subgroup),
+                    #[cfg(feature = "live")]
+                    channel_get_name: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(CFTypeRef) -> CFStringRef,
+                    >(channel_get_name),
                     state_get_count: std::mem::transmute::<
                         *mut c_void,
                         unsafe extern "C" fn(CFTypeRef) -> i32,
@@ -3519,6 +3688,621 @@ fn load_ioreport() -> Option<&'static IoReportFns> {
             }
         })
         .as_ref()
+}
+
+/// Natural sort key splitting trailing ASCII digits so `"PCPU2"` orders before `"PCPU10"`.
+#[cfg(any(feature = "live", test))]
+fn natural_channel_key(name: &str) -> (&str, u64) {
+    let idx = name
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |pos| pos + 1);
+    let prefix = &name[..idx];
+    let num = name[idx..].parse::<u64>().unwrap_or(0);
+    (prefix, num)
+}
+
+/// Returns `true` for `IOReport` P-state names representing idle/powered-down residency.
+#[cfg(any(feature = "live", test))]
+fn is_idle_pstate_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "IDLE" | "DOWN" | "OFF" | "SW_OFF"
+    )
+}
+
+/// Computes an active-residency-weighted frequency in MHz from two `IOReport` state snapshots.
+///
+/// Non-idle states are mapped sequentially onto `active_freqs_mhz` (clamped at the top entry
+/// when `IOReport` exposes more P-state buckets than `pmgr`/`sgx` entries). When `total_ticks > 0`
+/// but `active_ticks == 0`, returns `Some(0)` if `idle_returns_zero` (GPU) or the lowest active
+/// frequency otherwise (CPU).
+#[cfg(any(feature = "live", test))]
+pub(crate) fn compute_weighted_pstate_mhz(
+    prev: &[(String, u64)],
+    curr: &[(String, u64)],
+    active_freqs_mhz: &[u64],
+    idle_returns_zero: bool,
+) -> Option<u64> {
+    if active_freqs_mhz.is_empty() || prev.len() != curr.len() {
+        return None;
+    }
+    let mut total_ticks = 0u64;
+    let mut active_ticks = 0u64;
+    let mut weighted_sum = 0.0f64;
+    let mut active_idx = 0usize;
+
+    for ((_, prev_t), (name, curr_t)) in prev.iter().zip(curr.iter()) {
+        let delta = curr_t.saturating_sub(*prev_t);
+        total_ticks = total_ticks.saturating_add(delta);
+        if !is_idle_pstate_name(name) {
+            let freq = active_freqs_mhz[active_idx.min(active_freqs_mhz.len() - 1)];
+            active_idx += 1;
+            active_ticks = active_ticks.saturating_add(delta);
+            weighted_sum += delta as f64 * freq as f64;
+        }
+    }
+
+    if active_ticks > 0 {
+        Some((weighted_sum / active_ticks as f64).round() as u64)
+    } else if total_ticks > 0 {
+        if idle_returns_zero {
+            Some(0)
+        } else {
+            active_freqs_mhz.first().copied()
+        }
+    } else {
+        None
+    }
+}
+
+/// Persistent per-driver `IOReport` subscription avoiding repeated system-wide channel scans.
+#[cfg(feature = "live")]
+struct IoReportDriverSub {
+    _sub: OwnedCF,
+    _sub_ch: OwnedCF,
+    sub_raw: CFTypeRef,
+    sub_ch_raw: CFMutableDictionaryRef,
+}
+
+// SAFETY: `_sub` (`IOReportSubscriptionRef`) and `_sub_ch` (`CFMutableDictionaryRef`) are
+// exclusively owned CoreFoundation objects with no thread affinity, never shared across threads
+// (`!Sync`), accessed solely via `&mut self`, and released via `CFRelease` on drop.
+#[cfg(feature = "live")]
+unsafe impl Send for IoReportDriverSub {}
+
+#[cfg(feature = "live")]
+impl IoReportDriverSub {
+    fn open_for_service_class(cls: &std::ffi::CStr) -> Option<Self> {
+        let ior = load_ioreport()?;
+        // SAFETY: `IOServiceGetMatchingService` consumes `matching`; `OwnedIOObject` releases the
+        // service port and `OwnedCF` releases every owned CoreFoundation object on drop or early
+        // return.
+        unsafe {
+            let matching = IOServiceMatching(cls.as_ptr());
+            if matching.is_null() {
+                return None;
+            }
+            let service = IOServiceGetMatchingService(IOKIT_MAIN_PORT, matching as CFDictionaryRef);
+            if service == MACH_PORT_NULL {
+                return None;
+            }
+            let _service_guard = OwnedIOObject(service);
+
+            let channels = (ior.copy_channels_for_driver)(service, 0, 0, 0);
+            if channels.is_null() {
+                return None;
+            }
+            let _channels_guard = OwnedCF(channels);
+            ioreport_channels_array(channels)?;
+
+            let mutable = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, channels);
+            if mutable.is_null() {
+                return None;
+            }
+            let _mutable_guard = OwnedCF(mutable as CFTypeRef);
+
+            let mut sub_ch: CFMutableDictionaryRef = ptr::null_mut();
+            let sub = (ior.create_subscription)(ptr::null(), mutable, &mut sub_ch, 0, ptr::null());
+            if sub.is_null() {
+                if !sub_ch.is_null() {
+                    let _sub_ch_guard = OwnedCF(sub_ch as CFTypeRef);
+                }
+                return None;
+            }
+            if sub_ch.is_null() {
+                let _sub_guard = OwnedCF(sub);
+                return None;
+            }
+            Some(Self {
+                _sub: OwnedCF(sub),
+                _sub_ch: OwnedCF(sub_ch as CFTypeRef),
+                sub_raw: sub,
+                sub_ch_raw: sub_ch,
+            })
+        }
+    }
+
+    fn sample_state_channels(
+        &mut self,
+        group_filter: &str,
+        subgroup_filter: &str,
+    ) -> Vec<(String, Vec<(String, u64)>)> {
+        const IO_REPORT_FORMAT_STATE: i32 = 2;
+        let Some(ior) = load_ioreport() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: `sub_raw` and `sub_ch_raw` remain valid for the lifetime of `self`; `sample` is
+        // wrapped in `OwnedCF`; `channel_get_*` and `state_get_name_for_index` return borrowed
+        // CFString references ("Get" rule).
+        unsafe {
+            let sample = (ior.create_samples)(self.sub_raw, self.sub_ch_raw, ptr::null());
+            if sample.is_null() {
+                return out;
+            }
+            let _sample_guard = OwnedCF(sample);
+            let Some(arr) = ioreport_channels_array(sample) else {
+                return out;
+            };
+            let count = CFArrayGetCount(arr);
+            for i in 0..count {
+                let elem = CFArrayGetValueAtIndex(arr, i);
+                if elem.is_null() || (ior.channel_get_format)(elem) != IO_REPORT_FORMAT_STATE {
+                    continue;
+                }
+                let grp_ref = (ior.channel_get_group)(elem);
+                let subg_ref = (ior.channel_get_subgroup)(elem);
+                if grp_ref.is_null()
+                    || subg_ref.is_null()
+                    || CFGetTypeID(grp_ref) != CFStringGetTypeID()
+                    || CFGetTypeID(subg_ref) != CFStringGetTypeID()
+                {
+                    continue;
+                }
+                if cf_string_to_rust(grp_ref).as_deref() != Some(group_filter)
+                    || cf_string_to_rust(subg_ref).as_deref() != Some(subgroup_filter)
+                {
+                    continue;
+                }
+                let name_ref = (ior.channel_get_name)(elem);
+                let ch_name = if !name_ref.is_null() && CFGetTypeID(name_ref) == CFStringGetTypeID()
+                {
+                    cf_string_to_rust(name_ref).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if ch_name.is_empty() {
+                    continue;
+                }
+                let state_count = (ior.state_get_count)(elem);
+                if state_count <= 0 {
+                    continue;
+                }
+                let mut states = Vec::with_capacity(state_count as usize);
+                for idx in 0..state_count {
+                    let sname_ref = (ior.state_get_name_for_index)(elem, idx);
+                    let sname =
+                        if !sname_ref.is_null() && CFGetTypeID(sname_ref) == CFStringGetTypeID() {
+                            cf_string_to_rust(sname_ref).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                    let res = (ior.state_get_residency)(elem, idx).max(0) as u64;
+                    states.push((sname, res));
+                }
+                out.push((ch_name, states));
+            }
+        }
+        out
+    }
+}
+
+/// Live Apple Silicon per-core E/P frequency sampler backed by `ApplePMGR` `IOReport` P-states.
+#[cfg(feature = "live")]
+pub(crate) struct MacCpuFreqSampler {
+    sub: IoReportDriverSub,
+    e_freqs: Vec<u64>,
+    p_freqs: Vec<u64>,
+    prev_core: std::collections::HashMap<String, Vec<(String, u64)>>,
+    prev_complex: std::collections::HashMap<String, Vec<(String, u64)>>,
+}
+
+#[cfg(feature = "live")]
+impl MacCpuFreqSampler {
+    pub(crate) fn open() -> Option<Self> {
+        let dvfs = get_apple_silicon_dvfs_tables();
+        if dvfs.e_core_mhz.is_empty() && dvfs.p_core_mhz.is_empty() {
+            return None;
+        }
+        let sub = IoReportDriverSub::open_for_service_class(c"ApplePMGR")?;
+        Some(Self {
+            sub,
+            e_freqs: dvfs.e_core_mhz,
+            p_freqs: dvfs.p_core_mhz,
+            prev_core: std::collections::HashMap::new(),
+            prev_complex: std::collections::HashMap::new(),
+        })
+    }
+
+    pub(crate) fn sample_core_freqs(
+        &mut self,
+        per_core_kind: &[crate::live::CoreKind],
+    ) -> Vec<Option<u64>> {
+        let core_rows = self
+            .sub
+            .sample_state_channels("CPU Stats", "CPU Core Performance States");
+        let complex_rows = self
+            .sub
+            .sample_state_channels("CPU Stats", "CPU Complex Performance States");
+
+        let mut e_channels: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+        let mut p_channels: Vec<(String, Vec<(String, u64)>)> = Vec::new();
+        for row in core_rows {
+            if row.0.starts_with("ECPU") {
+                e_channels.push(row);
+            } else if row.0.starts_with("PCPU") {
+                p_channels.push(row);
+            }
+        }
+        e_channels.sort_by(|a, b| natural_channel_key(&a.0).cmp(&natural_channel_key(&b.0)));
+        p_channels.sort_by(|a, b| natural_channel_key(&a.0).cmp(&natural_channel_key(&b.0)));
+
+        let mut next_core = std::collections::HashMap::new();
+        let mut next_complex = std::collections::HashMap::new();
+        for (name, states) in complex_rows {
+            next_complex.insert(name, states);
+        }
+
+        let compute_cluster_fallback = |cluster_key: &str, freqs: &[u64]| -> Option<u64> {
+            let curr = next_complex.get(cluster_key)?;
+            if let Some(prev) = self.prev_complex.get(cluster_key) {
+                compute_weighted_pstate_mhz(prev, curr, freqs, false)
+            } else {
+                freqs.last().copied()
+            }
+        };
+        let e_fallback = compute_cluster_fallback("ECPU", &self.e_freqs);
+        let p_fallback = compute_cluster_fallback("PCPU", &self.p_freqs);
+
+        let e_vals: Vec<Option<u64>> = e_channels
+            .into_iter()
+            .map(|(name, states)| {
+                let mhz = if let Some(prev) = self.prev_core.get(&name) {
+                    compute_weighted_pstate_mhz(prev, &states, &self.e_freqs, false)
+                } else {
+                    self.e_freqs.last().copied()
+                };
+                next_core.insert(name, states);
+                mhz.or(e_fallback)
+            })
+            .collect();
+        let p_vals: Vec<Option<u64>> = p_channels
+            .into_iter()
+            .map(|(name, states)| {
+                let mhz = if let Some(prev) = self.prev_core.get(&name) {
+                    compute_weighted_pstate_mhz(prev, &states, &self.p_freqs, false)
+                } else {
+                    self.p_freqs.last().copied()
+                };
+                next_core.insert(name, states);
+                mhz.or(p_fallback)
+            })
+            .collect();
+
+        self.prev_core = next_core;
+        self.prev_complex = next_complex;
+
+        let mut e_idx = 0usize;
+        let mut p_idx = 0usize;
+        per_core_kind
+            .iter()
+            .map(|kind| match kind {
+                crate::live::CoreKind::Efficiency => {
+                    let v = e_vals.get(e_idx).copied().flatten().or(e_fallback);
+                    e_idx += 1;
+                    v
+                }
+                crate::live::CoreKind::Performance => {
+                    let v = p_vals.get(p_idx).copied().flatten().or(p_fallback);
+                    p_idx += 1;
+                    v
+                }
+                crate::live::CoreKind::Standard => None,
+            })
+            .collect()
+    }
+}
+
+/// Live Apple Silicon GPU clock sampler backed by `AGXAccelerator` `IOReport` `GPUPH` P-states.
+#[cfg(feature = "live")]
+pub(crate) struct MacGpuClockSampler {
+    sub: IoReportDriverSub,
+    gpu_freqs: Vec<u64>,
+    prev_gpuph: Option<Vec<(String, u64)>>,
+}
+
+#[cfg(feature = "live")]
+impl MacGpuClockSampler {
+    pub(crate) fn open() -> Option<Self> {
+        let dvfs = get_apple_silicon_dvfs_tables();
+        if dvfs.gpu_mhz.is_empty() {
+            return None;
+        }
+        let sub = IoReportDriverSub::open_for_service_class(c"AGXAccelerator")?;
+        Some(Self {
+            sub,
+            gpu_freqs: dvfs.gpu_mhz,
+            prev_gpuph: None,
+        })
+    }
+
+    pub(crate) fn sample_gpu_mhz(&mut self) -> Option<u32> {
+        let rows = self
+            .sub
+            .sample_state_channels("GPU Stats", "GPU Performance States");
+        let curr = rows
+            .into_iter()
+            .find(|(name, _)| name == "GPUPH")
+            .map(|(_, states)| states)?;
+        let out = self.prev_gpuph.as_ref().and_then(|prev| {
+            compute_weighted_pstate_mhz(prev, &curr, &self.gpu_freqs, true)
+                .and_then(|m| u32::try_from(m).ok())
+        });
+        self.prev_gpuph = Some(curr);
+        out
+    }
+}
+
+// ─── AppleSMC — Live Fans & Power Rails ──────────────────────────────────────
+
+#[cfg(any(feature = "live", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcKeyDataVers {
+    major: u8,
+    minor: u8,
+    build: u8,
+    reserved: u8,
+    release: u16,
+}
+
+#[cfg(any(feature = "live", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcKeyDataPLimit {
+    version: u16,
+    length: u16,
+    cpu_p_limit: u32,
+    gpu_p_limit: u32,
+    mem_p_limit: u32,
+}
+
+#[cfg(any(feature = "live", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcKeyDataKeyInfo {
+    data_size: u32,
+    data_type: u32,
+    data_attributes: u8,
+}
+
+#[cfg(any(feature = "live", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SmcKeyData {
+    key: u32,
+    vers: SmcKeyDataVers,
+    p_limit_data: SmcKeyDataPLimit,
+    key_info: SmcKeyDataKeyInfo,
+    result: u8,
+    status: u8,
+    data8: u8,
+    data32: u32,
+    bytes: [u8; 32],
+}
+
+#[cfg(any(feature = "live", test))]
+fn smc_fourcc(key: &str) -> Option<u32> {
+    let b = key.as_bytes();
+    (b.len() == 4 && b.is_ascii()).then(|| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[cfg(any(feature = "live", test))]
+fn parse_smc_numeric(data_type: [u8; 4], data_size: usize, raw: &[u8]) -> Option<f64> {
+    if data_size > raw.len() {
+        return None;
+    }
+    let slice = &raw[..data_size];
+    let val = match (&data_type, data_size) {
+        (b"flt ", 4) => f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64,
+        (b"fpe2", 2) => u16::from_be_bytes([slice[0], slice[1]]) as f64 / 4.0,
+        (b"sp78", 2) => i16::from_be_bytes([slice[0], slice[1]]) as f64 / 256.0,
+        (b"sp87", 2) => i16::from_be_bytes([slice[0], slice[1]]) as f64 / 128.0,
+        (b"ui8 ", 1) => slice[0] as f64,
+        (b"ui16", 2) => u16::from_be_bytes([slice[0], slice[1]]) as f64,
+        (b"ui32", 4) => u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64,
+        _ => return None,
+    };
+    val.is_finite().then_some(val)
+}
+
+#[cfg(any(feature = "live", test))]
+fn parse_smc_fan_name(data_type: [u8; 4], data_size: usize, raw: &[u8]) -> Option<String> {
+    if data_size > raw.len() {
+        return None;
+    }
+    let slice = match &data_type {
+        b"fds " if data_size >= 5 => &raw[4..data_size.min(16)],
+        b"ch8*" if data_size >= 1 => &raw[..data_size],
+        _ => return None,
+    };
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let text = String::from_utf8_lossy(&slice[..end]);
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Persistent unprivileged `AppleSMC` user-client connection with cached key descriptors.
+#[cfg(feature = "live")]
+pub(crate) struct MacSmcConnection {
+    conn: u32,
+    key_info_cache: std::collections::HashMap<u32, Option<(u32, [u8; 4])>>,
+}
+
+#[cfg(feature = "live")]
+impl Drop for MacSmcConnection {
+    fn drop(&mut self) {
+        if self.conn != MACH_PORT_NULL {
+            // SAFETY: `self.conn` was returned by `IOServiceOpen` and is closed once on drop.
+            unsafe {
+                let _ = IOServiceClose(self.conn);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "live")]
+impl MacSmcConnection {
+    #[allow(deprecated)]
+    pub(crate) fn open() -> Option<Self> {
+        // SAFETY: `IOServiceGetMatchingService` consumes `matching`; `svc` is released via
+        // `OwnedIOObject`; `conn` is owned and closed in `Drop`.
+        unsafe {
+            let matching = IOServiceMatching(c"AppleSMC".as_ptr());
+            if matching.is_null() {
+                return None;
+            }
+            let svc = IOServiceGetMatchingService(IOKIT_MAIN_PORT, matching as CFDictionaryRef);
+            if svc == MACH_PORT_NULL {
+                return None;
+            }
+            let _svc_guard = OwnedIOObject(svc);
+            let mut conn: u32 = MACH_PORT_NULL;
+            let kr = IOServiceOpen(svc, libc::mach_task_self(), 0, &mut conn);
+            if kr != 0 || conn == MACH_PORT_NULL {
+                return None;
+            }
+            Some(Self {
+                conn,
+                key_info_cache: std::collections::HashMap::new(),
+            })
+        }
+    }
+
+    fn call_smc(&self, input: &SmcKeyData) -> Option<SmcKeyData> {
+        const KERNEL_INDEX_SMC: u32 = 2;
+        let mut out = SmcKeyData::default();
+        let mut out_size = std::mem::size_of::<SmcKeyData>();
+        // SAFETY: `self.conn` is an open `AppleSMC` connection, and `input`/`out` are 80-byte
+        // `#[repr(C)]` `SmcKeyData` structs matching `SMCKeyData_t`.
+        let kr = unsafe {
+            IOConnectCallStructMethod(
+                self.conn,
+                KERNEL_INDEX_SMC,
+                (input as *const SmcKeyData).cast::<c_void>(),
+                std::mem::size_of::<SmcKeyData>(),
+                (&raw mut out).cast::<c_void>(),
+                &raw mut out_size,
+            )
+        };
+        (kr == 0 && out.result == 0).then_some(out)
+    }
+
+    fn key_info(&mut self, key_id: u32) -> Option<(u32, [u8; 4])> {
+        const SMC_CMD_GET_KEY_INFO: u8 = 9;
+        if let Some(cached) = self.key_info_cache.get(&key_id) {
+            return *cached;
+        }
+        let input = SmcKeyData {
+            key: key_id,
+            data8: SMC_CMD_GET_KEY_INFO,
+            ..SmcKeyData::default()
+        };
+        let info = self.call_smc(&input).and_then(|out| {
+            let sz = out.key_info.data_size;
+            (sz > 0 && sz <= 32).then_some((sz, out.key_info.data_type.to_be_bytes()))
+        });
+        self.key_info_cache.insert(key_id, info);
+        info
+    }
+
+    fn read_raw(&mut self, key: &str) -> Option<([u8; 4], usize, [u8; 32])> {
+        const SMC_CMD_READ_KEY: u8 = 5;
+        let key_id = smc_fourcc(key)?;
+        let (data_size, data_type) = self.key_info(key_id)?;
+        let mut input = SmcKeyData {
+            key: key_id,
+            data8: SMC_CMD_READ_KEY,
+            ..SmcKeyData::default()
+        };
+        input.key_info.data_size = data_size;
+        let out = self.call_smc(&input)?;
+        Some((data_type, data_size as usize, out.bytes))
+    }
+
+    fn read_numeric(&mut self, key: &str) -> Option<f64> {
+        let (dt, sz, raw) = self.read_raw(key)?;
+        parse_smc_numeric(dt, sz, &raw)
+    }
+
+    pub(crate) fn sample_fans(&mut self) -> Vec<crate::live::FanReading> {
+        let num_fans = self
+            .read_numeric("FNum")
+            .map(|n| n.round() as i64)
+            .filter(|&n| (0..=15).contains(&n))
+            .unwrap_or(0) as u32;
+        let mut out = Vec::with_capacity(num_fans as usize);
+        for i in 0..num_fans {
+            let Some(rpm_f) = self
+                .read_numeric(&format!("F{i:X}Ac"))
+                .filter(|v| (0.0..=30_000.0).contains(v))
+            else {
+                continue;
+            };
+            let max_rpm = self
+                .read_numeric(&format!("F{i:X}Mx"))
+                .filter(|v| (1.0..=30_000.0).contains(v))
+                .map(|v| v.round() as u32);
+            let label = self
+                .read_raw(&format!("F{i:X}ID"))
+                .and_then(|(dt, sz, raw)| parse_smc_fan_name(dt, sz, &raw))
+                .unwrap_or_else(|| format!("Fan {}", i + 1));
+            out.push(crate::live::FanReading {
+                chip: "AppleSMC".to_string(),
+                label,
+                rpm: rpm_f.round() as u32,
+                max_rpm,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn sample_power(&mut self) -> Vec<crate::live::PowerReading> {
+        const RAILS: &[(&str, &str, bool)] = &[
+            ("PSTR", "System Total", false),
+            ("PDTR", "DC In", true),
+            ("PCPC", "CPU Package", false),
+            ("PG0R", "GPU", false),
+        ];
+        let mut out = Vec::new();
+        for &(key, label, skip_near_zero) in RAILS {
+            if let Some(watts) = self
+                .read_numeric(key)
+                .filter(|w| w.is_finite() && (0.0..=1_000.0).contains(w))
+            {
+                if skip_near_zero && watts <= 0.005 {
+                    continue;
+                }
+                out.push(crate::live::PowerReading {
+                    source: "AppleSMC".to_string(),
+                    label: label.to_string(),
+                    watts,
+                });
+            }
+        }
+        out
+    }
 }
 
 /// Extract the `IOReportChannels` array pointer (borrowed, "Get" rule) if present and non-empty.
@@ -3956,6 +4740,26 @@ pub fn finish_top_sample_with_next(
     )
 }
 
+/// Read cumulative per-process physical disk I/O `(bytes_read, bytes_written)` via
+/// `proc_pid_rusage(..., RUSAGE_INFO_V4, ...)`.
+#[cfg(feature = "live")]
+pub(crate) fn get_proc_disk_io(pid: i32) -> Option<(u64, u64)> {
+    if pid < 0 {
+        return None;
+    }
+    // SAFETY: `rusage_info_v4` is a plain C struct of integers/UUID bytes; zeroing is valid.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid writable storage for `RUSAGE_INFO_V4`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut info).cast::<libc::rusage_info_t>(),
+        )
+    };
+    (rc == 0).then_some((info.ri_diskio_bytesread, info.ri_diskio_byteswritten))
+}
+
 /// Raw per-process snapshot collected directly from macOS `libproc` for live monitoring.
 #[cfg(feature = "live")]
 #[derive(Debug, Clone)]
@@ -3971,6 +4775,7 @@ pub(crate) struct MacLiveProcRaw {
     pub rss_bytes: u64,
     pub virt_bytes: u64,
     pub threads: u32,
+    pub disk_io: Option<(u64, u64)>,
     pub name: String,
 }
 
@@ -3992,6 +4797,7 @@ pub(crate) fn list_live_procs() -> (Vec<MacLiveProcRaw>, u32, u32) {
             .pbi_start_tvsec
             .saturating_mul(1_000_000)
             .saturating_add(info.pbsd.pbi_start_tvusec);
+        let disk_io = get_proc_disk_io(pid);
         out.push(MacLiveProcRaw {
             pid: pid as u32,
             ppid: info.pbsd.pbi_ppid,
@@ -4007,6 +4813,7 @@ pub(crate) fn list_live_procs() -> (Vec<MacLiveProcRaw>, u32, u32) {
             rss_bytes: info.ptinfo.pti_resident_size,
             virt_bytes: info.ptinfo.pti_virtual_size,
             threads: info.ptinfo.pti_threadnum.max(0) as u32,
+            disk_io,
             name,
         });
     }
@@ -4449,6 +5256,176 @@ mod tests {
                     t2.active_ticks >= t1.active_ticks,
                     "expected monotonic ANE active_ticks: {t1:?} -> {t2:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_smc_struct_layout() {
+        assert_eq!(std::mem::size_of::<SmcKeyData>(), 80);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, key), 0);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, vers), 4);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, p_limit_data), 12);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, key_info), 28);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, result), 40);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, status), 41);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, data8), 42);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, data32), 44);
+        assert_eq!(std::mem::offset_of!(SmcKeyData, bytes), 48);
+    }
+
+    #[test]
+    fn test_parse_smc_numeric_and_fan_name() {
+        assert_eq!(smc_fourcc("FNum"), Some(0x464E_756D));
+        assert_eq!(smc_fourcc("F0"), None);
+
+        let f_bytes = 2.5f32.to_le_bytes();
+        assert!((parse_smc_numeric(*b"flt ", 4, &f_bytes).unwrap() - 2.5).abs() < 1e-6);
+        assert_eq!(
+            parse_smc_numeric(*b"flt ", 4, &f32::NAN.to_le_bytes()),
+            None
+        );
+        assert_eq!(parse_smc_numeric(*b"fpe2", 2, &[0x10, 0x00]), Some(1024.0));
+        assert_eq!(parse_smc_numeric(*b"sp78", 2, &[0x28, 0x80]), Some(40.5));
+        assert_eq!(parse_smc_numeric(*b"sp87", 2, &[0x02, 0x40]), Some(4.5));
+        assert_eq!(parse_smc_numeric(*b"ui8 ", 1, &[2]), Some(2.0));
+        assert_eq!(parse_smc_numeric(*b"ui16", 2, &[0x01, 0x00]), Some(256.0));
+        assert_eq!(
+            parse_smc_numeric(*b"ui32", 4, &[0x00, 0x00, 0x09, 0x78]),
+            Some(2424.0)
+        );
+        assert_eq!(parse_smc_numeric(*b"flt ", 4, &[0x00, 0x00]), None);
+
+        let mut fds = [0u8; 16];
+        fds[4..11].copy_from_slice(b"LeftFan");
+        assert_eq!(
+            parse_smc_fan_name(*b"fds ", 16, &fds).as_deref(),
+            Some("LeftFan")
+        );
+        assert_eq!(
+            parse_smc_fan_name(*b"ch8*", 8, b"Right\0\0\0").as_deref(),
+            Some("Right")
+        );
+        assert_eq!(parse_smc_fan_name(*b"fds ", 16, &[0u8; 16]), None);
+    }
+
+    #[test]
+    fn test_parse_pmgr_voltage_states_and_range() {
+        fn encode_states(mhz: &[u64]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(mhz.len() * 8);
+            for &m in mhz {
+                let hz = (m * 1_000_000) as u32;
+                out.extend_from_slice(&hz.to_le_bytes());
+                out.extend_from_slice(&900u32.to_le_bytes());
+            }
+            out
+        }
+
+        let e_raw = encode_states(&[0, 744, 1044, 2748]);
+        let p_raw = encode_states(&[696, 1884, 4056]);
+        let gpu_raw = encode_states(&[0, 338, 924, 1380]);
+
+        let e = parse_pmgr_voltage_states_mhz(&e_raw);
+        let p = parse_pmgr_voltage_states_mhz(&p_raw);
+        let g = parse_pmgr_voltage_states_mhz(&gpu_raw);
+        assert_eq!(e, vec![744, 1044, 2748]);
+        assert_eq!(p, vec![696, 1884, 4056]);
+        assert_eq!(g, vec![338, 924, 1380]);
+        assert_eq!(
+            apple_silicon_cpu_freq_range_khz(&e, &p),
+            Some((696_000, 4_056_000))
+        );
+        assert_eq!(apple_silicon_cpu_freq_range_khz(&[], &[]), None);
+        assert_eq!(apple_silicon_cpu_freq_range_khz(&[1000], &[1000]), None);
+    }
+
+    #[test]
+    fn test_compute_weighted_pstate_mhz_and_natural_order() {
+        assert!(natural_channel_key("PCPU2") < natural_channel_key("PCPU10"));
+        assert!(natural_channel_key("ECPU0") < natural_channel_key("ECPU5"));
+
+        let e_freqs = [744, 1044, 1476, 2004, 2268, 2448, 2640, 2748];
+        let prev = vec![
+            ("IDLE".to_string(), 1000),
+            ("V0P7".to_string(), 100),
+            ("V1P6".to_string(), 100),
+            ("V2P5".to_string(), 0),
+        ];
+        let curr = vec![
+            ("IDLE".to_string(), 2000),
+            ("V0P7".to_string(), 200),
+            ("V1P6".to_string(), 200),
+            ("V2P5".to_string(), 0),
+        ];
+        assert_eq!(
+            compute_weighted_pstate_mhz(&prev, &curr, &e_freqs, false),
+            Some(894)
+        );
+
+        // 100% idle CPU returns lowest active frequency; 100% OFF GPU returns 0.
+        let gpu_prev = vec![("OFF".to_string(), 10), ("P1".to_string(), 0)];
+        let gpu_curr = vec![("OFF".to_string(), 50), ("P1".to_string(), 0)];
+        assert_eq!(
+            compute_weighted_pstate_mhz(&gpu_prev, &gpu_curr, &[338, 618], true),
+            Some(0)
+        );
+        let cpu_idle_prev = vec![("IDLE".to_string(), 10), ("V0P7".to_string(), 0)];
+        let cpu_idle_curr = vec![("IDLE".to_string(), 50), ("V0P7".to_string(), 0)];
+        assert_eq!(
+            compute_weighted_pstate_mhz(&cpu_idle_prev, &cpu_idle_curr, &e_freqs, false),
+            Some(744)
+        );
+
+        // Zero elapsed ticks returns None.
+        assert_eq!(
+            compute_weighted_pstate_mhz(&gpu_prev, &gpu_prev, &[338, 618], true),
+            None
+        );
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn test_live_macos_smc_ioreport_and_rusage() {
+        assert!(
+            get_proc_disk_io(std::process::id() as i32).is_some(),
+            "expected proc_pid_rusage to succeed for current process"
+        );
+        if let Some(mut smc) = MacSmcConnection::open() {
+            for fan in smc.sample_fans() {
+                assert_eq!(fan.chip, "AppleSMC");
+                assert!(!fan.label.is_empty());
+                assert!(fan.rpm <= 30_000);
+            }
+            for pwr in smc.sample_power() {
+                assert_eq!(pwr.source, "AppleSMC");
+                assert!(pwr.watts.is_finite() && pwr.watts >= 0.0);
+            }
+        }
+        if let Some(mut sampler) = MacCpuFreqSampler::open() {
+            let clusters = get_apple_silicon_cpu_clusters();
+            let mut kinds = Vec::with_capacity(clusters.len());
+            for (_, c) in &clusters {
+                kinds.push(if c.eq_ignore_ascii_case("P") {
+                    crate::live::CoreKind::Performance
+                } else {
+                    crate::live::CoreKind::Efficiency
+                });
+            }
+            if !kinds.is_empty() {
+                let first = sampler.sample_core_freqs(&kinds);
+                assert_eq!(first.len(), kinds.len());
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let second = sampler.sample_core_freqs(&kinds);
+                assert_eq!(second.len(), kinds.len());
+                let e_max = second
+                    .iter()
+                    .zip(&kinds)
+                    .filter(|(_, k)| **k == crate::live::CoreKind::Efficiency)
+                    .filter_map(|(f, _)| *f)
+                    .max();
+                if let Some(max_e) = e_max {
+                    assert!(max_e <= 3_500, "unexpected E-core MHz: {max_e}");
+                }
             }
         }
     }

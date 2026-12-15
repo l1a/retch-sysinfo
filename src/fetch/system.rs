@@ -6,11 +6,21 @@
 use super::TempUnit;
 use sysinfo::Components;
 
+/// Returns `true` for factory calibration pseudo-sensors that should be excluded from thermal
+/// output (for example Apple Silicon's `PMU tcal`, which is a fixed calibration reference reading
+/// ~20–28°C hotter than actual die temperatures).
+pub(crate) fn is_ignored_sensor_label(label: &str) -> bool {
+    label.trim().eq_ignore_ascii_case("pmu tcal")
+}
+
 /// Display lines for every sensor that reported a positive temperature.
 pub(super) fn temp_lines(components: &Components, unit: TempUnit) -> Vec<String> {
     components
         .iter()
         .filter_map(|c| {
+            if is_ignored_sensor_label(c.label()) {
+                return None;
+            }
             c.temperature().and_then(|t| {
                 (t > 0.0).then(|| format!("{}: {}", c.label(), unit.format_celsius(t)))
             })

@@ -870,6 +870,8 @@ pub(crate) struct GpuCollector {
     nvml: Option<ExtendedNvml>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     nvml_attempted: bool,
+    #[cfg(target_os = "macos")]
+    gpu_clock: Option<crate::macos_ffi::MacGpuClockSampler>,
 }
 
 impl GpuCollector {
@@ -883,6 +885,8 @@ impl GpuCollector {
             nvml: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             nvml_attempted: false,
+            #[cfg(target_os = "macos")]
+            gpu_clock: crate::macos_ffi::MacGpuClockSampler::open(),
         }
     }
 
@@ -893,7 +897,7 @@ impl GpuCollector {
         }
         #[cfg(target_os = "macos")]
         {
-            sample_macos()
+            self.sample_macos()
         }
         #[cfg(target_os = "windows")]
         {
@@ -1200,27 +1204,37 @@ pub(crate) fn infer_gpu_vendor_from_name(name: &str) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-fn sample_macos() -> Vec<GpuLiveSnapshot> {
-    crate::macos_ffi::detect_gpu_usage()
-        .into_iter()
-        .map(|entry| {
-            let mem_util_pct = compute_vram_util_pct(entry.vram_used_bytes, entry.vram_total_bytes);
-            let name = entry.name.unwrap_or_else(|| "GPU".to_string());
-            let vendor = infer_gpu_vendor_from_name(&name).map(str::to_string);
-            GpuLiveSnapshot {
-                name,
-                card_id: None,
-                vendor,
-                suspended: false,
-                util_pct: entry.util_pct.filter(|&u| u <= 100),
-                mem_util_pct,
-                vram_used_bytes: entry.vram_used_bytes,
-                vram_total_bytes: entry.vram_total_bytes,
-                engines: build_macos_gpu_engines(entry.renderer_util_pct, entry.tiler_util_pct),
-                ..GpuLiveSnapshot::default()
-            }
-        })
-        .collect()
+impl GpuCollector {
+    fn sample_macos(&mut self) -> Vec<GpuLiveSnapshot> {
+        let apple_clock_mhz = self.gpu_clock.as_mut().and_then(|s| s.sample_gpu_mhz());
+        crate::macos_ffi::detect_gpu_usage()
+            .into_iter()
+            .map(|entry| {
+                let mem_util_pct =
+                    compute_vram_util_pct(entry.vram_used_bytes, entry.vram_total_bytes);
+                let name = entry.name.unwrap_or_else(|| "GPU".to_string());
+                let vendor = infer_gpu_vendor_from_name(&name).map(str::to_string);
+                let clock_mhz = if vendor.as_deref() == Some("Apple") {
+                    apple_clock_mhz
+                } else {
+                    None
+                };
+                GpuLiveSnapshot {
+                    name,
+                    card_id: None,
+                    vendor,
+                    suspended: false,
+                    util_pct: entry.util_pct.filter(|&u| u <= 100),
+                    mem_util_pct,
+                    vram_used_bytes: entry.vram_used_bytes,
+                    vram_total_bytes: entry.vram_total_bytes,
+                    clock_mhz,
+                    engines: build_macos_gpu_engines(entry.renderer_util_pct, entry.tiler_util_pct),
+                    ..GpuLiveSnapshot::default()
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
