@@ -382,6 +382,30 @@ fn read_trimmed(path: &std::path::Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Builds a [`TempReading`] from a non-Linux `sysinfo::Component` sample.
+///
+/// `sysinfo::Component::max()` tracks the highest temperature observed in the current
+/// process session rather than a hardware high warning threshold, so `high_c` is left
+/// `None` instead of misreporting session peaks as thermal limits.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn temp_reading_from_sysinfo_component(
+    label: &str,
+    temp_c: Option<f32>,
+    crit_c: Option<f32>,
+) -> Option<TempReading> {
+    let temp_c = temp_c.filter(|c| c.is_finite() && (-100.0..=200.0).contains(c))?;
+    let crit_c = crit_c.filter(|c| c.is_finite() && (-100.0..=200.0).contains(c));
+    let category = classify_sensor("", label);
+    Some(TempReading {
+        chip: label.to_string(),
+        label: label.to_string(),
+        category,
+        temp_c,
+        high_c: None,
+        crit_c,
+    })
+}
+
 /// Stateful sensors collector tracking RAPL energy baselines on Linux and `sysinfo::Components` elsewhere.
 pub(crate) struct SensorsCollector {
     #[cfg(target_os = "linux")]
@@ -419,22 +443,13 @@ impl SensorsCollector {
             if let Some(ref mut comps) = self.components {
                 comps.refresh(false);
                 for comp in comps.iter() {
-                    let Some(temp_c) = comp.temperature() else {
-                        continue;
-                    };
-                    if !temp_c.is_finite() || !(-100.0..=200.0).contains(&temp_c) {
-                        continue;
+                    if let Some(reading) = temp_reading_from_sysinfo_component(
+                        comp.label(),
+                        comp.temperature(),
+                        comp.critical(),
+                    ) {
+                        temperatures.push(reading);
                     }
-                    let label = comp.label().to_string();
-                    let category = classify_sensor("", &label);
-                    temperatures.push(TempReading {
-                        chip: label.clone(),
-                        label,
-                        category,
-                        temp_c,
-                        high_c: comp.max(),
-                        crit_c: comp.critical(),
-                    });
                 }
             }
             temperatures.sort_by(|a, b| {
@@ -838,6 +853,51 @@ mod tests {
         assert_eq!(
             compute_macos_battery_electrical(None, Some(-1_000), Some(10)),
             (None, None, Some(10))
+        );
+    }
+
+    #[test]
+    fn temp_reading_from_sysinfo_component_omits_high_and_validates_bounds() {
+        let normal = temp_reading_from_sysinfo_component("PMU tdie10", Some(42.5), None)
+            .expect("valid temperature");
+        assert_eq!(normal.chip, "PMU tdie10");
+        assert_eq!(normal.label, "PMU tdie10");
+        assert_eq!(normal.category, SensorCategory::Cpu);
+        assert_eq!(normal.temp_c, 42.5);
+        assert_eq!(normal.high_c, None);
+        assert_eq!(normal.crit_c, None);
+
+        let with_crit =
+            temp_reading_from_sysinfo_component("CPU Proximity", Some(55.0), Some(105.0))
+                .expect("valid temperature with critical limit");
+        assert_eq!(with_crit.high_c, None);
+        assert_eq!(with_crit.crit_c, Some(105.0));
+
+        assert_eq!(
+            temp_reading_from_sysinfo_component("CPU", Some(50.0), Some(f32::NAN))
+                .unwrap()
+                .crit_c,
+            None
+        );
+        assert_eq!(
+            temp_reading_from_sysinfo_component("CPU", Some(50.0), Some(500.0))
+                .unwrap()
+                .crit_c,
+            None
+        );
+
+        assert_eq!(temp_reading_from_sysinfo_component("CPU", None, None), None);
+        assert_eq!(
+            temp_reading_from_sysinfo_component("CPU", Some(f32::NAN), None),
+            None
+        );
+        assert_eq!(
+            temp_reading_from_sysinfo_component("CPU", Some(250.0), None),
+            None
+        );
+        assert_eq!(
+            temp_reading_from_sysinfo_component("CPU", Some(-150.0), None),
+            None
         );
     }
 }

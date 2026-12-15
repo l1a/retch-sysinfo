@@ -11,7 +11,7 @@
 //!
 //! - **Linux**: Reads natively from `/sys/class/drm` (status, modes, and raw EDID
 //!   bytes). Falls back to `xrandr --current` when no sysfs displays are found.
-//! - **macOS**: Parses `system_profiler SPDisplaysDataType` output.
+//! - **macOS**: Queries CoreGraphics with an IOKit (`IOMobileFramebuffer` / `IODisplayConnect`) fallback.
 //! - **Windows**: Calls `EnumDisplayDevicesW` + `EnumDisplaySettingsW` via user32.dll FFI.
 
 /// Parse PNP Vendor ID from EDID bytes 8–9 and map to human-readable vendor name.
@@ -350,7 +350,7 @@ pub fn get_monitor_name_for_port(port: &str) -> Option<String> {
 ///
 /// Platform-specific implementations:
 /// - **Linux**: Reads `/sys/class/drm` natively; falls back to `xrandr --current`.
-/// - **macOS**: Parses `system_profiler SPDisplaysDataType` output.
+/// - **macOS**: Queries CoreGraphics with an IOKit (`IOMobileFramebuffer` / `IODisplayConnect`) fallback.
 /// - **Windows**: Calls `EnumDisplayDevicesW` + `EnumDisplaySettingsW` via user32.dll FFI.
 pub fn detect_displays() -> Vec<String> {
     #[cfg(target_os = "macos")]

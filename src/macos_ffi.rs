@@ -1750,6 +1750,11 @@ extern "C" {
         active_displays: *mut u32,
         display_count: *mut u32,
     ) -> i32;
+    fn CGGetOnlineDisplayList(
+        max_displays: u32,
+        online_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
     fn CGDisplayPixelsWide(display: u32) -> usize;
     fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
@@ -1767,12 +1772,78 @@ extern "C" {
     fn CGDisplayScreenSize(display: u32) -> CGSize;
 }
 
+/// Query CoreGraphics display IDs, preferring active displays and falling back to online
+/// displays (e.g. when panels are asleep).
+unsafe fn query_cg_display_ids() -> Vec<u32> {
+    // SAFETY: CoreGraphics writes the count into `count` when the output slice is null, and
+    // populates at most `count` elements on the second call.
+    let mut count: u32 = 0;
+    if CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) == 0 && count > 0 {
+        let mut ids = vec![0u32; count as usize];
+        if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) == 0 {
+            ids.truncate(count as usize);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+
+    count = 0;
+    if CGGetOnlineDisplayList(0, ptr::null_mut(), &mut count) == 0 && count > 0 {
+        let mut ids = vec![0u32; count as usize];
+        if CGGetOnlineDisplayList(count, ids.as_mut_ptr(), &mut count) == 0 {
+            ids.truncate(count as usize);
+            if !ids.is_empty() {
+                return ids;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+/// Return `true` when `IOPMrootDomain` reports `AppleClamshellState = true` (lid closed).
+unsafe fn is_apple_clamshell_closed() -> bool {
+    let cls = CString::new("IOPMrootDomain").unwrap();
+    let matching = IOServiceMatching(cls.as_ptr());
+    if matching.is_null() {
+        return false;
+    }
+    // SAFETY: `IOServiceGetMatchingService` consumes `matching`; a non-null service handle is
+    // released with `IOObjectRelease` after reading the boolean property.
+    let service = IOServiceGetMatchingService(IOKIT_MAIN_PORT, matching as CFDictionaryRef);
+    if service == MACH_PORT_NULL {
+        return false;
+    }
+    let closed = iokit_property_as_bool(service, "AppleClamshellState").unwrap_or(false);
+    IOObjectRelease(service);
+    closed
+}
+
+/// Convert `IOMFBDisplayRefresh`'s Q32.32 `displayMinRefreshInterval` into a rounded Hz value.
+fn parse_iomfb_q32_refresh_hz(min_interval_q32: u64) -> f64 {
+    if min_interval_q32 == 0 {
+        return 0.0;
+    }
+    let hz = (4_294_967_296.0 / min_interval_q32 as f64).round();
+    if (20.0..=500.0).contains(&hz) {
+        hz
+    } else {
+        0.0
+    }
+}
+
 /// Display metadata read from an `IOMobileFramebuffer` service in IOKit on Apple Silicon.
 #[derive(Debug, Clone, Default)]
 struct IoMfbDisplay {
     product_name: Option<String>,
     product_id: Option<u32>,
     serial_number: Option<u32>,
+    width: Option<usize>,
+    height: Option<usize>,
+    diagonal_in: Option<u32>,
+    refresh_hz: f64,
+    has_edid_attrs: bool,
     external: bool,
     hdr: bool,
     brightness_cur: Option<u64>,
@@ -1824,9 +1895,17 @@ unsafe fn enumerate_iomfb_displays() -> Vec<IoMfbDisplay> {
             break;
         }
         let external = iokit_property_as_bool(service, "external").unwrap_or(false);
+        let width = iokit_property_as_u64(service, "DisplayWidth")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let height = iokit_property_as_u64(service, "DisplayHeight")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0);
         let brightness_cur = iokit_property_as_u64(service, "IOMFBBrightnessLevel");
         let brightness_max = iokit_property_as_u64(service, "BLNitsCap");
         let mut entry = IoMfbDisplay {
+            width,
+            height,
             external,
             brightness_cur,
             brightness_max,
@@ -1844,12 +1923,51 @@ unsafe fn enumerate_iomfb_displays() -> Vec<IoMfbDisplay> {
                     || cf_dict_bool(dict, "SupportsPQEOTF") == Some(true)
                     || cf_dict_bool(dict, "SupportsHLGEOTF") == Some(true);
 
+                if let (Some(h_cm), Some(v_cm)) = (
+                    cf_dict_u64(dict, "MaxHorizontalImageSize"),
+                    cf_dict_u64(dict, "MaxVerticalImageSize"),
+                ) {
+                    if h_cm > 0 && v_cm > 0 {
+                        if let (Ok(w_mm), Ok(h_mm)) = (
+                            u32::try_from(h_cm.saturating_mul(10)),
+                            u32::try_from(v_cm.saturating_mul(10)),
+                        ) {
+                            entry.diagonal_in = crate::display::diagonal_inches_from_mm(w_mm, h_mm);
+                        }
+                    }
+                }
+                if let Some(hz) = cf_dict_u64(dict, "MaximumRefreshRate") {
+                    if (20..=500).contains(&hz) {
+                        entry.refresh_hz = hz as f64;
+                    }
+                }
+
                 let prod = with_cfstring("ProductAttributes", |k| CFDictionaryGetValue(dict, k));
                 if !prod.is_null() && CFGetTypeID(prod) == CFDictionaryGetTypeID() {
                     let pdict = prod as CFDictionaryRef;
                     entry.product_name = cf_dict_string(pdict, "ProductName");
                     entry.product_id = cf_dict_u64(pdict, "ProductID").map(|v| v as u32);
                     entry.serial_number = cf_dict_u64(pdict, "SerialNumber").map(|v| v as u32);
+                }
+
+                entry.has_edid_attrs = entry.product_name.is_some()
+                    || entry.product_id.is_some()
+                    || entry.diagonal_in.is_some()
+                    || entry.refresh_hz > 0.0;
+            }
+        }
+        if entry.refresh_hz == 0.0 {
+            let refresh_ref = with_cfstring("IOMFBDisplayRefresh", |k| {
+                IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
+            });
+            if !refresh_ref.is_null() {
+                let _owned = OwnedCF(refresh_ref);
+                if CFGetTypeID(refresh_ref) == CFDictionaryGetTypeID() {
+                    if let Some(interval) =
+                        cf_dict_u64(refresh_ref as CFDictionaryRef, "displayMinRefreshInterval")
+                    {
+                        entry.refresh_hz = parse_iomfb_q32_refresh_hz(interval);
+                    }
                 }
             }
         }
@@ -1947,95 +2065,162 @@ unsafe fn iokit_display_name(vendor: u32, model: u32) -> Option<String> {
     result
 }
 
+/// Format fallback display entries purely from `IOMobileFramebuffer` metadata when
+/// CoreGraphics has no active or online displays (e.g. asleep or non-Aqua SSH sessions).
+///
+/// Omits disconnected external controllers lacking EDID attributes, omits the built-in panel
+/// when the lid is closed with an external display connected, and avoids inventing UI scale
+/// factors or primary `*` markers without WindowServer.
+fn format_iomfb_fallback_displays(
+    mfb_list: &[IoMfbDisplay],
+    clamshell_closed: bool,
+) -> Vec<String> {
+    let has_connected_external = mfb_list
+        .iter()
+        .any(|m| m.external && m.has_edid_attrs && m.width.is_some() && m.height.is_some());
+    let mut out = Vec::new();
+    for m in mfb_list {
+        let (Some(w), Some(h)) = (m.width, m.height) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if m.external && !m.has_edid_attrs {
+            continue;
+        }
+        if !m.external && clamshell_closed && has_connected_external {
+            continue;
+        }
+        let name = m.product_name.clone().unwrap_or_else(|| {
+            if !m.external {
+                "Color LCD".to_string()
+            } else {
+                format!("Display {}", out.len() + 1)
+            }
+        });
+        out.push(format_macos_display(
+            &name,
+            w,
+            h,
+            w,
+            h,
+            m.diagonal_in,
+            m.refresh_hz,
+            !m.external,
+            m.hdr,
+            false,
+            false,
+        ));
+    }
+    out
+}
+
 /// Return human-readable display descriptions on macOS, combining CoreGraphics mode metrics
-/// with `IOMobileFramebuffer` (Apple Silicon) or `IODisplayConnect` (Intel) attributes.
+/// with `IOMobileFramebuffer` (Apple Silicon) or `IODisplayConnect` (Intel) attributes, and
+/// falling back directly to `IOMobileFramebuffer` when CoreGraphics reports no displays.
 pub fn get_displays() -> Vec<String> {
     let mut out = Vec::new();
+    // SAFETY: CoreGraphics and IOKit helpers validate null/zero returns and release owned CF and
+    // IOKit handles before returning.
     unsafe {
-        let mut count: u32 = 0;
-        if CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) != 0 || count == 0 {
-            return out;
-        }
-        let mut ids = vec![0u32; count as usize];
-        if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) != 0 {
-            return out;
-        }
-        let multi = ids.len() > 1;
+        let ids = query_cg_display_ids();
         let mut mfb_list = enumerate_iomfb_displays();
 
-        for (i, &id) in ids.iter().enumerate() {
-            let fallback_w = CGDisplayPixelsWide(id);
-            let fallback_h = CGDisplayPixelsHigh(id);
-            let mode = CGDisplayCopyDisplayMode(id);
-            let (px_w, px_h, ui_w, ui_h, refresh) = if mode.is_null() {
-                (fallback_w, fallback_h, fallback_w, fallback_h, 0.0)
-            } else {
-                let pw = CGDisplayModeGetPixelWidth(mode);
-                let ph = CGDisplayModeGetPixelHeight(mode);
-                let uw = CGDisplayModeGetWidth(mode);
-                let uh = CGDisplayModeGetHeight(mode);
-                let r = CGDisplayModeGetRefreshRate(mode);
-                CGDisplayModeRelease(mode);
-                (
-                    if pw > 0 { pw } else { fallback_w },
-                    if ph > 0 { ph } else { fallback_h },
-                    if uw > 0 { uw } else { fallback_w },
-                    if uh > 0 { uh } else { fallback_h },
-                    r,
-                )
-            };
+        if !ids.is_empty() {
+            let multi = ids.len() > 1;
+            for (i, &id) in ids.iter().enumerate() {
+                let fallback_w = CGDisplayPixelsWide(id);
+                let fallback_h = CGDisplayPixelsHigh(id);
+                let mode = CGDisplayCopyDisplayMode(id);
+                let (px_w, px_h, ui_w, ui_h, refresh) = if mode.is_null() {
+                    (fallback_w, fallback_h, fallback_w, fallback_h, 0.0)
+                } else {
+                    let pw = CGDisplayModeGetPixelWidth(mode);
+                    let ph = CGDisplayModeGetPixelHeight(mode);
+                    let uw = CGDisplayModeGetWidth(mode);
+                    let uh = CGDisplayModeGetHeight(mode);
+                    let r = CGDisplayModeGetRefreshRate(mode);
+                    CGDisplayModeRelease(mode);
+                    (
+                        if pw > 0 { pw } else { fallback_w },
+                        if ph > 0 { ph } else { fallback_h },
+                        if uw > 0 { uw } else { fallback_w },
+                        if uh > 0 { uh } else { fallback_h },
+                        r,
+                    )
+                };
+                if px_w == 0 || px_h == 0 {
+                    continue;
+                }
 
-            let vendor = CGDisplayVendorNumber(id);
-            let model = CGDisplayModelNumber(id);
-            let serial = CGDisplaySerialNumber(id);
-            let builtin = CGDisplayIsBuiltin(id) != 0;
-            let is_main = CGDisplayIsMain(id) != 0;
-            let size_mm = CGDisplayScreenSize(id);
-            let diagonal_in = if size_mm.width > 0.0 && size_mm.height > 0.0 {
-                Some((size_mm.width.hypot(size_mm.height) / 25.4).round() as u32)
-            } else {
-                None
-            };
+                let vendor = CGDisplayVendorNumber(id);
+                let model = CGDisplayModelNumber(id);
+                let serial = CGDisplaySerialNumber(id);
+                let builtin = CGDisplayIsBuiltin(id) != 0;
+                let is_main = CGDisplayIsMain(id) != 0;
+                let size_mm = CGDisplayScreenSize(id);
+                let diagonal_in = if size_mm.width > 0.0 && size_mm.height > 0.0 {
+                    Some((size_mm.width.hypot(size_mm.height) / 25.4).round() as u32)
+                } else {
+                    None
+                };
 
-            // Match against IOMobileFramebuffer entries by (serial, product_id, external).
-            let mfb_idx = mfb_list
-                .iter()
-                .position(|m| {
-                    m.external == !builtin && serial != 0 && m.serial_number == Some(serial)
-                })
-                .or_else(|| {
-                    mfb_list.iter().position(|m| {
-                        m.external == !builtin && model != 0 && m.product_id == Some(model)
+                // Match against IOMobileFramebuffer entries by (serial, product_id, external).
+                let mfb_idx = mfb_list
+                    .iter()
+                    .position(|m| {
+                        m.external == !builtin && serial != 0 && m.serial_number == Some(serial)
                     })
-                })
-                .or_else(|| mfb_list.iter().position(|m| m.external == !builtin));
+                    .or_else(|| {
+                        mfb_list.iter().position(|m| {
+                            m.external == !builtin && model != 0 && m.product_id == Some(model)
+                        })
+                    })
+                    .or_else(|| mfb_list.iter().position(|m| m.external == !builtin));
 
-            let mfb = mfb_idx.map(|idx| mfb_list.remove(idx));
-            let hdr = mfb.as_ref().is_some_and(|m| m.hdr);
-            let name = mfb
-                .and_then(|m| m.product_name)
-                .or_else(|| iokit_display_name(vendor, model))
-                .unwrap_or_else(|| {
-                    if builtin {
-                        "Color LCD".to_string()
-                    } else {
-                        format!("Display {}", i + 1)
-                    }
-                });
+                let mfb = mfb_idx.map(|idx| mfb_list.remove(idx));
+                let diagonal_in = diagonal_in.or_else(|| mfb.as_ref().and_then(|m| m.diagonal_in));
+                let refresh = if refresh > 0.0 {
+                    refresh
+                } else {
+                    mfb.as_ref().map_or(0.0, |m| m.refresh_hz)
+                };
+                let hdr = mfb.as_ref().is_some_and(|m| m.hdr);
+                let name = mfb
+                    .and_then(|m| m.product_name)
+                    .or_else(|| iokit_display_name(vendor, model))
+                    .unwrap_or_else(|| {
+                        if builtin {
+                            "Color LCD".to_string()
+                        } else {
+                            format!("Display {}", i + 1)
+                        }
+                    });
 
-            out.push(format_macos_display(
-                &name,
-                px_w,
-                px_h,
-                ui_w,
-                ui_h,
-                diagonal_in,
-                refresh,
-                builtin,
-                hdr,
-                is_main,
-                multi,
-            ));
+                out.push(format_macos_display(
+                    &name,
+                    px_w,
+                    px_h,
+                    ui_w,
+                    ui_h,
+                    diagonal_in,
+                    refresh,
+                    builtin,
+                    hdr,
+                    is_main,
+                    multi,
+                ));
+            }
+        }
+
+        if out.is_empty() {
+            let clamshell_closed = is_apple_clamshell_closed();
+            if ids.is_empty() {
+                return format_iomfb_fallback_displays(&mfb_list, clamshell_closed);
+            }
+            let fresh_mfb = enumerate_iomfb_displays();
+            return format_iomfb_fallback_displays(&fresh_mfb, clamshell_closed);
         }
     }
     out
@@ -2044,24 +2229,21 @@ pub fn get_displays() -> Vec<String> {
 /// Detect display brightness on macOS, accounting for clamshell mode (lid closed with only
 /// external displays active).
 ///
-/// - When an active built-in display is present in `CGGetActiveDisplayList`, reads
-///   `AppleARMBacklight` (`(value, min, max)`).
+/// - When an active built-in display is present in CoreGraphics (or lid is open when
+///   CoreGraphics returns no displays), reads `AppleARMBacklight` (`(value, min, max)`).
 /// - When no built-in display is active (e.g. a MacBook in clamshell mode or a desktop Mac),
 ///   `AppleARMBacklight` still exists in IOKit with a stale slider reading (e.g. `50%`) for
 ///   the sleeping internal panel; instead, reads `IOMobileFramebuffer`'s
 ///   `IOMFBBrightnessLevel` / `BLNitsCap` for the active external display.
 pub fn get_macos_brightness() -> Option<String> {
+    // SAFETY: CoreGraphics and IOKit helpers validate return codes and release owned handles.
     unsafe {
-        let mut count: u32 = 0;
-        let has_active_list =
-            CGGetActiveDisplayList(0, ptr::null_mut(), &mut count) == 0 && count > 0;
-        let mut any_builtin_active = true;
-        if has_active_list {
-            let mut ids = vec![0u32; count as usize];
-            if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut count) == 0 {
-                any_builtin_active = ids.iter().any(|&id| CGDisplayIsBuiltin(id) != 0);
-            }
-        }
+        let ids = query_cg_display_ids();
+        let any_builtin_active = if !ids.is_empty() {
+            ids.iter().any(|&id| CGDisplayIsBuiltin(id) != 0)
+        } else {
+            !is_apple_clamshell_closed()
+        };
 
         if any_builtin_active {
             if let Some((value, min, max)) = get_backlight_brightness() {
@@ -3971,6 +4153,82 @@ mod tests {
             ),
             "Color LCD (3024x1964 @ 2x in 14\", 120Hz) [Built-in, HDR]"
         );
+    }
+
+    #[test]
+    fn test_parse_iomfb_q32_refresh_hz() {
+        assert_eq!(parse_iomfb_q32_refresh_hz(35_785_667), 120.0);
+        assert_eq!(parse_iomfb_q32_refresh_hz(71_582_788), 60.0);
+        assert_eq!(parse_iomfb_q32_refresh_hz(0), 0.0);
+        // Implausibly fast or slow refresh rates are suppressed.
+        assert_eq!(parse_iomfb_q32_refresh_hz(1_000_000), 0.0);
+        assert_eq!(parse_iomfb_q32_refresh_hz(1_000_000_000), 0.0);
+    }
+
+    #[test]
+    fn test_format_iomfb_fallback_displays() {
+        let builtin = IoMfbDisplay {
+            width: Some(3024),
+            height: Some(1964),
+            refresh_hz: 120.0,
+            external: false,
+            ..Default::default()
+        };
+        let lg_a = IoMfbDisplay {
+            product_name: Some("LG HDR 4K".to_string()),
+            width: Some(3840),
+            height: Some(2160),
+            diagonal_in: Some(32),
+            refresh_hz: 60.0,
+            has_edid_attrs: true,
+            external: true,
+            hdr: true,
+            ..Default::default()
+        };
+        let lg_b = lg_a.clone();
+        let disconnected_ext = IoMfbDisplay {
+            width: Some(3840),
+            height: Some(2160),
+            has_edid_attrs: false,
+            external: true,
+            ..Default::default()
+        };
+
+        // Clamshell closed with connected externals omits built-in and disconnected controllers.
+        assert_eq!(
+            format_iomfb_fallback_displays(
+                &[
+                    builtin.clone(),
+                    lg_a.clone(),
+                    lg_b,
+                    disconnected_ext.clone()
+                ],
+                true,
+            ),
+            vec![
+                "LG HDR 4K (3840x2160 in 32\", 60Hz) [External, HDR]".to_string(),
+                "LG HDR 4K (3840x2160 in 32\", 60Hz) [External, HDR]".to_string(),
+            ]
+        );
+
+        // Clamshell open keeps both built-in and connected external.
+        assert_eq!(
+            format_iomfb_fallback_displays(&[builtin.clone(), lg_a], false),
+            vec![
+                "Color LCD (3024x1964 @ 120Hz) [Built-in]".to_string(),
+                "LG HDR 4K (3840x2160 in 32\", 60Hz) [External, HDR]".to_string(),
+            ]
+        );
+
+        // Clamshell closed with no connected externals keeps built-in.
+        assert_eq!(
+            format_iomfb_fallback_displays(&[builtin, disconnected_ext.clone()], true),
+            vec!["Color LCD (3024x1964 @ 120Hz) [Built-in]".to_string()]
+        );
+
+        // Disconnected external controllers alone yield no fabricated displays.
+        assert!(format_iomfb_fallback_displays(&[disconnected_ext], false).is_empty());
+        assert!(format_iomfb_fallback_displays(&[], false).is_empty());
     }
 
     #[test]
