@@ -179,6 +179,69 @@ fn read_linux_zram() -> Vec<ZramSnapshot> {
     out
 }
 
+/// Converts macOS `vm_statistics64` page counts into `(active_bytes, inactive_bytes, cached_bytes)`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn compute_macos_vm_breakdown(
+    page_size: u64,
+    active_pages: u64,
+    inactive_pages: u64,
+    external_pages: u64,
+) -> (Option<u64>, Option<u64>, u64) {
+    if page_size == 0 {
+        return (None, None, 0);
+    }
+    (
+        Some(active_pages.saturating_mul(page_size)),
+        Some(inactive_pages.saturating_mul(page_size)),
+        external_pages.saturating_mul(page_size),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn read_macos_vm_breakdown() -> (Option<u64>, Option<u64>, u64) {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return (None, None, 0);
+    }
+    extern "C" {
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+    // SAFETY: `mach_host_self()` returns a send right that is deallocated below.
+    let host = unsafe { libc::mach_host_self() };
+    if host == 0 {
+        return (None, None, 0);
+    }
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `vm_statistics64` is plain integer data valid when zero-initialized.
+    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    // SAFETY: `host` is a valid host port; `stat` holds `count` `integer_t` elements.
+    let kr = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            &mut stat as *mut libc::vm_statistics64 as libc::host_info64_t,
+            &mut count,
+        )
+    };
+    // SAFETY: releases the send right returned by `mach_host_self()`.
+    unsafe {
+        mach_port_deallocate(libc::mach_task_self(), host);
+    }
+    if kr != libc::KERN_SUCCESS {
+        return (None, None, 0);
+    }
+    // Copy fields out by value because `libc::vm_statistics64` is `#[repr(packed(8))]`.
+    let active = u64::from(stat.active_count);
+    let inactive = u64::from(stat.inactive_count);
+    let external = u64::from(stat.external_page_count);
+    compute_macos_vm_breakdown(page_size as u64, active, inactive, external)
+}
+
 /// Stateful memory collector reusing `sysinfo::System` on non-Linux hosts and a scratch buffer on Linux.
 pub(crate) struct MemoryCollector {
     #[cfg(target_os = "linux")]
@@ -220,11 +283,18 @@ impl MemoryCollector {
                 return MemorySnapshot::default();
             };
             sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::everything());
+            #[cfg(target_os = "macos")]
+            let (active_bytes, inactive_bytes, cached_bytes) = read_macos_vm_breakdown();
+            #[cfg(not(target_os = "macos"))]
+            let (active_bytes, inactive_bytes, cached_bytes) = (None, None, 0);
             MemorySnapshot {
                 total_bytes: sys.total_memory(),
                 used_bytes: sys.used_memory(),
                 available_bytes: sys.available_memory(),
                 free_bytes: sys.free_memory(),
+                cached_bytes,
+                active_bytes,
+                inactive_bytes,
                 swap_total_bytes: sys.total_swap(),
                 swap_used_bytes: sys.used_swap(),
                 ..MemorySnapshot::default()
@@ -303,5 +373,14 @@ SReclaimable:     50 kB
         assert!(mem.total_bytes > 0);
         assert!(mem.used_bytes <= mem.total_bytes);
         assert!(mem.available_bytes <= mem.total_bytes);
+    }
+
+    #[test]
+    fn compute_macos_vm_breakdown_scales_pages_and_guards_zero() {
+        assert_eq!(
+            compute_macos_vm_breakdown(16_384, 100, 50, 25),
+            (Some(1_638_400), Some(819_200), 409_600)
+        );
+        assert_eq!(compute_macos_vm_breakdown(0, 100, 50, 25), (None, None, 0));
     }
 }

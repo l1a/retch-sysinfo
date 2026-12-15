@@ -505,23 +505,14 @@ pub fn parse_sgx_max_freq_mhz(bytes: &[u8]) -> Option<u64> {
     (max_hz > 0).then_some(max_hz / 1_000_000)
 }
 
-/// Format an Apple Silicon GPU description with optional core count, max clock in MHz,
-/// and `[Integrated]` tag.
-pub fn format_apple_silicon_gpu(model: &str, cores: Option<u64>, max_mhz: Option<u64>) -> String {
-    let freq_str = max_mhz.filter(|&m| m > 0).map(|mhz| {
-        if mhz >= 1000 {
-            format!("{:.2} GHz", mhz as f64 / 1000.0)
-        } else {
-            format!("{mhz} MHz")
-        }
-    });
-    let detail = match (cores.filter(|&c| c > 0), freq_str) {
-        (Some(c), Some(f)) => format!(" ({c} cores @ {f})"),
-        (Some(c), None) => format!(" ({c} cores)"),
-        (None, Some(f)) => format!(" (@ {f})"),
-        (None, None) => String::new(),
-    };
-    format!("{model}{detail} [Integrated]")
+/// Raw GPU metadata read from IOKit `AGXAccelerator` or `IOPCIDevice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacGpuRaw {
+    pub name: String,
+    pub vram_bytes: Option<u64>,
+    pub cores: Option<u32>,
+    pub clock_mhz: Option<u32>,
+    pub gpu_type: Option<String>,
 }
 
 /// Read the maximum GPU clock frequency in MHz from `IODeviceTree:/arm-io/sgx`.
@@ -555,10 +546,12 @@ unsafe fn get_sgx_max_freq_mhz() -> Option<u64> {
     max_mhz
 }
 
-/// Enumerate GPUs. Returns `(name, vram_bytes)` pairs.
+/// Enumerate GPUs as structured [`MacGpuRaw`] entries.
 /// Covers discrete/Intel GPUs (IOPCIDevice, PCI class 0x03) and Apple Silicon (AGXAccelerator).
-pub fn get_gpus() -> Vec<(String, Option<u64>)> {
+pub fn get_gpus() -> Vec<MacGpuRaw> {
     let mut gpus = Vec::new();
+    // SAFETY: IOKit service iterators and registry entries are checked against `MACH_PORT_NULL`
+    // and released via `IOObjectRelease`; matching dicts are consumed by `IOServiceGetMatchingServices`.
     unsafe {
         // Apple Silicon: AGXAccelerator services
         let agx_name = CString::new("AGXAccelerator").unwrap();
@@ -568,16 +561,22 @@ pub fn get_gpus() -> Vec<(String, Option<u64>)> {
             if IOServiceGetMatchingServices(IOKIT_MAIN_PORT, matching as CFDictionaryRef, &mut iter)
                 == 0
             {
-                let sgx_mhz = get_sgx_max_freq_mhz();
+                let sgx_mhz = get_sgx_max_freq_mhz().and_then(|m| u32::try_from(m).ok());
                 loop {
                     let service = IOIteratorNext(iter);
                     if service == MACH_PORT_NULL {
                         break;
                     }
                     if let Some(name) = iokit_property_as_string(service, "model") {
-                        let cores = iokit_property_as_u64(service, "gpu-core-count");
-                        let formatted = format_apple_silicon_gpu(&name, cores, sgx_mhz);
-                        gpus.push((formatted, None)); // Unified memory; no discrete VRAM
+                        let cores = iokit_property_as_u64(service, "gpu-core-count")
+                            .and_then(|c| u32::try_from(c).ok());
+                        gpus.push(MacGpuRaw {
+                            name,
+                            vram_bytes: None, // Unified memory; no discrete VRAM
+                            cores,
+                            clock_mhz: sgx_mhz,
+                            gpu_type: Some("Integrated".to_string()),
+                        });
                     }
                     IOObjectRelease(service);
                 }
@@ -626,7 +625,13 @@ pub fn get_gpus() -> Vec<(String, Option<u64>)> {
                                     iokit_property_as_u64(service, "VRAM,totalMB")
                                         .map(|mb| mb * 1024 * 1024)
                                 });
-                            gpus.push((name, vram));
+                            gpus.push(MacGpuRaw {
+                                name,
+                                vram_bytes: vram,
+                                cores: None,
+                                clock_mhz: None,
+                                gpu_type: None,
+                            });
                         }
                     }
                     IOObjectRelease(service);
@@ -646,6 +651,29 @@ const IO_BLOCK_STATISTICS: &str = "Statistics";
 const IO_BLOCK_BYTES_READ: &str = "Bytes (Read)";
 /// Key for cumulative bytes written, inside the statistics dictionary.
 const IO_BLOCK_BYTES_WRITTEN: &str = "Bytes (Write)";
+/// Key for cumulative read operations, inside the statistics dictionary.
+#[cfg(feature = "live")]
+const IO_BLOCK_OPS_READ: &str = "Operations (Read)";
+/// Key for cumulative write operations, inside the statistics dictionary.
+#[cfg(feature = "live")]
+const IO_BLOCK_OPS_WRITE: &str = "Operations (Write)";
+/// Key for cumulative read time in nanoseconds, inside the statistics dictionary.
+#[cfg(feature = "live")]
+const IO_BLOCK_TIME_READ: &str = "Total Time (Read)";
+/// Key for cumulative write time in nanoseconds, inside the statistics dictionary.
+#[cfg(feature = "live")]
+const IO_BLOCK_TIME_WRITE: &str = "Total Time (Write)";
+
+/// Extended cumulative block-storage statistics for live telemetry.
+#[cfg(feature = "live")]
+pub struct MacBlockIoRaw {
+    pub device: String,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub reads_completed: Option<u64>,
+    pub writes_completed: Option<u64>,
+    pub total_time_ns: Option<u64>,
+}
 
 /// Read a `u64` out of a CFDictionary by string key.
 ///
@@ -706,6 +734,40 @@ unsafe fn block_driver_bsd_name(driver: IOService) -> Option<String> {
     found
 }
 
+/// Walks every `IOBlockStorageDriver` with a resolvable BSD name and calls `f` with its
+/// `(bsd_name, statistics_dict)`.
+unsafe fn for_each_block_driver_stats(mut f: impl FnMut(String, CFDictionaryRef)) {
+    let class = CString::new("IOBlockStorageDriver").unwrap();
+    let matching = IOServiceMatching(class.as_ptr());
+    if matching.is_null() {
+        return;
+    }
+    let mut iter: IOIterator = MACH_PORT_NULL;
+    // IOServiceGetMatchingServices consumes `matching`; do not release it.
+    if IOServiceGetMatchingServices(IOKIT_MAIN_PORT, matching as CFDictionaryRef, &mut iter) != 0 {
+        return;
+    }
+    loop {
+        let service = IOIteratorNext(iter);
+        if service == MACH_PORT_NULL {
+            break;
+        }
+        if let Some(name) = block_driver_bsd_name(service) {
+            let stats = with_cfstring(IO_BLOCK_STATISTICS, |k| {
+                IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
+            });
+            if !stats.is_null() {
+                let _owned = OwnedCF(stats);
+                if CFGetTypeID(stats) == CFDictionaryGetTypeID() {
+                    f(name, stats as CFDictionaryRef);
+                }
+            }
+        }
+        IOObjectRelease(service);
+    }
+    IOObjectRelease(iter);
+}
+
 /// Cumulative per-disk byte counters, as `(bsd_name, bytes_read, bytes_written)`.
 ///
 /// Enumerates `IOBlockStorageDriver` services and reads their `Statistics` dictionary.
@@ -723,45 +785,52 @@ unsafe fn block_driver_bsd_name(driver: IOService) -> Option<String> {
 /// impossible here rather than merely filtered.
 pub fn get_block_storage_io() -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
+    // SAFETY: `for_each_block_driver_stats` borrows a validated `CFDictionaryRef` for the
+    // duration of each callback and releases all owned IOKit/CF handles.
     unsafe {
-        let class = CString::new("IOBlockStorageDriver").unwrap();
-        let matching = IOServiceMatching(class.as_ptr());
-        if matching.is_null() {
-            return out;
-        }
-        let mut iter: IOIterator = MACH_PORT_NULL;
-        // IOServiceGetMatchingServices consumes `matching`; do not release it.
-        if IOServiceGetMatchingServices(IOKIT_MAIN_PORT, matching as CFDictionaryRef, &mut iter)
-            != 0
-        {
-            return out;
-        }
-        loop {
-            let service = IOIteratorNext(iter);
-            if service == MACH_PORT_NULL {
-                break;
-            }
-            if let Some(name) = block_driver_bsd_name(service) {
-                let stats = with_cfstring(IO_BLOCK_STATISTICS, |k| {
-                    IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
-                });
-                if !stats.is_null() {
-                    let _owned = OwnedCF(stats);
-                    if CFGetTypeID(stats) == CFDictionaryGetTypeID() {
-                        let dict = stats as CFDictionaryRef;
-                        // Absent counters read as 0 rather than dropping the device: a
-                        // disk that has genuinely never been written to is a real state.
-                        let read = cf_dict_u64(dict, IO_BLOCK_BYTES_READ).unwrap_or(0);
-                        let written = cf_dict_u64(dict, IO_BLOCK_BYTES_WRITTEN).unwrap_or(0);
-                        out.push((name, read, written));
-                    }
-                }
-            }
-            IOObjectRelease(service);
-        }
-        IOObjectRelease(iter);
+        for_each_block_driver_stats(|name, dict| {
+            // Absent counters read as 0 rather than dropping the device: a disk that has
+            // genuinely never been written to is a real state.
+            let read = cf_dict_u64(dict, IO_BLOCK_BYTES_READ).unwrap_or(0);
+            let written = cf_dict_u64(dict, IO_BLOCK_BYTES_WRITTEN).unwrap_or(0);
+            out.push((name, read, written));
+        });
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Cumulative per-disk bytes, IOPS counters, and total busy time in nanoseconds.
+#[cfg(feature = "live")]
+pub fn get_block_storage_io_detailed() -> Vec<MacBlockIoRaw> {
+    let mut out = Vec::new();
+    // SAFETY: `for_each_block_driver_stats` borrows a validated `CFDictionaryRef` for the
+    // duration of each callback and releases all owned IOKit/CF handles.
+    unsafe {
+        for_each_block_driver_stats(|device, dict| {
+            let read_bytes = cf_dict_u64(dict, IO_BLOCK_BYTES_READ).unwrap_or(0);
+            let write_bytes = cf_dict_u64(dict, IO_BLOCK_BYTES_WRITTEN).unwrap_or(0);
+            let reads_completed = cf_dict_u64(dict, IO_BLOCK_OPS_READ);
+            let writes_completed = cf_dict_u64(dict, IO_BLOCK_OPS_WRITE);
+            let time_r = cf_dict_u64(dict, IO_BLOCK_TIME_READ);
+            let time_w = cf_dict_u64(dict, IO_BLOCK_TIME_WRITE);
+            let total_time_ns = match (time_r, time_w) {
+                (Some(r), Some(w)) => Some(r.saturating_add(w)),
+                (Some(r), None) => Some(r),
+                (None, Some(w)) => Some(w),
+                (None, None) => None,
+            };
+            out.push(MacBlockIoRaw {
+                device,
+                read_bytes,
+                write_bytes,
+                reads_completed,
+                writes_completed,
+                total_time_ns,
+            });
+        });
+    }
+    out.sort_by(|a, b| a.device.cmp(&b.device));
     out
 }
 
@@ -806,6 +875,22 @@ unsafe fn iokit_dict_property_string(
         return None;
     }
     cf_dict_string(dict as CFDictionaryRef, key)
+}
+
+/// Read one positive `u64` from a dictionary-valued registry property, e.g.
+/// `BatteryData` → `DesignCapacity`.
+unsafe fn iokit_dict_property_u64(entry: IOService, property: &str, key: &str) -> Option<u64> {
+    let dict = with_cfstring(property, |k| {
+        IORegistryEntryCreateCFProperty(entry, k, kCFAllocatorDefault, 0)
+    });
+    if dict.is_null() {
+        return None;
+    }
+    let _owned = OwnedCF(dict);
+    if CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+        return None;
+    }
+    cf_dict_u64(dict as CFDictionaryRef, key).filter(|&v| v > 0)
 }
 
 /// The registry entry's own name (`APPLE SSD AP1024Z Media` for a whole-disk `IOMedia`).
@@ -2270,10 +2355,17 @@ pub struct MacBatteryRaw {
     pub time_remaining_mins: Option<u64>,
     pub vendor: Option<String>,
     pub model: Option<String>,
+    #[cfg(feature = "live")]
+    pub voltage_mv: Option<u64>,
+    #[cfg(feature = "live")]
+    pub amperage_ma: Option<i64>,
+    #[cfg(feature = "live")]
+    pub cycle_count: Option<u32>,
 }
 
 /// Read battery data from the AppleSmartBattery IOKit service.
 pub fn get_battery_raw() -> Option<MacBatteryRaw> {
+    // SAFETY: `IOServiceGetMatchingService` consumes `matching`; `service` is released before return.
     unsafe {
         let svc_name = CString::new("AppleSmartBattery").unwrap();
         let matching = IOServiceMatching(svc_name.as_ptr());
@@ -2287,8 +2379,11 @@ pub fn get_battery_raw() -> Option<MacBatteryRaw> {
 
         let current_mah = iokit_property_as_u64(service, "CurrentCapacity");
         let max_mah = iokit_property_as_u64(service, "MaxCapacity");
-        let raw_max_mah = iokit_property_as_u64(service, "AppleRawMaxCapacity");
-        let design_mah = iokit_property_as_u64(service, "DesignCapacity");
+        let raw_max_mah = iokit_property_as_u64(service, "AppleRawMaxCapacity")
+            .or_else(|| iokit_dict_property_u64(service, "BatteryData", "AppleRawMaxCapacity"))
+            .or_else(|| iokit_dict_property_u64(service, "BatteryData", "FullChargeCapacity"));
+        let design_mah = iokit_property_as_u64(service, "DesignCapacity")
+            .or_else(|| iokit_dict_property_u64(service, "BatteryData", "DesignCapacity"));
         let is_charging = iokit_property_as_bool(service, "IsCharging").unwrap_or(false);
         let fully_charged = iokit_property_as_bool(service, "FullyCharged").unwrap_or(false);
         let external_connected = iokit_property_as_bool(service, "ExternalConnected");
@@ -2297,6 +2392,15 @@ pub fn get_battery_raw() -> Option<MacBatteryRaw> {
             iokit_property_as_u64(service, "TimeRemaining").filter(|&m| m < 65535);
         let vendor = iokit_property_as_string(service, "Manufacturer");
         let model = iokit_property_as_string(service, "DeviceName");
+        #[cfg(feature = "live")]
+        let voltage_mv = iokit_property_as_u64(service, "Voltage")
+            .or_else(|| iokit_property_as_u64(service, "AppleRawBatteryVoltage"));
+        #[cfg(feature = "live")]
+        let amperage_ma = iokit_property_as_i64(service, "InstantAmperage")
+            .or_else(|| iokit_property_as_i64(service, "Amperage"));
+        #[cfg(feature = "live")]
+        let cycle_count =
+            iokit_property_as_i64(service, "CycleCount").and_then(|v| u32::try_from(v).ok());
 
         IOObjectRelease(service);
 
@@ -2315,8 +2419,58 @@ pub fn get_battery_raw() -> Option<MacBatteryRaw> {
             time_remaining_mins,
             vendor,
             model,
+            #[cfg(feature = "live")]
+            voltage_mv,
+            #[cfg(feature = "live")]
+            amperage_ma,
+            #[cfg(feature = "live")]
+            cycle_count,
         })
     }
+}
+
+/// Reads `(logical_cpu_id, cluster_type)` entries from `IODeviceTree:/cpus` on Apple Silicon.
+#[cfg(feature = "live")]
+pub fn get_apple_silicon_cpu_clusters() -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    // SAFETY: Paths are NUL-terminated literals; every non-null registry entry and iterator
+    // is released via `OwnedIOObject`.
+    unsafe {
+        let cpus = IORegistryEntryFromPath(IOKIT_MAIN_PORT, c"IODeviceTree:/cpus".as_ptr());
+        if cpus == MACH_PORT_NULL {
+            return out;
+        }
+        let _cpus_guard = OwnedIOObject(cpus);
+        let mut iter: IOIterator = MACH_PORT_NULL;
+        if IORegistryEntryGetChildIterator(cpus, c"IODeviceTree".as_ptr(), &mut iter) != 0
+            || iter == MACH_PORT_NULL
+        {
+            return out;
+        }
+        let _iter_guard = OwnedIOObject(iter);
+        loop {
+            let child = IOIteratorNext(iter);
+            if child == MACH_PORT_NULL {
+                break;
+            }
+            let _child_guard = OwnedIOObject(child);
+            // `logical-cpu-id` arrives as `CFNumber` on some macOS releases (where the signed
+            // reader keeps `0` for cpu0) and as `CFData` (`OSData`) on others (where the u64
+            // reader decodes little-endian bytes and also keeps `0`).
+            if let (Some(id), Some(cluster)) = (
+                iokit_property_as_i64(child, "logical-cpu-id")
+                    .and_then(|v| usize::try_from(v).ok())
+                    .or_else(|| {
+                        iokit_property_as_u64(child, "logical-cpu-id")
+                            .and_then(|v| usize::try_from(v).ok())
+                    }),
+                iokit_property_as_string(child, "cluster-type"),
+            ) {
+                out.push((id, cluster));
+            }
+        }
+    }
+    out
 }
 
 // ─── CoreFoundation — Preferences (theme, accent, cursor, fonts) ─────────────
@@ -3768,13 +3922,16 @@ mod tests {
         ];
         let mhz = parse_sgx_max_freq_mhz(&bytes);
         assert_eq!(mhz, Some(1380));
+        let info = crate::gpu::GpuInfo {
+            name: "Apple M3 Pro".to_string(),
+            vram_bytes: None,
+            cores: Some(18),
+            clock_mhz: mhz.and_then(|m| u32::try_from(m).ok()),
+            gpu_type: Some("Integrated".to_string()),
+        };
         assert_eq!(
-            format_apple_silicon_gpu("Apple M3 Pro", Some(18), mhz),
-            "Apple M3 Pro (18 cores @ 1.38 GHz) [Integrated]"
-        );
-        assert_eq!(
-            format_apple_silicon_gpu("Apple M3 Pro", None, None),
-            "Apple M3 Pro [Integrated]"
+            info.format(),
+            "Apple M3 Pro (18 cores, 1.38 GHz) [Integrated]"
         );
     }
 

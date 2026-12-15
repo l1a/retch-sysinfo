@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 /// Functional class of a hardware GPU engine queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[non_exhaustive]
 pub enum GpuEngineKind {
     /// Graphics / 3D rendering engine (`gfx`, `rcs`, `render`, macOS `Renderer`).
@@ -33,11 +33,12 @@ pub enum GpuEngineKind {
     /// Tile-based deferred rendering tiler stage (macOS `Tiler`).
     Tiler,
     /// Unrecognized vendor-specific engine queue.
+    #[default]
     Other,
 }
 
 /// Live utilization sample for a single hardware GPU engine.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct GpuEngineSnapshot {
     /// Short display label for the engine (for example `"GFX"`, `"Compute"`, or `"Media"`).
@@ -129,6 +130,78 @@ pub(crate) fn parse_amdgpu_dpm_active_mhz(content: &str) -> Option<u32> {
     None
 }
 
+/// Extracts the current graphics clock (MHz) from Intel `i915` or `xe` sysfs nodes.
+///
+/// Prefers the first positive frequency reading; if every present node reports `0`
+/// (RC6 power-gated idle on a non-suspended Intel iGPU), returns `Some(0)`. Returns `None`
+/// when none of the Intel frequency files exist or parse.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_intel_drm_clock_mhz(
+    card_path: &std::path::Path,
+    dev_path: &std::path::Path,
+) -> Option<u32> {
+    let candidates = [
+        card_path.join("gt_act_freq_mhz"),
+        card_path.join("gt_cur_freq_mhz"),
+        card_path.join("gt/gt0/rps_act_freq_mhz"),
+        card_path.join("gt/gt0/rps_cur_freq_mhz"),
+        dev_path.join("tile0/gt0/freq0/act_freq"),
+        dev_path.join("tile0/gt0/freq0/cur_freq"),
+    ];
+    let mut saw_zero = false;
+    for path in candidates {
+        if let Some(mhz) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            if mhz > 0 {
+                return Some(mhz);
+            }
+            saw_zero = true;
+        }
+    }
+    saw_zero.then_some(0)
+}
+
+/// Enumerates static hardware engine classes from `/sys/class/drm/<card>/engine/*`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_linux_static_gpu_engines(
+    card_path: &std::path::Path,
+) -> Vec<(GpuEngineKind, String)> {
+    let Ok(entries) = std::fs::read_dir(card_path.join("engine")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let raw_name = std::fs::read_to_string(path.join("name"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        if raw_name.is_empty() {
+            continue;
+        }
+        out.push(classify_drm_engine(&raw_name));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Derives overall GPU utilization (`0..=100`) as the maximum finite engine percentage.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn derive_gpu_util_from_engines(engines: &[GpuEngineSnapshot]) -> Option<u32> {
+    engines
+        .iter()
+        .filter(|e| e.util_pct.is_finite())
+        .map(|e| e.util_pct.clamp(0.0, 100.0).round() as u32)
+        .max()
+}
+
 /// Converts a valid millidegree Celsius integer into degrees Celsius.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn millideg_to_c(raw: i64) -> Option<f32> {
@@ -155,15 +228,17 @@ fn suspended_snapshot(card_id: String, name: String, vendor: Option<String>) -> 
     }
 }
 
-/// Per-client cumulative DRM engine busy times and optional queue capacities.
+/// Per-client cumulative DRM engine busy times, queue capacities, and memory totals.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DrmClientEngines {
     engines: HashMap<String, u64>,
     capacities: HashMap<String, u32>,
+    mem_resident: HashMap<String, u64>,
+    mem_shared: HashMap<String, u64>,
 }
 
-/// Parsed DRM `fdinfo` metadata and per-engine busy counters for one GPU client file descriptor.
+/// Parsed DRM `fdinfo` metadata, per-engine busy counters, and memory counters for one GPU client fd.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DrmFdinfoGpu {
@@ -182,6 +257,65 @@ fn parse_engine_duration_ns(raw: &str) -> Option<u64> {
         Some("us") => num.checked_mul(1_000),
         Some("ms") => num.checked_mul(1_000_000),
         _ => None,
+    }
+}
+
+/// Parses a DRM `fdinfo` memory field (e.g. `"273056 KiB"` or `"0"`) into bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_drm_memory_bytes(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_ascii_whitespace();
+    let num: u64 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        None | Some("B") => Some(num),
+        Some("KiB") => num.checked_mul(1024),
+        Some("MiB") => num.checked_mul(1024 * 1024),
+        Some("GiB") => num.checked_mul(1024 * 1024 * 1024),
+        Some("KB") => num.checked_mul(1_000),
+        Some("MB") => num.checked_mul(1_000_000),
+        Some("GB") => num.checked_mul(1_000_000_000),
+        _ => None,
+    }
+}
+
+/// Aggregates resident DRM memory across deduplicated clients without double-counting shared buffers.
+///
+/// Sums private bytes (`resident - shared`) per region plus the maximum shared footprint observed
+/// in that region. Prefers dedicated VRAM regions (`local*`, `vram*`) when non-zero; otherwise
+/// sums system/stolen memory regions.
+#[cfg(any(target_os = "linux", test))]
+fn compute_drm_memory_used_bytes(clients: &HashMap<String, DrmClientEngines>) -> Option<u64> {
+    let mut by_region: HashMap<&str, (u64, u64)> = HashMap::new();
+    for client in clients.values() {
+        for (region, &resident) in &client.mem_resident {
+            let shared = client.mem_shared.get(region).copied().unwrap_or(0);
+            let private = resident.saturating_sub(shared);
+            by_region
+                .entry(region.as_str())
+                .and_modify(|(priv_sum, shared_max)| {
+                    *priv_sum = priv_sum.saturating_add(private);
+                    *shared_max = (*shared_max).max(shared);
+                })
+                .or_insert((private, shared));
+        }
+    }
+
+    let mut dedicated = 0u64;
+    let mut system = 0u64;
+    for (region, (priv_sum, shared_max)) in by_region {
+        let total = priv_sum.saturating_add(shared_max);
+        if region.starts_with("local") || region.starts_with("vram") {
+            dedicated = dedicated.saturating_add(total);
+        } else {
+            system = system.saturating_add(total);
+        }
+    }
+
+    if dedicated > 0 {
+        Some(dedicated)
+    } else if system > 0 {
+        Some(system)
+    } else {
+        None
     }
 }
 
@@ -210,7 +344,8 @@ pub(crate) fn classify_drm_engine(raw: &str) -> (GpuEngineKind, String) {
     }
 }
 
-/// Parses GPU engine counters (`drm-engine-*`, excluding `npu`) from a Linux DRM `fdinfo` file.
+/// Parses GPU engine counters (`drm-engine-*`, excluding `npu`) and memory counters
+/// (`drm-resident-*`, `drm-shared-*`) from a Linux DRM `fdinfo` file.
 #[cfg(any(target_os = "linux", test))]
 fn parse_drm_fdinfo_gpu_engines(content: &str) -> Option<DrmFdinfoGpu> {
     let mut out = DrmFdinfoGpu::default();
@@ -245,10 +380,30 @@ fn parse_drm_fdinfo_gpu_engines(content: &str) -> Option<DrmFdinfoGpu> {
                     }
                 }
             }
+            _ if key.starts_with("drm-resident-") => {
+                let region = &key["drm-resident-".len()..];
+                if !region.is_empty() {
+                    if let Some(bytes) = parse_drm_memory_bytes(val) {
+                        out.data
+                            .mem_resident
+                            .insert(region.to_ascii_lowercase(), bytes);
+                    }
+                }
+            }
+            _ if key.starts_with("drm-shared-") => {
+                let region = &key["drm-shared-".len()..];
+                if !region.is_empty() {
+                    if let Some(bytes) = parse_drm_memory_bytes(val) {
+                        out.data
+                            .mem_shared
+                            .insert(region.to_ascii_lowercase(), bytes);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (!out.data.engines.is_empty()).then_some(out)
+    (!out.data.engines.is_empty() || !out.data.mem_resident.is_empty()).then_some(out)
 }
 
 /// Computes per-engine utilization percentages across clients present in both snapshots.
@@ -306,13 +461,15 @@ fn compute_drm_engine_deltas(
     out
 }
 
-/// Merges DRM `fdinfo` engine deltas with hardware sysfs / `gpu_metrics` busy percentages.
+/// Merges DRM `fdinfo` engine deltas with hardware sysfs / `gpu_metrics` busy percentages
+/// and seeds any statically exposed engine classes not already present at `0.0%`.
 #[cfg(any(target_os = "linux", test))]
 fn merge_linux_gpu_engines(
     mut engines: Vec<GpuEngineSnapshot>,
     gfx_busy_pct: Option<u32>,
     vcn_busy_pct: Option<u32>,
     jpeg_busy_pct: Option<u32>,
+    static_engines: &[(GpuEngineKind, String)],
 ) -> Vec<GpuEngineSnapshot> {
     if let Some(g) = gfx_busy_pct.filter(|&v| v <= 100) {
         if let Some(existing) = engines
@@ -355,6 +512,15 @@ fn merge_linux_gpu_engines(
                 name: "JPEG".to_string(),
                 kind: GpuEngineKind::Jpeg,
                 util_pct: j as f32,
+            });
+        }
+    }
+    for (kind, name) in static_engines {
+        if !engines.iter().any(|e| e.kind == *kind && e.name == *name) {
+            engines.push(GpuEngineSnapshot {
+                name: name.clone(),
+                kind: *kind,
+                util_pct: 0.0,
             });
         }
     }
@@ -478,6 +644,20 @@ fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
                     .entry(eng)
                     .and_modify(|cur| *cur = (*cur).max(cap))
                     .or_insert(cap);
+            }
+            for (region, bytes) in parsed.data.mem_resident {
+                entry
+                    .mem_resident
+                    .entry(region)
+                    .and_modify(|cur| *cur = (*cur).max(bytes))
+                    .or_insert(bytes);
+            }
+            for (region, bytes) in parsed.data.mem_shared {
+                entry
+                    .mem_shared
+                    .entry(region)
+                    .and_modify(|cur| *cur = (*cur).max(bytes))
+                    .or_insert(bytes);
             }
         }
     }
@@ -685,7 +865,7 @@ pub(crate) struct GpuCollector {
     #[cfg(target_os = "linux")]
     device_cache: HashMap<std::path::PathBuf, (Option<String>, String)>,
     #[cfg(target_os = "linux")]
-    prev_fdinfo: Option<(std::time::Instant, DrmFdinfoMap)>,
+    prev_fdinfo: HashMap<String, (std::time::Instant, HashMap<String, DrmClientEngines>)>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     nvml: Option<ExtendedNvml>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -698,7 +878,7 @@ impl GpuCollector {
             #[cfg(target_os = "linux")]
             device_cache: HashMap::new(),
             #[cfg(target_os = "linux")]
-            prev_fdinfo: None,
+            prev_fdinfo: HashMap::new(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             nvml: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -806,35 +986,39 @@ impl GpuCollector {
                 continue;
             }
 
-            active_non_nvidia.push((card_name, name, vendor, dev_path, slot));
+            active_non_nvidia.push((card_name, name, vendor, card_path, dev_path, slot));
         }
 
         if !active_non_nvidia.is_empty() {
             let now = std::time::Instant::now();
             let curr_fdinfo = scan_linux_drm_fdinfo();
-            for (card_name, name, vendor, dev_path, slot) in active_non_nvidia {
-                let fdinfo_engines = match (self.prev_fdinfo.as_ref(), curr_fdinfo.get(&slot)) {
-                    (Some((prev_at, prev_map)), Some(curr_clients)) => {
-                        if let Some(prev_clients) = prev_map.get(&slot) {
-                            let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
-                            compute_drm_engine_deltas(prev_clients, curr_clients, elapsed)
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    _ => Vec::new(),
-                };
+            for (card_name, name, vendor, card_path, dev_path, slot) in active_non_nvidia {
+                let (fdinfo_engines, fdinfo_mem_bytes) =
+                    if let Some(curr_clients) = curr_fdinfo.get(&slot) {
+                        let engines =
+                            if let Some((prev_at, prev_clients)) = self.prev_fdinfo.get(&slot) {
+                                let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
+                                compute_drm_engine_deltas(prev_clients, curr_clients, elapsed)
+                            } else {
+                                Vec::new()
+                            };
+                        let mem = compute_drm_memory_used_bytes(curr_clients);
+                        self.prev_fdinfo
+                            .insert(slot.clone(), (now, curr_clients.clone()));
+                        (engines, mem)
+                    } else {
+                        (Vec::new(), None)
+                    };
                 out.push(read_linux_sysfs_gpu(
                     card_name,
                     name,
                     vendor,
+                    &card_path,
                     &dev_path,
                     fdinfo_engines,
+                    fdinfo_mem_bytes,
                 ));
             }
-            self.prev_fdinfo = Some((now, curr_fdinfo));
-        } else {
-            self.prev_fdinfo = None;
         }
 
         if !active_nvidia.is_empty() {
@@ -859,12 +1043,15 @@ impl GpuCollector {
                 if let Some(snap) = queried {
                     out.push(snap);
                 } else {
+                    let card_path = std::path::PathBuf::from("/sys/class/drm").join(&card_name);
                     out.push(read_linux_sysfs_gpu(
                         card_name,
                         name,
                         Some("NVIDIA".to_string()),
+                        &card_path,
                         &dev_path,
                         Vec::new(),
+                        None,
                     ));
                 }
             }
@@ -907,8 +1094,10 @@ fn read_linux_sysfs_gpu(
     card_name: String,
     name: String,
     vendor: Option<String>,
+    card_path: &std::path::Path,
     dev_path: &std::path::Path,
     fdinfo_engines: Vec<GpuEngineSnapshot>,
+    fdinfo_mem_bytes: Option<u64>,
 ) -> GpuLiveSnapshot {
     let read_u32 =
         |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u32>().ok();
@@ -920,16 +1109,26 @@ fn read_linux_sysfs_gpu(
     let metrics_v3 = std::fs::read(dev_path.join("gpu_metrics"))
         .ok()
         .and_then(|bytes| crate::gpu_usage::parse_amdgpu_metrics_v3(&bytes));
-    let util_pct = read_u32(dev_path.join("gpu_busy_percent"))
+    let sysfs_util_pct = read_u32(dev_path.join("gpu_busy_percent"))
         .filter(|&u| u <= 100)
         .or_else(|| metrics_v3.as_ref().and_then(|m| m.average_gfx_activity));
+    // Derive overall utilization from real fdinfo deltas before seeding idle static engines
+    // so tick-1 / unreadable-client probes remain `None` instead of reporting a synthetic 0%.
+    let util_pct = sysfs_util_pct.or_else(|| derive_gpu_util_from_engines(&fdinfo_engines));
     let vcn_busy_pct = read_u32(dev_path.join("vcn_busy_percent"))
         .filter(|&u| u <= 100)
         .or_else(|| metrics_v3.as_ref().and_then(|m| m.average_vcn_activity));
     let jpeg_busy_pct = read_u32(dev_path.join("jpeg_busy_percent")).filter(|&u| u <= 100);
-    let engines = merge_linux_gpu_engines(fdinfo_engines, util_pct, vcn_busy_pct, jpeg_busy_pct);
+    let static_engines = read_linux_static_gpu_engines(card_path);
+    let engines = merge_linux_gpu_engines(
+        fdinfo_engines,
+        sysfs_util_pct,
+        vcn_busy_pct,
+        jpeg_busy_pct,
+        &static_engines,
+    );
 
-    let vram_used_bytes = read_u64(dev_path.join("mem_info_vram_used"));
+    let vram_used_bytes = read_u64(dev_path.join("mem_info_vram_used")).or(fdinfo_mem_bytes);
     let vram_total_bytes = read_u64(dev_path.join("mem_info_vram_total")).filter(|&t| t > 0);
     let mem_util_pct = compute_vram_util_pct(vram_used_bytes, vram_total_bytes);
 
@@ -959,7 +1158,8 @@ fn read_linux_sysfs_gpu(
 
     let clock_mhz = std::fs::read_to_string(dev_path.join("pp_dpm_sclk"))
         .ok()
-        .and_then(|c| parse_amdgpu_dpm_active_mhz(&c));
+        .and_then(|c| parse_amdgpu_dpm_active_mhz(&c))
+        .or_else(|| read_intel_drm_clock_mhz(card_path, dev_path));
     let mem_clock_mhz = std::fs::read_to_string(dev_path.join("pp_dpm_mclk"))
         .ok()
         .and_then(|c| parse_amdgpu_dpm_active_mhz(&c));
@@ -1112,6 +1312,7 @@ drm-engine-capacity-video:\t2
                     ("compute".to_string(), 50_000_000),
                 ]),
                 capacities: HashMap::from([("video".to_string(), 2)]),
+                ..Default::default()
             },
         );
         let mut curr = HashMap::new();
@@ -1124,6 +1325,7 @@ drm-engine-capacity-video:\t2
                     ("compute".to_string(), 50_000_000),  // idle 0% remains visible
                 ]),
                 capacities: HashMap::from([("video".to_string(), 2)]),
+                ..Default::default()
             },
         );
         // Brand-new client must be ignored to avoid startup spikes.
@@ -1131,7 +1333,7 @@ drm-engine-capacity-video:\t2
             "999:1".to_string(),
             DrmClientEngines {
                 engines: HashMap::from([("render".to_string(), 9_000_000_000)]),
-                capacities: HashMap::new(),
+                ..Default::default()
             },
         );
 
@@ -1190,13 +1392,16 @@ drm-engine-capacity-video:\t2
             Some(12),
             Some(30),
             Some(5),
+            &[(GpuEngineKind::Copy, "Copy".to_string())],
         );
-        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.len(), 4);
         assert_eq!(merged[0].util_pct, 12.0);
-        assert_eq!(merged[1].name, "Media");
-        assert_eq!(merged[1].util_pct, 30.0);
-        assert_eq!(merged[2].name, "JPEG");
-        assert_eq!(merged[2].util_pct, 5.0);
+        assert_eq!(merged[1].name, "Copy");
+        assert_eq!(merged[1].util_pct, 0.0);
+        assert_eq!(merged[2].name, "Media");
+        assert_eq!(merged[2].util_pct, 30.0);
+        assert_eq!(merged[3].name, "JPEG");
+        assert_eq!(merged[3].util_pct, 5.0);
 
         let nvml = build_nvml_gpu_engines(Some(45), Some(15), Some(20));
         assert_eq!(nvml.len(), 3);
@@ -1234,5 +1439,156 @@ drm-engine-capacity-video:\t2
             Some("NVIDIA")
         );
         assert_eq!(infer_gpu_vendor_from_name("GPU"), None);
+    }
+
+    #[test]
+    fn parse_intel_fdinfo_memory_and_dedupe_shared_buffers() {
+        // Captured Intel Alder Lake-P i915 fdinfo fixture.
+        let fixture = "\
+drm-driver:\ti915
+drm-client-id:\t13
+drm-pdev:\t0000:00:02.0
+drm-total-system0:\t273056 KiB
+drm-shared-system0:\t251984 KiB
+drm-active-system0:\t0
+drm-resident-system0:\t273056 KiB
+drm-purgeable-system0:\t528 KiB
+drm-engine-render:\t5814992664 ns
+drm-engine-copy:\t0 ns
+drm-engine-video:\t0 ns
+drm-engine-capacity-video:\t2
+drm-engine-video-enhance:\t0 ns
+";
+        let parsed = parse_drm_fdinfo_gpu_engines(fixture).expect("intel fdinfo");
+        assert_eq!(
+            parsed.data.mem_resident.get("system0"),
+            Some(&(273_056 * 1024))
+        );
+        assert_eq!(
+            parsed.data.mem_shared.get("system0"),
+            Some(&(251_984 * 1024))
+        );
+
+        let clients = HashMap::from([
+            ("100:13".to_string(), parsed.data),
+            (
+                "200:14".to_string(),
+                DrmClientEngines {
+                    mem_resident: HashMap::from([("system0".to_string(), 100_000)]),
+                    mem_shared: HashMap::from([("system0".to_string(), 60_000)]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // private: (273056*1024 - 251984*1024) + (100000 - 60000)
+        // shared max: 251984*1024
+        let expected = ((273_056u64 - 251_984) * 1024) + 40_000 + (251_984 * 1024);
+        assert_eq!(compute_drm_memory_used_bytes(&clients), Some(expected));
+
+        // Discrete local VRAM takes precedence over system memory when non-zero.
+        let discrete = HashMap::from([(
+            "300:1".to_string(),
+            DrmClientEngines {
+                mem_resident: HashMap::from([
+                    ("local0".to_string(), 512 * 1024 * 1024),
+                    ("system0".to_string(), 64 * 1024 * 1024),
+                ]),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            compute_drm_memory_used_bytes(&discrete),
+            Some(512 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn parse_drm_memory_bytes_handles_units_and_rejects_unknown() {
+        assert_eq!(parse_drm_memory_bytes("0"), Some(0));
+        assert_eq!(parse_drm_memory_bytes("128 B"), Some(128));
+        assert_eq!(parse_drm_memory_bytes("4 KiB"), Some(4096));
+        assert_eq!(parse_drm_memory_bytes("2 MiB"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_drm_memory_bytes("1 GiB"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_drm_memory_bytes("5 KB"), Some(5000));
+        assert_eq!(parse_drm_memory_bytes("3 MB"), Some(3_000_000));
+        assert_eq!(parse_drm_memory_bytes("2 GB"), Some(2_000_000_000));
+        assert_eq!(parse_drm_memory_bytes("10 TiB"), None);
+    }
+
+    #[test]
+    fn read_intel_drm_clock_and_static_engines_cover_i915_rc6_and_xe() {
+        let base =
+            std::env::temp_dir().join(format!("retch-intel-live-gpu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Missing nodes -> None.
+        let empty_card = base.join("empty");
+        let empty_dev = empty_card.join("device");
+        std::fs::create_dir_all(&empty_dev).unwrap();
+        assert_eq!(read_intel_drm_clock_mhz(&empty_card, &empty_dev), None);
+        assert!(read_linux_static_gpu_engines(&empty_card).is_empty());
+
+        // Active RC6 idle (0 MHz) -> Some(0), positive overrides 0.
+        let rc6_card = base.join("rc6");
+        let rc6_dev = rc6_card.join("device");
+        std::fs::create_dir_all(&rc6_dev).unwrap();
+        std::fs::write(rc6_card.join("gt_act_freq_mhz"), "0\n").unwrap();
+        std::fs::write(rc6_card.join("gt_cur_freq_mhz"), "0\n").unwrap();
+        assert_eq!(read_intel_drm_clock_mhz(&rc6_card, &rc6_dev), Some(0));
+        std::fs::write(rc6_card.join("gt_cur_freq_mhz"), "350\n").unwrap();
+        assert_eq!(read_intel_drm_clock_mhz(&rc6_card, &rc6_dev), Some(350));
+
+        // Intel xe layout.
+        let xe_card = base.join("xe");
+        let xe_dev = xe_card.join("device");
+        std::fs::create_dir_all(xe_dev.join("tile0/gt0/freq0")).unwrap();
+        std::fs::write(xe_dev.join("tile0/gt0/freq0/act_freq"), "800\n").unwrap();
+        assert_eq!(read_intel_drm_clock_mhz(&xe_card, &xe_dev), Some(800));
+
+        // Static i915 engine directory with duplicate video class (vcs0 + vcs1).
+        for eng in ["bcs0", "rcs0", "vcs0", "vcs1", "vecs0"] {
+            let dir = rc6_card.join("engine").join(eng);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("name"), format!("{eng}\n")).unwrap();
+        }
+        assert_eq!(
+            read_linux_static_gpu_engines(&rc6_card),
+            vec![
+                (GpuEngineKind::Graphics, "GFX".to_string()),
+                (GpuEngineKind::Copy, "Copy".to_string()),
+                (GpuEngineKind::Video, "Media".to_string()),
+                (GpuEngineKind::VideoEnhance, "VPE".to_string()),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn derive_gpu_util_from_engines_picks_max_finite_rounded() {
+        assert_eq!(derive_gpu_util_from_engines(&[]), None);
+        assert_eq!(
+            derive_gpu_util_from_engines(&[GpuEngineSnapshot {
+                name: "GFX".to_string(),
+                kind: GpuEngineKind::Graphics,
+                util_pct: f32::NAN,
+            }]),
+            None
+        );
+        assert_eq!(
+            derive_gpu_util_from_engines(&[
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 14.4,
+                },
+                GpuEngineSnapshot {
+                    name: "Media".to_string(),
+                    kind: GpuEngineKind::Video,
+                    util_pct: 47.6,
+                },
+            ]),
+            Some(48)
+        );
     }
 }

@@ -476,6 +476,42 @@ pub(crate) fn parse_pp_dpm_sclk_max_mhz(content: &str) -> Option<u32> {
         .filter(|&v| v > 0)
 }
 
+/// Sorts `/sys/class/drm` entries so `card*` nodes are visited before `renderD*` nodes.
+///
+/// Deduplicating by canonical PCI device path otherwise drops `cardN` when `renderDN`
+/// happens to appear earlier in `read_dir` order, hiding `cardN`-scoped files such as
+/// Intel `gt_max_freq_mhz`.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn sort_drm_entries(entries: &mut [(String, std::path::PathBuf)]) {
+    entries.sort_by(|a, b| {
+        (a.0.starts_with("renderD"), a.0.as_str()).cmp(&(b.0.starts_with("renderD"), b.0.as_str()))
+    });
+}
+
+/// Reads the maximum graphics clock frequency (MHz) exposed by Intel `i915` or `xe` sysfs.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+pub(crate) fn read_intel_drm_max_clock_mhz(
+    card_path: &std::path::Path,
+    dev_path: &std::path::Path,
+) -> Option<u32> {
+    let candidates = [
+        card_path.join("gt_max_freq_mhz"),
+        card_path.join("gt_RP0_freq_mhz"),
+        card_path.join("gt/gt0/rps_max_freq_mhz"),
+        card_path.join("gt/gt0/rps_RP0_freq_mhz"),
+        dev_path.join("tile0/gt0/freq0/max_freq"),
+        dev_path.join("tile0/gt0/freq0/rp0_freq"),
+    ];
+    candidates.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+    })
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_kfd_gpu_nodes() -> Vec<KfdGpuProperties> {
     let Ok(entries) = fs::read_dir("/sys/devices/virtual/kfd/kfd/topology/nodes") else {
@@ -496,10 +532,12 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
     {
         crate::macos_ffi::get_gpus()
             .into_iter()
-            .map(|(name, vram_bytes)| GpuInfo {
-                name,
-                vram_bytes,
-                ..Default::default()
+            .map(|g| GpuInfo {
+                name: g.name,
+                vram_bytes: g.vram_bytes,
+                cores: g.cores,
+                clock_mhz: g.clock_mhz,
+                gpu_type: g.gpu_type,
             })
             .collect()
     }
@@ -561,19 +599,25 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
         let mut seen_devices = HashSet::new();
         let kfd_nodes = read_kfd_gpu_nodes();
 
-        // Scan /sys/class/drm for all card* and renderD* entries
+        // Scan /sys/class/drm for all card* and renderD* entries, visiting card* first so
+        // card-level attributes (such as Intel gt_max_freq_mhz) are never shadowed by renderD*.
         if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            for entry in entries.flatten() {
-                let name = entry.file_name().into_string().unwrap_or_default();
-                if !name.starts_with("card") && !name.starts_with("renderD") {
-                    continue;
-                }
-                if name.contains('-') {
-                    // Connector entry like `card1-DP-4`
-                    continue;
-                }
+            let mut drm_entries: Vec<(String, std::path::PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    if (!name.starts_with("card") && !name.starts_with("renderD"))
+                        || name.contains('-')
+                    {
+                        return None;
+                    }
+                    Some((name, entry.path()))
+                })
+                .collect();
+            sort_drm_entries(&mut drm_entries);
 
-                let device_path = entry.path().join("device");
+            for (_name, card_path) in drm_entries {
+                let device_path = card_path.join("device");
                 if let Ok(real_path) = std::fs::canonicalize(&device_path) {
                     // The canonical device directory is named after its PCI slot
                     // (`0000:01:00.0`), which keys both udev's data and NVIDIA's /proc entry.
@@ -638,15 +682,7 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
                                 .ok()
                                 .and_then(|s| parse_pp_dpm_sclk_max_mhz(&s))
                         })
-                        .or_else(|| {
-                            fs::read_to_string(entry.path().join("gt_max_freq_mhz"))
-                                .or_else(|_| {
-                                    fs::read_to_string(entry.path().join("gt/gt0/rps_max_freq_mhz"))
-                                })
-                                .ok()
-                                .and_then(|s| s.trim().parse::<u32>().ok())
-                                .filter(|&v| v > 0)
-                        });
+                        .or_else(|| read_intel_drm_max_clock_mhz(&card_path, &device_path));
 
                     let pci_class = fs::read_to_string(device_path.join("class"))
                         .unwrap_or_default()
@@ -1107,5 +1143,58 @@ AdapterRAM : 2147483648
         assert_eq!(gpus[0].vram_bytes, Some(4294967296));
         assert_eq!(gpus[1].name, "Intel(R) UHD Graphics 770");
         assert_eq!(gpus[1].vram_bytes, Some(2147483648));
+    }
+
+    #[test]
+    fn test_sort_drm_entries_places_cards_before_render_nodes() {
+        let mut entries = vec![
+            (
+                "renderD128".to_string(),
+                std::path::PathBuf::from("/drm/r128"),
+            ),
+            ("card1".to_string(), std::path::PathBuf::from("/drm/c1")),
+            ("card0".to_string(), std::path::PathBuf::from("/drm/c0")),
+            (
+                "renderD129".to_string(),
+                std::path::PathBuf::from("/drm/r129"),
+            ),
+        ];
+        sort_drm_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["card0", "card1", "renderD128", "renderD129"]);
+    }
+
+    #[test]
+    fn test_read_intel_drm_max_clock_mhz_supports_i915_and_xe() {
+        let base = std::env::temp_dir().join(format!("retch-intel-max-clk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let card_i915 = base.join("i915_card");
+        let dev_i915 = card_i915.join("device");
+        std::fs::create_dir_all(&dev_i915).unwrap();
+        assert_eq!(read_intel_drm_max_clock_mhz(&card_i915, &dev_i915), None);
+        std::fs::write(card_i915.join("gt_max_freq_mhz"), "1400\n").unwrap();
+        assert_eq!(
+            read_intel_drm_max_clock_mhz(&card_i915, &dev_i915),
+            Some(1400)
+        );
+
+        let card_rps = base.join("i915_rps");
+        let dev_rps = card_rps.join("device");
+        std::fs::create_dir_all(card_rps.join("gt/gt0")).unwrap();
+        std::fs::create_dir_all(&dev_rps).unwrap();
+        std::fs::write(card_rps.join("gt/gt0/rps_max_freq_mhz"), "1350\n").unwrap();
+        assert_eq!(
+            read_intel_drm_max_clock_mhz(&card_rps, &dev_rps),
+            Some(1350)
+        );
+
+        let card_xe = base.join("xe_card");
+        let dev_xe = card_xe.join("device");
+        std::fs::create_dir_all(dev_xe.join("tile0/gt0/freq0")).unwrap();
+        std::fs::write(dev_xe.join("tile0/gt0/freq0/max_freq"), "2250\n").unwrap();
+        assert_eq!(read_intel_drm_max_clock_mhz(&card_xe, &dev_xe), Some(2250));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

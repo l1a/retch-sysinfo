@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 /// Charging state of a system battery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum BatteryState {
     /// Battery is actively charging from external power.
@@ -18,7 +18,10 @@ pub enum BatteryState {
     Discharging,
     /// Battery is full (or held at its configured charge threshold).
     Full,
+    /// Battery is connected to external power and held at a charge threshold without charging.
+    NotCharging,
     /// Charging state could not be determined from the OS backend.
+    #[default]
     Unknown,
 }
 
@@ -38,6 +41,18 @@ pub struct BatteryInfo {
     pub vendor: Option<String>,
     /// Battery model identifier, if reported by firmware/OS.
     pub model: Option<String>,
+}
+
+/// Maps a Linux `/sys/class/power_supply/BAT*/status` string to a [`BatteryState`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_battery_status(raw: &str) -> BatteryState {
+    match raw.trim() {
+        "Charging" => BatteryState::Charging,
+        "Discharging" => BatteryState::Discharging,
+        "Full" => BatteryState::Full,
+        "Not charging" => BatteryState::NotCharging,
+        _ => BatteryState::Unknown,
+    }
 }
 
 /// Probes the primary system battery via Linux sysfs power supply entries.
@@ -65,12 +80,7 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
 
             // Read status
             let state_str = read_file_to_string(path.join("status")).unwrap_or_default();
-            let state = match state_str.as_str() {
-                "Charging" => BatteryState::Charging,
-                "Discharging" => BatteryState::Discharging,
-                "Full" => BatteryState::Full,
-                _ => BatteryState::Unknown,
-            };
+            let state = parse_linux_battery_status(&state_str);
 
             // Read vendor & model
             let vendor = read_file_to_string(path.join("manufacturer"))
@@ -154,7 +164,7 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
 ///
 /// `IsCharging = No` does not mean the Mac is on battery: on AC, macOS holds the charge
 /// (the 80% charge limit, Optimized Battery Charging), and the battery then neither
-/// charges nor discharges. That case is `Unknown`, which renders as `not charging`, the
+/// charges nor discharges. That case is `NotCharging`, which renders as `not charging`, the
 /// same as Linux's sysfs `Not charging`. Without `ExternalConnected` the old answer,
 /// `Discharging`, is kept.
 #[cfg(any(target_os = "macos", test))]
@@ -168,7 +178,7 @@ fn mac_battery_state(
     } else if is_charging {
         BatteryState::Charging
     } else if external_connected == Some(true) {
-        BatteryState::Unknown
+        BatteryState::NotCharging
     } else {
         BatteryState::Discharging
     }
@@ -572,7 +582,26 @@ fn read_file_to_num<T: std::str::FromStr, P: AsRef<Path>>(path: P) -> Option<T> 
 
 #[cfg(test)]
 mod tests {
-    use super::{mac_battery_state, BatteryState};
+    use super::{mac_battery_state, parse_linux_battery_status, BatteryState};
+
+    #[test]
+    fn parse_linux_battery_status_maps_all_sysfs_states() {
+        assert_eq!(
+            parse_linux_battery_status("Charging"),
+            BatteryState::Charging
+        );
+        assert_eq!(
+            parse_linux_battery_status("Discharging\n"),
+            BatteryState::Discharging
+        );
+        assert_eq!(parse_linux_battery_status("Full"), BatteryState::Full);
+        assert_eq!(
+            parse_linux_battery_status("Not charging"),
+            BatteryState::NotCharging
+        );
+        assert_eq!(parse_linux_battery_status("Unknown"), BatteryState::Unknown);
+        assert_eq!(parse_linux_battery_status(""), BatteryState::Unknown);
+    }
 
     // The reported case: plugged in, battery held at 80% by macOS. IOKit says
     // IsCharging = No, FullyCharged = No, ExternalConnected = Yes. This printed
@@ -581,7 +610,7 @@ mod tests {
     fn mac_on_ac_holding_charge_is_not_discharging() {
         assert_eq!(
             mac_battery_state(false, false, Some(true)),
-            BatteryState::Unknown
+            BatteryState::NotCharging
         );
     }
 

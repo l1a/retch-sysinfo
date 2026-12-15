@@ -355,6 +355,17 @@ mod tests {
     use super::*;
 
     fn assert_serialize<T: Serialize>() {}
+    fn assert_default<T: Default>() {}
+
+    #[test]
+    fn public_live_types_implement_default() {
+        assert_default::<crate::BatteryState>();
+        assert_default::<BatteryLiveSnapshot>();
+        assert_default::<GpuEngineKind>();
+        assert_default::<GpuEngineSnapshot>();
+        assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
+        assert_eq!(GpuEngineKind::default(), GpuEngineKind::Other);
+    }
 
     #[test]
     fn public_live_types_implement_serialize() {

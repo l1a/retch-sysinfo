@@ -148,6 +148,7 @@ pub(super) fn format_battery_info() -> Option<String> {
             crate::battery::BatteryState::Charging => "charging",
             crate::battery::BatteryState::Discharging => "discharging",
             crate::battery::BatteryState::Full => "full",
+            crate::battery::BatteryState::NotCharging => "not charging",
             _ => "not charging",
         };
         let vendor = bat.vendor;

@@ -158,6 +158,18 @@ pub(crate) fn parse_link_speed_mbps(raw: &str) -> Option<u64> {
     (val > 0).then_some(val as u64)
 }
 
+/// Determines whether a Linux network interface is operationally up from sysfs
+/// `operstate` and `carrier`. L3 tunnels (WireGuard, tun) and loopback report
+/// `operstate = "unknown"` with `carrier = "1"` while active.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_iface_is_up(operstate: Option<&str>, carrier: Option<&str>) -> bool {
+    match operstate.map(str::trim) {
+        Some("up") => true,
+        Some("unknown") => carrier.map(str::trim) == Some("1"),
+        _ => false,
+    }
+}
+
 /// Computes per-disk rates, IOPS, and busy percentage between two samples.
 pub(crate) fn compute_disk_io_snapshots(
     prev: Option<&[DiskRaw]>,
@@ -400,7 +412,21 @@ fn sample_disk_raw() -> Vec<DiskRaw> {
         };
         parse_diskstats_extended(&content, crate::io::is_physical_disk)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::get_block_storage_io_detailed()
+            .into_iter()
+            .map(|c| DiskRaw {
+                device: c.device,
+                read_bytes: c.read_bytes,
+                write_bytes: c.write_bytes,
+                reads_completed: c.reads_completed,
+                writes_completed: c.writes_completed,
+                io_ticks_ms: c.total_time_ns.map(|ns| ns / 1_000_000),
+            })
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let mut out: Vec<DiskRaw> = crate::io::sample_disk_io()
             .into_iter()
@@ -440,9 +466,11 @@ fn sample_net_raw(include_loopback: bool) -> Vec<NetRaw> {
             ) else {
                 continue;
             };
-            let is_up = std::fs::read_to_string(path.join("operstate"))
-                .ok()
-                .is_some_and(|s| s.trim() == "up");
+            let operstate = std::fs::read_to_string(path.join("operstate")).ok();
+            let carrier = (operstate.as_deref().map(str::trim) == Some("unknown"))
+                .then(|| std::fs::read_to_string(path.join("carrier")).ok())
+                .flatten();
+            let is_up = parse_linux_iface_is_up(operstate.as_deref(), carrier.as_deref());
             let link_speed_mbps = std::fs::read_to_string(path.join("speed"))
                 .ok()
                 .and_then(|s| parse_link_speed_mbps(&s));
@@ -601,5 +629,15 @@ mod tests {
         assert_eq!(parse_link_speed_mbps("-1\n"), None);
         assert_eq!(parse_link_speed_mbps("0\n"), None);
         assert_eq!(parse_link_speed_mbps("unknown"), None);
+    }
+
+    #[test]
+    fn parse_linux_iface_is_up_handles_tunnels_and_down_links() {
+        assert!(parse_linux_iface_is_up(Some("up\n"), None));
+        assert!(parse_linux_iface_is_up(Some("unknown\n"), Some("1\n")));
+        assert!(!parse_linux_iface_is_up(Some("unknown\n"), Some("0\n")));
+        assert!(!parse_linux_iface_is_up(Some("unknown"), None));
+        assert!(!parse_linux_iface_is_up(Some("down"), Some("1")));
+        assert!(!parse_linux_iface_is_up(None, Some("1")));
     }
 }

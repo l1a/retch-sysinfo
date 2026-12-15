@@ -502,6 +502,51 @@ fn macos_sysctl_u32(key: &str) -> Option<u32> {
     (ret == 0).then_some(value)
 }
 
+/// Classifies Apple Silicon logical cores into P/E tiers using IODeviceTree `cluster-type` rows.
+///
+/// Preserves `(Some(p_count), Some(e_count))` whenever `hw.perflevel*` counts add up to
+/// `logical`, and assigns per-core kinds only when every logical CPU `0..logical` appears
+/// exactly once and matches the `sysctl` P/E counts.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_core_kinds(
+    logical: usize,
+    p_count: usize,
+    e_count: usize,
+    clusters: &[(usize, String)],
+) -> (Option<usize>, Option<usize>, Vec<CoreKind>) {
+    let default_kinds = || vec![CoreKind::Standard; logical];
+    if p_count == 0 || e_count == 0 || p_count + e_count != logical {
+        return (None, None, default_kinds());
+    }
+    let mut kinds = default_kinds();
+    let mut seen = vec![false; logical];
+    let mut seen_p = 0usize;
+    let mut seen_e = 0usize;
+    for (id, raw_cluster) in clusters {
+        if *id >= logical || seen[*id] {
+            return (Some(p_count), Some(e_count), default_kinds());
+        }
+        let kind = match raw_cluster.trim().to_ascii_uppercase().as_str() {
+            "P" => {
+                seen_p += 1;
+                CoreKind::Performance
+            }
+            "E" => {
+                seen_e += 1;
+                CoreKind::Efficiency
+            }
+            _ => return (Some(p_count), Some(e_count), default_kinds()),
+        };
+        seen[*id] = true;
+        kinds[*id] = kind;
+    }
+    if seen_p == p_count && seen_e == e_count && seen.iter().all(|&s| s) {
+        (Some(p_count), Some(e_count), kinds)
+    } else {
+        (Some(p_count), Some(e_count), default_kinds())
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect_macos_core_kinds(logical: usize) -> (Option<usize>, Option<usize>, Vec<CoreKind>) {
     let default_kinds = || (None, None, vec![CoreKind::Standard; logical]);
@@ -514,15 +559,8 @@ fn detect_macos_core_kinds(logical: usize) -> (Option<usize>, Option<usize>, Vec
     ) else {
         return default_kinds();
     };
-    let (p, e) = (p as usize, e as usize);
-    if p == 0 || e == 0 || p + e != logical {
-        return default_kinds();
-    }
-    // `hw.perflevel0`/`hw.perflevel1` report counts only, not logical CPU index order
-    // (XNU enumerates E-cores first on single-die chips and interleaves E/P per die on
-    // Ultra parts). Preserve the accurate counts while leaving per-core labels `Standard`
-    // rather than guessing wrong indices without per-CPU IORegistry `cluster-type` lookup.
-    (Some(p), Some(e), vec![CoreKind::Standard; logical])
+    let clusters = crate::macos_ffi::get_apple_silicon_cpu_clusters();
+    classify_macos_core_kinds(logical, p as usize, e as usize, &clusters)
 }
 
 #[cfg(target_os = "linux")]
@@ -1021,5 +1059,41 @@ cpu MHz\t\t: 2100.123
         assert_eq!(s1.cores.len(), topo.logical_cores);
         assert_eq!(s2.cores.len(), topo.logical_cores);
         assert!((0.0..=100.0).contains(&s2.total.total_pct));
+    }
+
+    #[test]
+    fn classify_macos_core_kinds_maps_single_die_interleaved_and_fallback() {
+        // Captured Apple M3 Pro (6E + 6P): logical CPUs 0..6 = E, 6..12 = P.
+        let m3_pro: Vec<(usize, String)> = (0..12)
+            .map(|i| (i, if i < 6 { "E" } else { "P" }.to_string()))
+            .collect();
+        let (p, e, kinds) = classify_macos_core_kinds(12, 6, 6, &m3_pro);
+        assert_eq!((p, e), (Some(6), Some(6)));
+        assert!(kinds[..6].iter().all(|&k| k == CoreKind::Efficiency));
+        assert!(kinds[6..].iter().all(|&k| k == CoreKind::Performance));
+
+        // Interleaved multi-die layout.
+        let ultra = vec![
+            (0, "E".to_string()),
+            (1, "P".to_string()),
+            (2, "E".to_string()),
+            (3, "P".to_string()),
+        ];
+        let (p, e, kinds) = classify_macos_core_kinds(4, 2, 2, &ultra);
+        assert_eq!((p, e), (Some(2), Some(2)));
+        assert_eq!(
+            kinds,
+            vec![
+                CoreKind::Efficiency,
+                CoreKind::Performance,
+                CoreKind::Efficiency,
+                CoreKind::Performance,
+            ]
+        );
+
+        // Missing or incomplete cluster entries preserve counts and stay Standard.
+        let (p, e, kinds) = classify_macos_core_kinds(4, 2, 2, &[(0, "E".to_string())]);
+        assert_eq!((p, e), (Some(2), Some(2)));
+        assert!(kinds.iter().all(|&k| k == CoreKind::Standard));
     }
 }

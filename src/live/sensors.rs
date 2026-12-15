@@ -73,7 +73,7 @@ pub struct PowerReading {
 }
 
 /// Live battery charge, health, electrical draw, and identity snapshot.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct BatteryLiveSnapshot {
     /// Current state of charge as a percentage (`0.0..=100.0`).
@@ -207,6 +207,13 @@ pub(crate) fn compute_rapl_watts(
     (watts.is_finite() && (0.0..=10_000.0).contains(&watts)).then_some(watts)
 }
 
+/// Computes battery power draw in watts from Linux hwmon `curr1_input` (mA) and `in0_input` (mV).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_hwmon_battery_power_watts(curr_ma: i64, volt_mv: i64) -> Option<f64> {
+    let watts = (curr_ma as f64).abs() * (volt_mv as f64).abs() / 1_000_000.0;
+    (watts.is_finite() && (0.0..=10_000.0).contains(&watts)).then_some(watts)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn parse_hwmon_temp_c(path: &std::path::Path) -> Option<f32> {
     let raw = std::fs::read_to_string(path)
@@ -254,6 +261,7 @@ pub(crate) fn parse_hwmon_in(
             .filter_map(|f| f.file_name().into_string().ok())
             .collect();
         names.sort();
+        let power_before = power.len();
 
         for fname in &names {
             if let Some(stem) = fname.strip_suffix("_input") {
@@ -334,6 +342,23 @@ pub(crate) fn parse_hwmon_in(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if power.len() == power_before && classify_sensor(&chip, "") == SensorCategory::Battery {
+            let curr_ma =
+                read_trimmed(&dir.join("curr1_input")).and_then(|s| s.parse::<i64>().ok());
+            let volt_mv = read_trimmed(&dir.join("in0_input"))
+                .or_else(|| read_trimmed(&dir.join("in1_input")))
+                .and_then(|s| s.parse::<i64>().ok());
+            if let (Some(ma), Some(mv)) = (curr_ma, volt_mv) {
+                if let Some(watts) = compute_hwmon_battery_power_watts(ma, mv) {
+                    power.push(PowerReading {
+                        source: chip,
+                        label: "power1".to_string(),
+                        watts,
+                    });
                 }
             }
         }
@@ -499,7 +524,11 @@ pub(crate) fn sample_battery_live() -> Option<BatteryLiveSnapshot> {
 
     #[cfg(target_os = "linux")]
     let (power_watts, voltage_v, cycle_count) = read_linux_battery_electrical();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let (power_watts, voltage_v, cycle_count) = crate::macos_ffi::get_battery_raw()
+        .map(|r| compute_macos_battery_electrical(r.voltage_mv, r.amperage_ma, r.cycle_count))
+        .unwrap_or((None, None, None));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let (power_watts, voltage_v, cycle_count) = (None, None, None);
 
     Some(BatteryLiveSnapshot {
@@ -513,6 +542,25 @@ pub(crate) fn sample_battery_live() -> Option<BatteryLiveSnapshot> {
         vendor: base.vendor,
         model: base.model,
     })
+}
+
+/// Converts macOS `AppleSmartBattery` voltage (mV), amperage (mA), and cycle count into live units.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn compute_macos_battery_electrical(
+    voltage_mv: Option<u64>,
+    amperage_ma: Option<i64>,
+    cycle_count: Option<u32>,
+) -> (Option<f32>, Option<f32>, Option<u32>) {
+    let valid_mv = voltage_mv.filter(|&v| v > 0);
+    let voltage_v = valid_mv.map(|mv| mv as f32 / 1000.0);
+    let power_watts = match (valid_mv, amperage_ma) {
+        (Some(mv), Some(ma)) => {
+            let w = (mv as f64 * (ma as f64).abs()) / 1_000_000.0;
+            w.is_finite().then_some(w as f32)
+        }
+        _ => None,
+    };
+    (power_watts, voltage_v, cycle_count)
 }
 
 /// Computes battery power draw in watts from Linux sysfs readings.
@@ -732,5 +780,64 @@ mod tests {
         assert_eq!(power.len(), 1);
         assert_eq!(power[0].label, "PPT");
         assert!((power[0].watts - 12.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn parse_hwmon_in_synthesizes_battery_power_only_when_missing() {
+        let dir = std::env::temp_dir().join(format!("retch-hwmon-bat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Battery hwmon without power1_input (e.g. curr1_input mA * in0_input mV).
+        let b0 = dir.join("hwmon0");
+        std::fs::create_dir_all(&b0).unwrap();
+        std::fs::write(b0.join("name"), "BAT0\n").unwrap();
+        std::fs::write(b0.join("curr1_input"), "1\n").unwrap();
+        std::fs::write(b0.join("in0_input"), "12396\n").unwrap();
+
+        // Discharging battery with signed negative current.
+        let b1 = dir.join("hwmon1");
+        std::fs::create_dir_all(&b1).unwrap();
+        std::fs::write(b1.join("name"), "BAT1\n").unwrap();
+        std::fs::write(b1.join("curr1_input"), "-1500\n").unwrap();
+        std::fs::write(b1.join("in1_input"), "12000\n").unwrap();
+
+        // Battery already exposing power1_input must not duplicate.
+        let b2 = dir.join("hwmon2");
+        std::fs::create_dir_all(&b2).unwrap();
+        std::fs::write(b2.join("name"), "BAT2\n").unwrap();
+        std::fs::write(b2.join("power1_input"), "9000000\n").unwrap();
+        std::fs::write(b2.join("curr1_input"), "1000\n").unwrap();
+        std::fs::write(b2.join("in0_input"), "12000\n").unwrap();
+
+        let (_temps, _fans, power) = parse_hwmon_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(power.len(), 3);
+        assert_eq!(power[0].source, "BAT0");
+        assert_eq!(power[0].label, "power1");
+        assert!((power[0].watts - 0.012_396).abs() < 0.000_001);
+        assert_eq!(power[1].source, "BAT1");
+        assert_eq!(power[1].label, "power1");
+        assert!((power[1].watts - 18.0).abs() < 0.001);
+        assert_eq!(power[2].source, "BAT2");
+        assert!((power[2].watts - 9.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn compute_macos_battery_electrical_handles_ac_discharge_and_missing_voltage() {
+        let (pw, vv, cyc) = compute_macos_battery_electrical(Some(12_447), Some(0), Some(56));
+        assert_eq!(pw, Some(0.0));
+        assert!((vv.unwrap() - 12.447).abs() < 0.001);
+        assert_eq!(cyc, Some(56));
+
+        let (pw, vv, cyc) = compute_macos_battery_electrical(Some(12_000), Some(-1_250), Some(0));
+        assert!((pw.unwrap() - 15.0).abs() < 0.001);
+        assert!((vv.unwrap() - 12.0).abs() < 0.001);
+        assert_eq!(cyc, Some(0));
+
+        assert_eq!(
+            compute_macos_battery_electrical(None, Some(-1_000), Some(10)),
+            (None, None, Some(10))
+        );
     }
 }
