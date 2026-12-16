@@ -464,7 +464,10 @@ use time::*;
 
 #[doc(hidden)]
 pub use cpu::{detect_cpu_cache, detect_cpu_freq_range, format_cpu_cores};
-#[cfg(all(feature = "live", any(not(target_os = "linux"), test)))]
+#[cfg(all(
+    feature = "live",
+    any(not(any(target_os = "linux", target_os = "windows")), test)
+))]
 pub(crate) use system::is_ignored_sensor_label;
 
 impl SystemInfo {
@@ -941,6 +944,13 @@ impl SystemInfo {
         let temp_handle = if should_collect("temp") {
             Some(std::thread::spawn(move || {
                 crate::timing::timed("temp", || {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let lines = crate::win_sensors::windows_temp_lines(temp_unit);
+                        if !lines.is_empty() {
+                            return lines;
+                        }
+                    }
                     Components::new_with_refreshed_list()
                         .map(|c| temp_lines(&c, temp_unit))
                         .unwrap_or_default()

@@ -1294,6 +1294,63 @@ impl D3dkmtGpuSampler {
     }
 }
 
+/// Samples GPU temperature and fan RPM readings from all hardware WDDM adapters via `gdi32.dll`.
+///
+/// Available without the `live` Cargo feature so one-shot `retch --fields temp` shares the same
+/// unprivileged source as `LiveCollector`.
+#[cfg(target_os = "windows")]
+pub(crate) fn sample_gpu_sensors() -> (
+    Vec<crate::win_sensors::WinTempReading>,
+    Vec<crate::win_sensors::WinFanReading>,
+) {
+    let mut temps = Vec::new();
+    let mut fans = Vec::new();
+    let Some(session) = D3dkmtSession::open() else {
+        return (temps, fans);
+    };
+    let guards = session.enum_raw_adapters(0);
+    for guard in &guards {
+        let h_adapter = guard.info.h_adapter;
+        let mut adapter_type: u32 = 0;
+        if !session.query_info(h_adapter, KMTQAITYPE_ADAPTERTYPE, &mut adapter_type) {
+            continue;
+        }
+        let mut ids = D3dkmtQueryDeviceIds::default();
+        if !session.query_info(h_adapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &mut ids) {
+            continue;
+        }
+        if !is_hardware_gpu(adapter_type, ids.vendor_id) {
+            continue;
+        }
+        let Some(perf) = session.query_adapter_perf(h_adapter) else {
+            continue;
+        };
+        let mut caps = D3dkmtAdapterPerfDataCaps::default();
+        let _ = session.query_info(h_adapter, KMTQAITYPE_ADAPTERPERFDATA_CAPS, &mut caps);
+        let name = session.query_adapter_name(h_adapter);
+
+        if let Some(temp_c) = parse_d3dkmt_temp_c(perf.temperature) {
+            temps.push(crate::win_sensors::WinTempReading {
+                chip: name.clone(),
+                label: "GPU".to_string(),
+                category: crate::win_sensors::WinTempCategory::Gpu,
+                temp_c,
+                high_c: parse_d3dkmt_temp_c(caps.temperature_warning),
+                crit_c: parse_d3dkmt_temp_c(caps.temperature_max),
+            });
+        }
+        if let Some(rpm) = parse_d3dkmt_fan_rpm(perf.fan_rpm, caps.max_fan_rpm) {
+            fans.push(crate::win_sensors::WinFanReading {
+                chip: name,
+                label: "GPU Fan".to_string(),
+                rpm,
+                max_rpm: (caps.max_fan_rpm > 0).then_some(caps.max_fan_rpm),
+            });
+        }
+    }
+    (temps, fans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

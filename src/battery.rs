@@ -240,6 +240,71 @@ mod win32 {
     }
 }
 
+/// Classifies a Windows battery state from `BATTERY_STATUS.PowerState` with `ac_line_status` fallback.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn classify_windows_battery_state(
+    power_state: Option<u32>,
+    ac_line_status: u8,
+    percentage: f32,
+) -> BatteryState {
+    const BATTERY_POWER_ON_LINE: u32 = 0x0000_0001;
+    const BATTERY_DISCHARGING: u32 = 0x0000_0002;
+    const BATTERY_CHARGING: u32 = 0x0000_0004;
+
+    if let Some(ps) = power_state.filter(|&v| v != 0) {
+        if (ps & BATTERY_CHARGING) != 0 {
+            return BatteryState::Charging;
+        }
+        if (ps & BATTERY_DISCHARGING) != 0 {
+            return BatteryState::Discharging;
+        }
+        if (ps & BATTERY_POWER_ON_LINE) != 0 {
+            return if percentage >= 100.0 {
+                BatteryState::Full
+            } else {
+                BatteryState::NotCharging
+            };
+        }
+    }
+    match ac_line_status {
+        1 => {
+            if percentage >= 100.0 {
+                BatteryState::Full
+            } else {
+                BatteryState::Charging
+            }
+        }
+        0 => BatteryState::Discharging,
+        _ => BatteryState::Unknown,
+    }
+}
+
+/// Converts Windows `BATTERY_STATUS` voltage (mV), rate (mW), and `BATTERY_INFORMATION.CycleCount`
+/// into live snapshot units `(power_watts, voltage_v, cycle_count)`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_windows_battery_electrical(
+    voltage_mv: Option<u32>,
+    rate_mw: Option<i32>,
+    cycle_count: Option<u32>,
+) -> (Option<f32>, Option<f32>, Option<u32>) {
+    let voltage_v = voltage_mv
+        .filter(|&v| v > 0 && v != u32::MAX)
+        .map(|v| v as f32 / 1000.0);
+    let power_watts = rate_mw
+        .filter(|&r| r != i32::MIN && r != 0)
+        .map(|r| (r as f64).abs() as f32 / 1000.0);
+    let cycle_count = cycle_count.filter(|&c| c > 0);
+    (power_watts, voltage_v, cycle_count)
+}
+
+/// Returns live Windows battery electrical telemetry `(power_watts, voltage_v, cycle_count)`.
+#[cfg(target_os = "windows")]
+pub(crate) fn get_windows_battery_electrical() -> (Option<f32>, Option<f32>, Option<u32>) {
+    win_battery::first_battery()
+        .map(|d| compute_windows_battery_electrical(d.voltage_mv, d.rate_mw, d.cycle_count))
+        .unwrap_or((None, None, None))
+}
+
 /// Probes the primary system battery via Win32 power APIs and battery IOCTLs.
 #[cfg(target_os = "windows")]
 pub fn get_battery_info() -> Option<BatteryInfo> {
@@ -258,17 +323,6 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
     }
 
     let percentage = status.battery_life_percent as f32;
-    let state = match status.ac_line_status {
-        1 => {
-            if percentage >= 100.0 {
-                BatteryState::Full
-            } else {
-                BatteryState::Charging
-            }
-        }
-        0 => BatteryState::Discharging,
-        _ => BatteryState::Unknown,
-    };
 
     let time_remaining = if status.battery_life_time != 0xffffffff {
         Some(std::time::Duration::from_secs(
@@ -281,20 +335,16 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
     let mut info = BatteryInfo {
         percentage,
         health: None,
-        state,
+        state: classify_windows_battery_state(None, status.ac_line_status, percentage),
         time_remaining,
         vendor: None,
         model: None,
     };
 
-    // Health, vendor and model come from the battery device itself. This used to spawn
-    // `powershell -Command "Get-CimInstance Win32_Battery ..."`, which a per-field sweep
-    // measured at ~2531 ms against a ~322 ms process-startup floor - the slowest remaining
-    // field on Windows once `dns` went native in v0.11.2. It also returned *less*: on the
-    // machine this was written against, Win32_Battery reported DesignCapacity,
-    // FullChargeCapacity and Manufacturer as EMPTY, so the whole spawn bought a model name
-    // and nothing else.
+    // Health, vendor, model, and electrical status come from the battery device itself.
     if let Some(device) = win_battery::first_battery() {
+        info.state =
+            classify_windows_battery_state(device.power_state, status.ac_line_status, percentage);
         if let (Some(design), Some(full)) = (device.designed_capacity, device.full_charged_capacity)
         {
             if design > 0 {
@@ -308,7 +358,8 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
     Some(info)
 }
 
-/// Battery details read straight from the device via `IOCTL_BATTERY_QUERY_INFORMATION`.
+/// Battery details read straight from the device via `IOCTL_BATTERY_QUERY_INFORMATION` and
+/// `IOCTL_BATTERY_QUERY_STATUS`.
 ///
 /// Every field is optional because a battery miniport may answer some queries and not
 /// others; a partial answer is reported as such rather than discarded.
@@ -317,6 +368,10 @@ pub fn get_battery_info() -> Option<BatteryInfo> {
 struct WinBattery {
     designed_capacity: Option<u32>,
     full_charged_capacity: Option<u32>,
+    cycle_count: Option<u32>,
+    power_state: Option<u32>,
+    voltage_mv: Option<u32>,
+    rate_mw: Option<i32>,
     manufacturer: Option<String>,
     device_name: Option<String>,
 }
@@ -357,11 +412,33 @@ mod win_battery {
     // CTL_CODE(FILE_DEVICE_BATTERY = 0x29, function, METHOD_BUFFERED, FILE_READ_ACCESS).
     const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
     const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x0029_4044;
+    const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
 
     // BATTERY_QUERY_INFORMATION_LEVEL values.
     const BATTERY_INFORMATION_LEVEL: u32 = 0;
     const BATTERY_DEVICE_NAME: u32 = 4;
     const BATTERY_MANUFACTURE_NAME: u32 = 6;
+
+    /// `BATTERY_WAIT_STATUS` (20 bytes) input for `IOCTL_BATTERY_QUERY_STATUS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BatteryWaitStatus {
+        battery_tag: u32,
+        timeout: u32,
+        power_state: u32,
+        low_capacity: u32,
+        high_capacity: u32,
+    }
+
+    /// `BATTERY_STATUS` (16 bytes) output from `IOCTL_BATTERY_QUERY_STATUS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BatteryStatus {
+        power_state: u32,
+        capacity: u32,
+        voltage: u32,
+        rate: i32,
+    }
 
     /// `BATTERY_QUERY_INFORMATION` - the input every information query takes.
     #[repr(C)]
@@ -507,6 +584,32 @@ mod win_battery {
                 (info.designed_capacity > 0).then_some(info.designed_capacity);
             battery.full_charged_capacity =
                 (info.full_charged_capacity > 0).then_some(info.full_charged_capacity);
+            battery.cycle_count = (info.cycle_count > 0).then_some(info.cycle_count);
+        }
+
+        let wait_status = BatteryWaitStatus {
+            battery_tag: tag,
+            ..BatteryWaitStatus::default()
+        };
+        let mut live_status = BatteryStatus::default();
+        // SAFETY: `wait_status` is a fully initialized 20-byte input and `live_status` is a
+        // writable 16-byte output buffer matching `IOCTL_BATTERY_QUERY_STATUS`.
+        let ok_status = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_BATTERY_QUERY_STATUS,
+                &wait_status as *const _ as *const c_void,
+                size_of::<BatteryWaitStatus>() as u32,
+                &mut live_status as *mut _ as *mut c_void,
+                size_of::<BatteryStatus>() as u32,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok_status != 0 && returned as usize >= size_of::<BatteryStatus>() {
+            battery.power_state = Some(live_status.power_state);
+            battery.voltage_mv = Some(live_status.voltage);
+            battery.rate_mw = Some(live_status.rate);
         }
         Some(battery)
     }
@@ -559,6 +662,11 @@ mod win_battery {
                 offset_of!(super::BatteryInformation, full_charged_capacity),
                 16
             );
+            assert_eq!(offset_of!(super::BatteryInformation, cycle_count), 32);
+            assert_eq!(size_of::<super::BatteryWaitStatus>(), 20);
+            assert_eq!(size_of::<super::BatteryStatus>(), 16);
+            assert_eq!(offset_of!(super::BatteryStatus, voltage), 8);
+            assert_eq!(offset_of!(super::BatteryStatus, rate), 12);
         }
     }
 }
@@ -582,7 +690,10 @@ fn read_file_to_num<T: std::str::FromStr, P: AsRef<Path>>(path: P) -> Option<T> 
 
 #[cfg(test)]
 mod tests {
-    use super::{mac_battery_state, parse_linux_battery_status, BatteryState};
+    use super::{
+        classify_windows_battery_state, compute_windows_battery_electrical, mac_battery_state,
+        parse_linux_battery_status, BatteryState,
+    };
 
     #[test]
     fn parse_linux_battery_status_maps_all_sysfs_states() {
@@ -642,5 +753,51 @@ mod tests {
             BatteryState::Full
         );
         assert_eq!(mac_battery_state(true, true, None), BatteryState::Full);
+    }
+
+    #[test]
+    fn windows_battery_state_and_electrical_conversion() {
+        // Real laptop plugged in and held at 81% charge: PowerState = 0x1 (POWER_ON_LINE).
+        assert_eq!(
+            classify_windows_battery_state(Some(0x1), 1, 81.0),
+            BatteryState::NotCharging
+        );
+        assert_eq!(
+            classify_windows_battery_state(Some(0x1), 1, 100.0),
+            BatteryState::Full
+        );
+        assert_eq!(
+            classify_windows_battery_state(Some(0x5), 1, 60.0),
+            BatteryState::Charging
+        );
+        assert_eq!(
+            classify_windows_battery_state(Some(0x2), 0, 50.0),
+            BatteryState::Discharging
+        );
+        assert_eq!(
+            classify_windows_battery_state(None, 1, 81.0),
+            BatteryState::Charging
+        );
+        assert_eq!(
+            classify_windows_battery_state(None, 0, 50.0),
+            BatteryState::Discharging
+        );
+        assert_eq!(
+            classify_windows_battery_state(None, 255, 50.0),
+            BatteryState::Unknown
+        );
+
+        assert_eq!(
+            compute_windows_battery_electrical(Some(16_688), Some(0), Some(217)),
+            (None, Some(16.688), Some(217))
+        );
+        assert_eq!(
+            compute_windows_battery_electrical(Some(11_400), Some(-12_500), Some(42)),
+            (Some(12.5), Some(11.4), Some(42))
+        );
+        assert_eq!(
+            compute_windows_battery_electrical(Some(u32::MAX), Some(i32::MIN), Some(0)),
+            (None, None, None)
+        );
     }
 }

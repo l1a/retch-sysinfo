@@ -109,6 +109,7 @@ pub struct SensorsSnapshot {
 }
 
 /// Classifies a hardware sensor into a [`SensorCategory`] from its chip and label strings.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn classify_sensor(chip: &str, label: &str) -> SensorCategory {
     let chip_l = chip.to_ascii_lowercase();
     let label_l = label.to_ascii_lowercase();
@@ -387,7 +388,7 @@ fn read_trimmed(path: &std::path::Path) -> Option<String> {
 /// `sysinfo::Component::max()` tracks the highest temperature observed in the current
 /// process session rather than a hardware high warning threshold, so `high_c` is left
 /// `None` instead of misreporting session peaks as thermal limits.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "windows")), test))]
 pub(crate) fn temp_reading_from_sysinfo_component(
     label: &str,
     temp_c: Option<f32>,
@@ -409,11 +410,16 @@ pub(crate) fn temp_reading_from_sysinfo_component(
     })
 }
 
-/// Stateful sensors collector tracking RAPL energy baselines on Linux and `sysinfo::Components` elsewhere.
+/// Stateful sensors collector tracking RAPL baselines on Linux, native Win32/PerfLib/EMI/D3DKMT
+/// probes on Windows, and `sysinfo::Components` (+ `AppleSMC` on macOS) elsewhere.
 pub(crate) struct SensorsCollector {
     #[cfg(target_os = "linux")]
     prev_rapl: std::collections::HashMap<std::path::PathBuf, (u64, std::time::Instant)>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    perf_thermal: Option<crate::win_sensors::WinPerfThermalQuery>,
+    #[cfg(target_os = "windows")]
+    emi: Option<crate::win_sensors::WinEmiSampler>,
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     components: Option<sysinfo::Components>,
     #[cfg(target_os = "macos")]
     smc: Option<crate::macos_ffi::MacSmcConnection>,
@@ -424,7 +430,11 @@ impl SensorsCollector {
         Self {
             #[cfg(target_os = "linux")]
             prev_rapl: std::collections::HashMap::new(),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            perf_thermal: crate::win_sensors::WinPerfThermalQuery::open(),
+            #[cfg(target_os = "windows")]
+            emi: crate::win_sensors::WinEmiSampler::open(),
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             components: sysinfo::Components::new_with_refreshed_list().ok(),
             #[cfg(target_os = "macos")]
             smc: crate::macos_ffi::MacSmcConnection::open(),
@@ -444,7 +454,83 @@ impl SensorsCollector {
                 power,
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            let mut raw_temps = self
+                .perf_thermal
+                .as_ref()
+                .map(|q| q.sample())
+                .unwrap_or_default();
+            let (gpu_temps, gpu_fans) = crate::win_d3dkmt::sample_gpu_sensors();
+            raw_temps.extend(gpu_temps);
+            raw_temps.extend(crate::win_sensors::read_windows_storage_temperatures());
+
+            let mut temperatures: Vec<TempReading> = raw_temps
+                .into_iter()
+                .map(|t| TempReading {
+                    chip: t.chip,
+                    label: t.label,
+                    category: match t.category {
+                        crate::win_sensors::WinTempCategory::Gpu => SensorCategory::Gpu,
+                        crate::win_sensors::WinTempCategory::Storage => SensorCategory::Storage,
+                        crate::win_sensors::WinTempCategory::Motherboard => {
+                            SensorCategory::Motherboard
+                        }
+                    },
+                    temp_c: t.temp_c,
+                    high_c: t.high_c,
+                    crit_c: t.crit_c,
+                })
+                .collect();
+            temperatures.sort_by(|a, b| {
+                a.category
+                    .cmp(&b.category)
+                    .then_with(|| a.chip.cmp(&b.chip))
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+
+            let mut fans: Vec<FanReading> = gpu_fans
+                .into_iter()
+                .map(|f| FanReading {
+                    chip: f.chip,
+                    label: f.label,
+                    rpm: f.rpm,
+                    max_rpm: f.max_rpm,
+                })
+                .collect();
+            fans.sort_by(|a, b| a.chip.cmp(&b.chip).then_with(|| a.label.cmp(&b.label)));
+
+            let mut power: Vec<PowerReading> = self
+                .emi
+                .as_mut()
+                .map(|e| e.sample())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| PowerReading {
+                    source: p.source,
+                    label: p.label,
+                    watts: p.watts,
+                })
+                .collect();
+            if let Some(w) = crate::battery::get_windows_battery_electrical()
+                .0
+                .filter(|&w| w.is_finite() && w > 0.0)
+            {
+                power.push(PowerReading {
+                    source: "battery".to_string(),
+                    label: "power1".to_string(),
+                    watts: f64::from(w),
+                });
+            }
+            power.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.label.cmp(&b.label)));
+
+            SensorsSnapshot {
+                temperatures,
+                fans,
+                power,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let mut temperatures = Vec::new();
             if let Some(ref mut comps) = self.components {
@@ -562,7 +648,9 @@ pub(crate) fn sample_battery_live() -> Option<BatteryLiveSnapshot> {
     let (power_watts, voltage_v, cycle_count) = crate::macos_ffi::get_battery_raw()
         .map(|r| compute_macos_battery_electrical(r.voltage_mv, r.amperage_ma, r.cycle_count))
         .unwrap_or((None, None, None));
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    let (power_watts, voltage_v, cycle_count) = crate::battery::get_windows_battery_electrical();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let (power_watts, voltage_v, cycle_count) = (None, None, None);
 
     Some(BatteryLiveSnapshot {

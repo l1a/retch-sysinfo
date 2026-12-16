@@ -60,6 +60,8 @@ pub(crate) mod win_d3dkmt;
 pub(crate) mod win_iftable;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_reg;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_sensors;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_setupapi;
 #[cfg(target_os = "windows")]
