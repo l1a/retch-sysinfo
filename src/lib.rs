@@ -55,6 +55,8 @@ pub(crate) mod zfs;
 // exercised by the Linux and macOS CI legs too — it is the load-bearing half, and it needs
 // no Windows API to test.
 #[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_d3dkmt;
+#[cfg(any(target_os = "windows", test))]
 pub(crate) mod win_iftable;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_reg;

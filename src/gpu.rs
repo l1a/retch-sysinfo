@@ -544,7 +544,12 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
 
     #[cfg(target_os = "windows")]
     {
-        // Read GPU info from the display adapter device class in the registry.
+        let d3d_gpus = crate::win_d3dkmt::detect_static_gpus();
+        if !d3d_gpus.is_empty() {
+            return d3d_gpus;
+        }
+
+        // Fallback: read GPU info from the display adapter device class in the registry.
         // HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\<NNNN>
         // Each numbered subkey represents one adapter.
         use crate::win_reg;
@@ -563,20 +568,17 @@ pub fn detect_gpus() -> Vec<GpuInfo> {
             if name.is_empty() {
                 continue;
             }
-            // VRAM is stored as REG_BINARY (little-endian u64) in HardwareInformation.MemorySize
-            let vram_bytes = win_reg::get_reg_binary(
+            let vram_bytes = win_reg::get_reg_u64_any(
                 win_reg::HKEY_LOCAL_MACHINE,
                 &subkey,
-                "HardwareInformation.MemorySize",
+                "HardwareInformation.qwMemorySize",
             )
-            .and_then(|b| {
-                if b.len() >= 8 {
-                    Some(u64::from_le_bytes(b[..8].try_into().ok()?))
-                } else if b.len() >= 4 {
-                    Some(u32::from_le_bytes(b[..4].try_into().ok()?) as u64)
-                } else {
-                    None
-                }
+            .or_else(|| {
+                win_reg::get_reg_u64_any(
+                    win_reg::HKEY_LOCAL_MACHINE,
+                    &subkey,
+                    "HardwareInformation.MemorySize",
+                )
             })
             .filter(|&v| v > 0);
             gpus.push(GpuInfo {

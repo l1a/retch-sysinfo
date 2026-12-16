@@ -5,8 +5,9 @@
 //!
 //! Reads Linux `/sys/class/accel/accel*` sysfs + udev metadata (`amdxdna`, `intel_vpu`/`ivpu`,
 //! `qaic`, `habanalabs`, and Device Tree accelerators), macOS IOKit Apple Neural Engine
-//! (`H11ANEIn` / `IODeviceTree:/arm-io/ane`), and Windows `ComputeAccelerator` devices via
-//! SetupAPI without spawning external subprocesses.
+//! (`H11ANEIn` / `IODeviceTree:/arm-io/ane`), and Windows MCDM (`ComputeOnly`) NPUs via WDDM
+//! `D3DKMT` (`gdi32.dll`) with SetupAPI `ComputeAccelerator` fallback, without spawning
+//! external subprocesses.
 
 #[cfg(any(target_os = "windows", test))]
 use std::collections::HashSet;
@@ -285,6 +286,10 @@ pub fn detect_npus() -> Vec<String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let d3d = crate::win_d3dkmt::detect_static_npus();
+        if !d3d.is_empty() {
+            return d3d;
+        }
         filter_windows_npu_names(crate::win_setupapi::present_device_names(
             &crate::win_setupapi::GUID_DEVCLASS_COMPUTEACCELERATOR,
         ))

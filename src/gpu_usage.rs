@@ -8,8 +8,8 @@
 //! `power/runtime_status != "suspended"` NVIDIA device, and querying only active PCI slots via
 //! `nvmlDeviceGetHandleByPciBusId_v2` with sysfs fallback so idle D3cold hybrid dGPUs stay
 //! untouched), macOS IOKit `IOAccelerator` `PerformanceStatistics`, and Windows dynamic
-//! `nvml.dll` when an NVIDIA driver is installed (non-NVIDIA Windows GPUs omit `gpu-usage`
-//! cleanly rather than misreporting per-process DXGI allocations).
+//! `nvml.dll` when an NVIDIA driver is installed, and Windows native WDDM `D3DKMT` (`gdi32.dll`)
+//! with optional `nvml.dll` enrichment for NVIDIA GPUs.
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[allow(dead_code)]
@@ -28,6 +28,20 @@ pub(crate) struct NvmlMemory {
     pub total: u64,
     pub free: u64,
     pub used: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NvmlPciInfo {
+    pub bus_id_legacy: [std::ffi::c_char; 16],
+    pub domain: u32,
+    pub bus: u32,
+    pub device: u32,
+    pub pci_device_id: u32,
+    pub pci_sub_system_id: u32,
+    pub bus_id: [std::ffi::c_char; 32],
 }
 
 /// Raw live utilization and memory counters for one GPU.
@@ -237,6 +251,9 @@ pub(crate) mod nvml {
     pub(crate) type FnGetCount = unsafe extern "C" fn(*mut c_uint) -> c_int;
     #[cfg(target_os = "windows")]
     pub(crate) type FnGetHandleByIndex = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
+    #[cfg(target_os = "windows")]
+    pub(crate) type FnGetPciInfo =
+        unsafe extern "C" fn(*mut c_void, *mut super::NvmlPciInfo) -> c_int;
     #[cfg(target_os = "linux")]
     pub(crate) type FnGetHandleByPciBusId =
         unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
@@ -287,6 +304,17 @@ pub(crate) mod nvml {
             get_mem,
             get_name,
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn query_pci_bus_dev(
+        get_pci_info: Option<FnGetPciInfo>,
+        dev: *mut c_void,
+    ) -> Option<(u32, u32)> {
+        let f = get_pci_info?;
+        let mut info = super::NvmlPciInfo::default();
+        // SAFETY: `dev` is a valid NVML device handle and `info` matches `nvmlPciInfo_t`.
+        (unsafe { f(dev, &mut info) } == 0).then_some((info.bus, info.device))
     }
 
     pub(crate) fn query_handle(session: &NvmlSession, dev: *mut c_void) -> Option<GpuUsageEntry> {
@@ -467,14 +495,105 @@ mod linux_gpu_usage {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn match_nvml_target_idx(
+    targets: &[(u32, Option<(u32, u32)>)],
+    matched: &[bool],
+    pci_bus_dev: Option<(u32, u32)>,
+) -> Option<usize> {
+    const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+    if let Some(pci) = pci_bus_dev {
+        if let Some(idx) = targets
+            .iter()
+            .enumerate()
+            .position(|(i, &(v, p))| !matched[i] && v == PCI_VENDOR_NVIDIA && p == Some(pci))
+        {
+            return Some(idx);
+        }
+    }
+    targets
+        .iter()
+        .enumerate()
+        .position(|(i, &(v, _))| !matched[i] && v == PCI_VENDOR_NVIDIA)
+}
+
 #[cfg(target_os = "windows")]
 mod windows_gpu_usage {
-    use super::format_gpu_usage_entries;
-    use super::nvml::{self, FnGetCount, FnGetHandleByIndex};
+    use super::nvml::{self, FnGetCount, FnGetHandleByIndex, FnGetPciInfo};
+    use super::{format_gpu_usage_entries, match_nvml_target_idx};
     use crate::gpu_api::dl;
     use std::ffi::{c_uint, c_void};
 
+    fn enrich_with_nvml(d3d: &mut [crate::win_d3dkmt::OneShotD3dGpuUsage]) {
+        let Some(session) = nvml::open_session(c"nvml.dll") else {
+            return;
+        };
+        let (Some(p_count), Some(p_handle)) = (
+            dl::sym(session.lib.0, c"nvmlDeviceGetCount_v2"),
+            dl::sym(session.lib.0, c"nvmlDeviceGetHandleByIndex_v2"),
+        ) else {
+            return;
+        };
+        // SAFETY: NVML C ABI signatures resolved from System32 `nvml.dll`.
+        let nvml_count: FnGetCount = unsafe { std::mem::transmute(p_count) };
+        // SAFETY: NVML C ABI signature resolved from System32 `nvml.dll`.
+        let nvml_handle: FnGetHandleByIndex = unsafe { std::mem::transmute(p_handle) };
+        let get_pci_info: Option<FnGetPciInfo> = dl::sym(session.lib.0, c"nvmlDeviceGetPciInfo_v3")
+            .map(|p| {
+                // SAFETY: NVML C ABI signature resolved from System32 `nvml.dll`.
+                unsafe { std::mem::transmute(p) }
+            });
+
+        let mut count: c_uint = 0;
+        // SAFETY: `count` is a valid writable `c_uint` out-parameter.
+        if unsafe { nvml_count(&mut count) } != 0 || count == 0 {
+            return;
+        }
+        let targets: Vec<(u32, Option<(u32, u32)>)> =
+            d3d.iter().map(|d| (d.vendor_id, d.pci_bus_dev)).collect();
+        let mut matched = vec![false; d3d.len()];
+
+        for idx in 0..count.min(16) {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `dev` receives an opaque NVML device handle for `idx`.
+            if unsafe { nvml_handle(idx, &mut dev) } == 0 && !dev.is_null() {
+                let pci = nvml::query_pci_bus_dev(get_pci_info, dev);
+                let Some(target_idx) = match_nvml_target_idx(&targets, &matched, pci) else {
+                    continue;
+                };
+                if let Some(entry) = nvml::query_handle(&session, dev) {
+                    matched[target_idx] = true;
+                    let dst = &mut d3d[target_idx].entry;
+                    if entry.name.is_some() {
+                        dst.name = entry.name;
+                    }
+                    if entry.util_pct.is_some() {
+                        dst.util_pct = entry.util_pct;
+                    }
+                    if entry.vram_used_bytes.is_some() {
+                        dst.vram_used_bytes = entry.vram_used_bytes;
+                    }
+                    if entry.vram_total_bytes.is_some() {
+                        dst.vram_total_bytes = entry.vram_total_bytes;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn detect() -> Vec<String> {
+        let mut d3d = crate::win_d3dkmt::sample_one_shot_gpu_usage();
+        if !d3d.is_empty() {
+            if d3d
+                .iter()
+                .any(|d| d.vendor_id == crate::win_d3dkmt::PCI_VENDOR_NVIDIA)
+            {
+                enrich_with_nvml(&mut d3d);
+            }
+            let entries: Vec<_> = d3d.into_iter().map(|d| d.entry).collect();
+            return format_gpu_usage_entries(&entries);
+        }
+
         let Some(session) = nvml::open_session(c"nvml.dll") else {
             return Vec::new();
         };
@@ -524,6 +643,34 @@ mod tests {
         assert_eq!(offset_of!(NvmlMemory, total), 0);
         assert_eq!(offset_of!(NvmlMemory, free), 8);
         assert_eq!(offset_of!(NvmlMemory, used), 16);
+
+        assert_eq!(size_of::<NvmlPciInfo>(), 68);
+        assert_eq!(offset_of!(NvmlPciInfo, domain), 16);
+        assert_eq!(offset_of!(NvmlPciInfo, bus), 20);
+        assert_eq!(offset_of!(NvmlPciInfo, device), 24);
+        assert_eq!(offset_of!(NvmlPciInfo, bus_id), 36);
+    }
+
+    #[test]
+    fn match_nvml_target_idx_prefers_pci_then_unmatched_nvidia() {
+        let targets = [
+            (0x8086, Some((0, 2))),
+            (0x10DE, Some((1, 0))),
+            (0x10DE, Some((6, 0))),
+        ];
+        let mut matched = [false; 3];
+        // Matches second NVIDIA GPU directly by PCI (bus, device).
+        let idx = match_nvml_target_idx(&targets, &matched, Some((6, 0)));
+        assert_eq!(idx, Some(2));
+        matched[2] = true;
+        // Missing PCI falls back to the remaining unmatched NVIDIA GPU, never Intel.
+        let idx2 = match_nvml_target_idx(&targets, &matched, None);
+        assert_eq!(idx2, Some(1));
+        matched[1] = true;
+        assert_eq!(
+            match_nvml_target_idx(&targets, &matched, Some((1, 0))),
+            None
+        );
     }
 
     #[test]

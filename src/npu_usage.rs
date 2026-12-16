@@ -11,12 +11,14 @@
 //!   exposed, otherwise scans readable `/proc/<pid>/fd/*` entries pointing to `/dev/accel/*` and
 //!   diffs `drm-engine-npu` from `/proc/<pid>/fdinfo/<fd>` for `amdxdna` (kernel 6.14+),
 //!   summing only clients present in both snapshots to avoid spikes on newly opened contexts.
-//! - **Windows / others:** Returns `None` (omitted cleanly rather than paying PDH startup cost
-//!   or guessing unsupported counters).
+//! - **Windows:** Enumerates MCDM (`ComputeOnly`) NPU adapters via WDDM `D3DKMTEnumAdapters3`
+//!   (`gdi32.dll`), reading resident segment memory, node frequency (`NODEPERFDATA`), and
+//!   100-ns `RunningTime` tick deltas without PDH startup cost.
+//! - **Others:** Returns `None` cleanly.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::time::Instant;
 
 /// Raw live utilization, memory, and frequency counters for one NPU.
@@ -331,6 +333,10 @@ pub(crate) struct NpuUsageSample {
     devices: Vec<LinuxNpuSample>,
     #[cfg(target_os = "macos")]
     ane: (String, MacAneTicks),
+    #[cfg(target_os = "windows")]
+    taken_at: Instant,
+    #[cfg(target_os = "windows")]
+    devices: Vec<crate::win_d3dkmt::WindowsNpuSample>,
 }
 
 impl NpuUsageSample {
@@ -349,8 +355,55 @@ impl NpuUsageSample {
                     total_ticks: 1,
                 },
             ),
+            #[cfg(target_os = "windows")]
+            taken_at: Instant::now(),
+            #[cfg(target_os = "windows")]
+            devices: Vec::new(),
         }
     }
+}
+
+/// Computes utilization entries between two Windows WDDM `D3DKMT` NPU snapshots taken
+/// `elapsed_secs` apart (using 100-ns `RunningTime` ticks).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_windows_npu_usage(
+    prev: &[crate::win_d3dkmt::WindowsNpuSample],
+    curr: &[crate::win_d3dkmt::WindowsNpuSample],
+    elapsed_secs: f64,
+) -> Vec<NpuUsageEntry> {
+    let valid_window = elapsed_secs.is_finite() && elapsed_secs > 0.0;
+    let denom = elapsed_secs * crate::win_d3dkmt::RUNNING_TIME_TICKS_PER_SEC;
+    curr.iter()
+        .map(|now| {
+            let util_pct = if !valid_window || now.node_ticks.is_empty() {
+                None
+            } else if let Some(prev_item) = prev.iter().find(|item| item.luid == now.luid) {
+                if prev_item.node_ticks.len() == now.node_ticks.len() {
+                    prev_item
+                        .node_ticks
+                        .iter()
+                        .zip(now.node_ticks.iter())
+                        .map(|(&p, &c)| {
+                            ((c.saturating_sub(p) as f64 / denom) * 100.0).clamp(0.0, 100.0)
+                        })
+                        .reduce(f64::max)
+                        .map(|pct| pct.round() as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            NpuUsageEntry {
+                name: Some(now.name.clone()),
+                device_id: Some(now.device_id.clone()),
+                util_pct,
+                mem_used_bytes: now.mem_used_bytes,
+                freq_mhz: now.freq_mhz,
+                suspended: false,
+            }
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -729,7 +782,13 @@ pub(crate) fn sample_npu_usage() -> Option<NpuUsageSample> {
             ane: ("Apple Neural Engine".to_string(), ticks),
         })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let taken_at = Instant::now();
+        let devices = crate::win_d3dkmt::sample_windows_npus();
+        (!devices.is_empty()).then_some(NpuUsageSample { taken_at, devices })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -764,7 +823,22 @@ pub(crate) fn baseline_entries(sample: &NpuUsageSample) -> Vec<NpuUsageEntry> {
             suspended: false,
         }]
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        sample
+            .devices
+            .iter()
+            .map(|d| NpuUsageEntry {
+                name: Some(d.name.clone()),
+                device_id: Some(d.device_id.clone()),
+                util_pct: None,
+                mem_used_bytes: d.mem_used_bytes,
+                freq_mhz: d.freq_mhz,
+                suspended: false,
+            })
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = sample;
         Vec::new()
@@ -796,7 +870,15 @@ pub(crate) fn compute_npu_usage(
             suspended: false,
         }]
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let elapsed_secs = curr
+            .taken_at
+            .saturating_duration_since(prev.taken_at)
+            .as_secs_f64();
+        compute_windows_npu_usage(&prev.devices, &curr.devices, elapsed_secs)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (prev, curr);
         Vec::new()
@@ -1155,6 +1237,88 @@ drm-engine-npu:\t14003870 ns
                 },
                 false,
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_windows_npu_usage_handles_deltas_rollback_and_empty_nodes() {
+        use crate::win_d3dkmt::{Luid, WindowsNpuSample};
+
+        let luid0 = Luid {
+            low_part: 0x14D29,
+            high_part: 0,
+        };
+        let luid1 = Luid {
+            low_part: 0x14D30,
+            high_part: 0,
+        };
+        let luid2 = Luid {
+            low_part: 0x14D31,
+            high_part: 0,
+        };
+
+        let prev = vec![
+            WindowsNpuSample {
+                luid: luid0,
+                device_id: "npu0".to_string(),
+                name: "AMD Ryzen AI NPU (Phoenix/Hawk Point)".to_string(),
+                mem_used_bytes: Some(16 * 1024 * 1024),
+                freq_mhz: Some(1000),
+                node_ticks: vec![1_000_000, 200_000],
+            },
+            WindowsNpuSample {
+                luid: luid1,
+                device_id: "npu1".to_string(),
+                name: "Rollback NPU".to_string(),
+                mem_used_bytes: None,
+                freq_mhz: None,
+                node_ticks: vec![500_000],
+            },
+        ];
+        let curr = vec![
+            WindowsNpuSample {
+                luid: luid0,
+                device_id: "npu0".to_string(),
+                name: "AMD Ryzen AI NPU (Phoenix/Hawk Point)".to_string(),
+                mem_used_bytes: Some(32 * 1024 * 1024),
+                freq_mhz: Some(1200),
+                // node0: +2_500_000 ticks over 1s = 25%, node1: +4_000_000 ticks = 40% (peak wins)
+                node_ticks: vec![3_500_000, 4_200_000],
+            },
+            WindowsNpuSample {
+                luid: luid1,
+                device_id: "npu1".to_string(),
+                name: "Rollback NPU".to_string(),
+                mem_used_bytes: None,
+                freq_mhz: None,
+                node_ticks: vec![100_000],
+            },
+            WindowsNpuSample {
+                luid: luid2,
+                device_id: "npu2".to_string(),
+                name: "Empty Nodes NPU".to_string(),
+                mem_used_bytes: None,
+                freq_mhz: None,
+                node_ticks: Vec::new(),
+            },
+        ];
+
+        let out = compute_windows_npu_usage(&prev, &curr, 1.0);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].util_pct, Some(40));
+        assert_eq!(out[0].mem_used_bytes, Some(32 * 1024 * 1024));
+        assert_eq!(out[0].freq_mhz, Some(1200));
+        assert_eq!(out[1].util_pct, Some(0));
+        assert_eq!(out[2].util_pct, None);
+
+        // Zero / NaN window yields None utilization safely.
+        assert_eq!(
+            compute_windows_npu_usage(&prev, &curr, 0.0)[0].util_pct,
+            None
+        );
+        assert_eq!(
+            compute_windows_npu_usage(&prev, &curr, f64::NAN)[0].util_pct,
             None
         );
     }

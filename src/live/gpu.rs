@@ -193,7 +193,7 @@ pub(crate) fn read_linux_static_gpu_engines(
 }
 
 /// Derives overall GPU utilization (`0..=100`) as the maximum finite engine percentage.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn derive_gpu_util_from_engines(engines: &[GpuEngineSnapshot]) -> Option<u32> {
     engines
         .iter()
@@ -561,6 +561,36 @@ fn build_nvml_gpu_engines(
     out
 }
 
+/// Overlays richer NVML metrics onto a Windows D3DKMT snapshot for the same NVIDIA GPU.
+#[cfg(any(target_os = "windows", test))]
+fn merge_windows_nvml_into_d3dkmt(d3d: &mut GpuLiveSnapshot, nvml: GpuLiveSnapshot) {
+    if !nvml.name.trim().is_empty() {
+        d3d.name = nvml.name;
+    }
+    d3d.vendor = Some("NVIDIA".to_string());
+    d3d.util_pct = nvml.util_pct.or(d3d.util_pct);
+    d3d.mem_bus_util_pct = nvml.mem_bus_util_pct.or(d3d.mem_bus_util_pct);
+    d3d.vram_used_bytes = nvml.vram_used_bytes.or(d3d.vram_used_bytes);
+    d3d.vram_total_bytes = nvml.vram_total_bytes.or(d3d.vram_total_bytes);
+    d3d.mem_util_pct = compute_vram_util_pct(d3d.vram_used_bytes, d3d.vram_total_bytes);
+    d3d.temp_c = nvml.temp_c.or(d3d.temp_c);
+    d3d.power_watts = nvml.power_watts.or(d3d.power_watts);
+    d3d.clock_mhz = nvml.clock_mhz.or(d3d.clock_mhz);
+    d3d.mem_clock_mhz = nvml.mem_clock_mhz.or(d3d.mem_clock_mhz);
+    d3d.fan_rpm = d3d.fan_rpm.or(nvml.fan_rpm);
+    if d3d.engines.is_empty() {
+        d3d.engines = nvml.engines;
+    } else {
+        for eng in nvml.engines {
+            if !d3d.engines.iter().any(|e| e.kind == eng.kind) {
+                d3d.engines.push(eng);
+            }
+        }
+        d3d.engines
+            .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    }
+}
+
 /// Builds sorted macOS `IOAccelerator` per-engine samples from Renderer and Tiler percentages.
 #[cfg(any(target_os = "macos", test))]
 fn build_macos_gpu_engines(
@@ -679,6 +709,8 @@ struct ExtendedNvml {
     get_count: Option<crate::gpu_usage::nvml::FnGetCount>,
     #[cfg(target_os = "windows")]
     get_by_index: Option<crate::gpu_usage::nvml::FnGetHandleByIndex>,
+    #[cfg(target_os = "windows")]
+    get_pci_info: Option<crate::gpu_usage::nvml::FnGetPciInfo>,
     get_temp: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> std::ffi::c_int>,
     get_power: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> std::ffi::c_int>,
     get_clock:
@@ -728,6 +760,11 @@ impl ExtendedNvml {
             }),
             #[cfg(target_os = "windows")]
             get_by_index: dl::sym(lib, c"nvmlDeviceGetHandleByIndex_v2").map(|p| {
+                // SAFETY: NVML C ABI signature resolved from System32 `nvml.dll`.
+                unsafe { std::mem::transmute(p) }
+            }),
+            #[cfg(target_os = "windows")]
+            get_pci_info: dl::sym(lib, c"nvmlDeviceGetPciInfo_v3").map(|p| {
                 // SAFETY: NVML C ABI signature resolved from System32 `nvml.dll`.
                 unsafe { std::mem::transmute(p) }
             }),
@@ -866,6 +903,10 @@ pub(crate) struct GpuCollector {
     device_cache: HashMap<std::path::PathBuf, (Option<String>, String)>,
     #[cfg(target_os = "linux")]
     prev_fdinfo: HashMap<String, (std::time::Instant, HashMap<String, DrmClientEngines>)>,
+    #[cfg(target_os = "windows")]
+    d3dkmt: Option<crate::win_d3dkmt::D3dkmtGpuSampler>,
+    #[cfg(target_os = "windows")]
+    d3dkmt_attempted: bool,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     nvml: Option<ExtendedNvml>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -881,6 +922,10 @@ impl GpuCollector {
             device_cache: HashMap::new(),
             #[cfg(target_os = "linux")]
             prev_fdinfo: HashMap::new(),
+            #[cfg(target_os = "windows")]
+            d3dkmt: None,
+            #[cfg(target_os = "windows")]
+            d3dkmt_attempted: false,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             nvml: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -907,6 +952,15 @@ impl GpuCollector {
         {
             Vec::new()
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_d3dkmt(&mut self) -> Option<&mut crate::win_d3dkmt::D3dkmtGpuSampler> {
+        if !self.d3dkmt_attempted {
+            self.d3dkmt_attempted = true;
+            self.d3dkmt = crate::win_d3dkmt::D3dkmtGpuSampler::open();
+        }
+        self.d3dkmt.as_mut()
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1067,6 +1121,80 @@ impl GpuCollector {
 
     #[cfg(target_os = "windows")]
     fn sample_windows(&mut self) -> Vec<GpuLiveSnapshot> {
+        let d3d = self.ensure_d3dkmt().map(|s| s.sample()).unwrap_or_default();
+        if !d3d.is_empty() {
+            let has_nvidia = d3d
+                .iter()
+                .any(|d| d.vendor_id == crate::win_d3dkmt::PCI_VENDOR_NVIDIA);
+            let targets: Vec<(u32, Option<(u32, u32)>)> =
+                d3d.iter().map(|d| (d.vendor_id, d.pci_bus_dev)).collect();
+            let mut out: Vec<GpuLiveSnapshot> = d3d
+                .into_iter()
+                .enumerate()
+                .map(|(idx, d)| {
+                    let vendor = crate::win_d3dkmt::classify_d3dkmt_vendor(d.vendor_id)
+                        .or_else(|| infer_gpu_vendor_from_name(&d.name))
+                        .map(str::to_string);
+                    let util_pct = derive_gpu_util_from_engines(&d.engines);
+                    let mem_util_pct = compute_vram_util_pct(d.vram_used_bytes, d.vram_total_bytes);
+                    GpuLiveSnapshot {
+                        name: d.name,
+                        card_id: Some(format!("gpu{idx}")),
+                        vendor,
+                        suspended: false,
+                        util_pct,
+                        mem_util_pct,
+                        mem_bus_util_pct: None,
+                        vram_used_bytes: d.vram_used_bytes,
+                        vram_total_bytes: d.vram_total_bytes,
+                        temp_c: d.temp_c,
+                        // `D3DKMT_ADAPTER_PERFDATA.Power` is % of TDP, not watts.
+                        power_watts: None,
+                        clock_mhz: d.clock_mhz,
+                        mem_clock_mhz: d.mem_clock_mhz,
+                        fan_rpm: d.fan_rpm,
+                        engines: d.engines,
+                    }
+                })
+                .collect();
+
+            if has_nvidia {
+                if let Some(nvml) = self.ensure_nvml(c"nvml.dll") {
+                    if let (Some(get_count), Some(get_by_index)) =
+                        (nvml.get_count, nvml.get_by_index)
+                    {
+                        let mut count: std::ffi::c_uint = 0;
+                        // SAFETY: `count` is a valid writable `c_uint` out-parameter.
+                        if unsafe { get_count(&mut count) } == 0 && count > 0 {
+                            let mut matched = vec![false; out.len()];
+                            for idx in 0..count.min(16) {
+                                let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
+                                // SAFETY: `dev` receives an opaque NVML device handle for `idx`.
+                                if unsafe { get_by_index(idx, &mut dev) } == 0 && !dev.is_null() {
+                                    let pci = crate::gpu_usage::nvml::query_pci_bus_dev(
+                                        nvml.get_pci_info,
+                                        dev,
+                                    );
+                                    let Some(target_idx) = crate::gpu_usage::match_nvml_target_idx(
+                                        &targets, &matched, pci,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let fallback = out[target_idx].name.clone();
+                                    let card_id = out[target_idx].card_id.clone();
+                                    if let Some(snap) = nvml.query_live(dev, card_id, &fallback) {
+                                        matched[target_idx] = true;
+                                        merge_windows_nvml_into_d3dkmt(&mut out[target_idx], snap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
         let Some(nvml) = self.ensure_nvml(c"nvml.dll") else {
             return Vec::new();
         };
@@ -1187,7 +1315,7 @@ fn read_linux_sysfs_gpu(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(crate) fn infer_gpu_vendor_from_name(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     if lower.contains("apple") {
@@ -1198,6 +1326,8 @@ pub(crate) fn infer_gpu_vendor_from_name(name: &str) -> Option<&'static str> {
         Some("NVIDIA")
     } else if lower.contains("intel") {
         Some("Intel")
+    } else if lower.contains("qualcomm") || lower.contains("adreno") {
+        Some("Qualcomm")
     } else {
         None
     }
@@ -1452,7 +1582,87 @@ drm-engine-capacity-video:\t2
             infer_gpu_vendor_from_name("NVIDIA GeForce RTX 4080"),
             Some("NVIDIA")
         );
+        assert_eq!(
+            infer_gpu_vendor_from_name("Qualcomm(R) Adreno(TM) X1-85 GPU"),
+            Some("Qualcomm")
+        );
         assert_eq!(infer_gpu_vendor_from_name("GPU"), None);
+    }
+
+    #[test]
+    fn merge_windows_nvml_into_d3dkmt_preserves_fan_and_extra_engines() {
+        let mut d3d = GpuLiveSnapshot {
+            name: "NVIDIA RTX 4080".to_string(),
+            card_id: Some("gpu1".to_string()),
+            vendor: Some("NVIDIA".to_string()),
+            suspended: false,
+            util_pct: Some(12),
+            mem_util_pct: Some(25),
+            mem_bus_util_pct: None,
+            vram_used_bytes: Some(4 * 1024 * 1024 * 1024),
+            vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            temp_c: Some(50.0),
+            power_watts: None,
+            clock_mhz: Some(1500),
+            mem_clock_mhz: Some(9000),
+            fan_rpm: Some(1400),
+            engines: vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 12.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Compute".to_string(),
+                    kind: GpuEngineKind::Compute,
+                    util_pct: 5.0,
+                },
+            ],
+        };
+        let nvml = GpuLiveSnapshot {
+            name: "NVIDIA GeForce RTX 4080".to_string(),
+            card_id: Some("gpu1".to_string()),
+            vendor: Some("NVIDIA".to_string()),
+            suspended: false,
+            util_pct: Some(20),
+            mem_util_pct: None,
+            mem_bus_util_pct: Some(18),
+            vram_used_bytes: Some(2 * 1024 * 1024 * 1024),
+            vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            temp_c: Some(54.0),
+            power_watts: Some(85.5),
+            clock_mhz: Some(1920),
+            mem_clock_mhz: Some(11200),
+            fan_rpm: None,
+            engines: vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 20.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Decode".to_string(),
+                    kind: GpuEngineKind::VideoDecode,
+                    util_pct: 33.0,
+                },
+            ],
+        };
+        merge_windows_nvml_into_d3dkmt(&mut d3d, nvml);
+        assert_eq!(d3d.name, "NVIDIA GeForce RTX 4080");
+        assert_eq!(d3d.util_pct, Some(20));
+        assert_eq!(d3d.mem_bus_util_pct, Some(18));
+        assert_eq!(d3d.mem_util_pct, Some(13));
+        assert_eq!(d3d.temp_c, Some(54.0));
+        assert_eq!(d3d.power_watts, Some(85.5));
+        assert_eq!(d3d.clock_mhz, Some(1920));
+        assert_eq!(d3d.mem_clock_mhz, Some(11200));
+        assert_eq!(d3d.fan_rpm, Some(1400));
+        assert_eq!(d3d.engines.len(), 3);
+        assert_eq!(d3d.engines[0].name, "GFX");
+        assert_eq!(d3d.engines[0].util_pct, 12.0);
+        assert_eq!(d3d.engines[1].name, "Compute");
+        assert_eq!(d3d.engines[2].name, "Decode");
+        assert_eq!(d3d.engines[2].util_pct, 33.0);
     }
 
     #[test]

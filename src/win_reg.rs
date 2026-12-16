@@ -213,8 +213,8 @@ pub fn get_reg_u32(hkey: HKEY, subkey: &str, value: &str) -> Option<u32> {
     }
 }
 
-/// Read a binary (REG_BINARY) value as raw bytes.
-pub fn get_reg_binary(hkey: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
+/// Read a numeric registry value (`REG_QWORD`, `REG_DWORD`, or little-endian `REG_BINARY`).
+pub fn get_reg_u64_any(hkey: HKEY, subkey: &str, value: &str) -> Option<u64> {
     let subkey_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
     let value_w: Vec<u16> = OsStr::new(value).encode_wide().chain(Some(0)).collect();
     let mut hk: HKEY = ptr::null_mut();
@@ -237,7 +237,7 @@ pub fn get_reg_binary(hkey: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> 
         );
     }
 
-    if size == 0 {
+    if size == 0 || size > 64 {
         unsafe {
             RegCloseKey(hk);
         }
@@ -259,11 +259,19 @@ pub fn get_reg_binary(hkey: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> 
         RegCloseKey(hk);
     }
 
-    if res == 0 && ty == 3 {
+    if res != 0 {
+        return None;
+    }
+    let bytes = &buf[..(size as usize).min(buf.len())];
+    match ty {
+        // REG_QWORD
+        11 if bytes.len() >= 8 => Some(u64::from_le_bytes(bytes[..8].try_into().ok()?)),
+        // REG_DWORD
+        4 if bytes.len() >= 4 => Some(u32::from_le_bytes(bytes[..4].try_into().ok()?) as u64),
         // REG_BINARY
-        Some(buf)
-    } else {
-        None
+        3 if bytes.len() >= 8 => Some(u64::from_le_bytes(bytes[..8].try_into().ok()?)),
+        3 if bytes.len() >= 4 => Some(u32::from_le_bytes(bytes[..4].try_into().ok()?) as u64),
+        _ => None,
     }
 }
 
