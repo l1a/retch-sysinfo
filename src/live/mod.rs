@@ -19,7 +19,7 @@ mod gpu;
 mod io;
 mod memory;
 mod npu;
-mod process;
+pub(crate) mod process;
 mod sensors;
 
 use std::ops::{BitAnd, BitOr};
@@ -32,7 +32,10 @@ pub use gpu::{GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot};
 pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
 pub use npu::NpuLiveSnapshot;
-pub use process::{send_process_signal, ProcessSignal, ProcessSnapshot, ProcessState, SignalError};
+pub use process::{
+    inspect_process, send_process_signal, ProcessDetail, ProcessSignal, ProcessSnapshot,
+    ProcessState, SignalError,
+};
 pub use sensors::{
     BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
 };
@@ -363,6 +366,7 @@ mod tests {
         assert_default::<BatteryLiveSnapshot>();
         assert_default::<GpuEngineKind>();
         assert_default::<GpuEngineSnapshot>();
+        assert_default::<ProcessDetail>();
         assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
         assert_eq!(GpuEngineKind::default(), GpuEngineKind::Other);
     }
@@ -386,6 +390,7 @@ mod tests {
         assert_serialize::<BatteryLiveSnapshot>();
         assert_serialize::<ProcessState>();
         assert_serialize::<ProcessSnapshot>();
+        assert_serialize::<ProcessDetail>();
     }
 
     #[test]

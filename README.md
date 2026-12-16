@@ -104,7 +104,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`, `TempUnit`) |
 | [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting (`GpuInfo`, `detect_gpus`) |
 | [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL, and OpenCL API versions via the platform loaders (`GpuApis`, `detect_gpu_apis`) |
-| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`, `GpuEngineKind`, `GpuEngineSnapshot`, `NpuLiveSnapshot`) |
+| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`, `GpuEngineKind`, `GpuEngineSnapshot`, `NpuLiveSnapshot`, `ProcessDetail`, `inspect_process`) |
 | [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata (`MediaInfo`, `detect_media`, `detect_media_info`) |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, active IP/interface, DNS, domain, and Wi-Fi link status (`NetworkInterface`, `detect_*`) |
 | [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Weather temperature units (`WeatherUnit`) |

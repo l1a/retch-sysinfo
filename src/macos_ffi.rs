@@ -4831,6 +4831,208 @@ pub(crate) fn get_proc_start_id(pid: i32) -> Option<u64> {
     )
 }
 
+/// Raw on-demand per-process detail snapshot collected from macOS `libproc`, `sysctl`, and `proc_pid_rusage`.
+#[cfg(feature = "live")]
+#[derive(Debug, Clone)]
+pub(crate) struct MacProcDetailRaw {
+    pub pid: u32,
+    pub ppid: u32,
+    pub start_id: u64,
+    pub pgid: Option<u32>,
+    pub sid: Option<u32>,
+    pub uid: u32,
+    pub gid: u32,
+    pub e_tdev: u32,
+    pub priority: Option<i32>,
+    pub nice: i32,
+    pub exe: Option<String>,
+    pub cwd: Option<String>,
+    pub root: Option<String>,
+    pub cmdline: Option<String>,
+    pub env_count: Option<u32>,
+    pub cpu_user_ms: Option<u64>,
+    pub cpu_system_ms: Option<u64>,
+    pub mem_peak_rss_bytes: Option<u64>,
+    pub mem_phys_footprint_bytes: Option<u64>,
+    pub minor_faults: Option<u64>,
+    pub major_faults: Option<u64>,
+    pub total_ctxt_switches: Option<u64>,
+    pub io_read_bytes: Option<u64>,
+    pub io_write_bytes: Option<u64>,
+    pub io_wchar_bytes: Option<u64>,
+    pub open_fds: Option<u32>,
+}
+
+#[cfg(feature = "live")]
+fn vnode_path_to_string(vnode: &libc::vnode_info_path) -> Option<String> {
+    let byte_len = std::mem::size_of_val(&vnode.vip_path);
+    // SAFETY: `vip_path` is a contiguous `[[c_char; 32]; 32]` byte array of `byte_len` bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(vnode.vip_path.as_ptr().cast::<u8>(), byte_len) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+#[cfg(feature = "live")]
+fn get_proc_vnode_paths(pid: i32) -> (Option<String>, Option<String>) {
+    // SAFETY: `proc_vnodepathinfo` is a plain C struct; zero-initializing it is valid.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` points to writable storage of `expected` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast::<c_void>(),
+            expected,
+        )
+    };
+    if ret != expected {
+        return (None, None);
+    }
+    (
+        vnode_path_to_string(&info.pvi_cdir),
+        vnode_path_to_string(&info.pvi_rdir),
+    )
+}
+
+#[cfg(feature = "live")]
+fn get_proc_open_fd_count(pid: i32) -> Option<u32> {
+    // SAFETY: Passing a null buffer and size 0 asks `proc_pidinfo` for required buffer bytes.
+    let ret = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+    if ret <= 0 {
+        return None;
+    }
+    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    if entry_size == 0 {
+        return None;
+    }
+    Some((ret as usize / entry_size) as u32)
+}
+
+#[cfg(feature = "live")]
+fn get_proc_cmdline_and_env_count(pid: i32) -> (Option<String>, Option<u32>) {
+    const MAX_PROCARGS_BYTES: usize = 256 * 1024;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut len: usize = 0;
+    // SAFETY: Null `oldp` queries the required buffer size for `KERN_PROCARGS2`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            ptr::null_mut(),
+            &raw mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < 4 {
+        return (None, None);
+    }
+    let alloc = len.min(MAX_PROCARGS_BYTES);
+    let mut buf = vec![0u8; alloc];
+    let mut out_len = alloc;
+    // SAFETY: `buf` holds `out_len` writable bytes for `sysctl`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut out_len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || out_len < 4 {
+        return (None, None);
+    }
+    buf.truncate(out_len.min(buf.len()));
+    crate::live::process::parse_macos_kern_procargs2(&buf)
+}
+
+/// Inspects detailed live attributes for a single macOS process, guarding against PID reuse.
+#[cfg(feature = "live")]
+pub(crate) fn inspect_proc_macos(
+    pid: i32,
+    expected_start_id: Option<u64>,
+) -> Option<MacProcDetailRaw> {
+    if pid <= 0 {
+        return None;
+    }
+    let info = get_proc_taskallinfo(pid)?;
+    let start_id = info
+        .pbsd
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbsd.pbi_start_tvusec);
+    if let Some(expected) = expected_start_id {
+        if start_id != expected {
+            return None;
+        }
+    }
+    let (numer, denom) = mach_timebase();
+    let ticks_to_ms = |ticks: u64| -> u64 {
+        ((u128::from(ticks) * u128::from(numer)) / (u128::from(denom.max(1)) * 1_000_000)) as u64
+    };
+    let exe = get_proc_pidpath(pid);
+    let (cwd, root) = get_proc_vnode_paths(pid);
+    let (cmdline, env_count) = get_proc_cmdline_and_env_count(pid);
+    let open_fds = get_proc_open_fd_count(pid);
+    // SAFETY: `getsid` accepts a plain integer PID and returns -1 on failure.
+    let sid_raw = unsafe { libc::getsid(pid) };
+    let sid = (sid_raw >= 0).then_some(sid_raw as u32);
+    let pgid = (info.pbsd.pbi_pgid > 0).then_some(info.pbsd.pbi_pgid);
+
+    // SAFETY: `rusage_info_v4` is a plain C struct; zero-initializing it is valid.
+    let mut rusage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `rusage` points to valid writable storage for `RUSAGE_INFO_V4`.
+    let rusage_ok = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut rusage).cast::<libc::rusage_info_t>(),
+        )
+    } == 0;
+
+    // Re-verify start identity after reading auxiliary fields to prevent mixed PID-reuse data.
+    if get_proc_start_id(pid) != Some(start_id) {
+        return None;
+    }
+
+    Some(MacProcDetailRaw {
+        pid: pid as u32,
+        ppid: info.pbsd.pbi_ppid,
+        start_id,
+        pgid,
+        sid,
+        uid: info.pbsd.pbi_uid,
+        gid: info.pbsd.pbi_gid,
+        e_tdev: info.pbsd.e_tdev,
+        priority: Some(info.ptinfo.pti_priority),
+        nice: info.pbsd.pbi_nice,
+        exe,
+        cwd,
+        root,
+        cmdline,
+        env_count,
+        cpu_user_ms: Some(ticks_to_ms(info.ptinfo.pti_total_user)),
+        cpu_system_ms: Some(ticks_to_ms(info.ptinfo.pti_total_system)),
+        mem_peak_rss_bytes: rusage_ok.then_some(rusage.ri_lifetime_max_phys_footprint),
+        mem_phys_footprint_bytes: rusage_ok.then_some(rusage.ri_phys_footprint),
+        minor_faults: Some(info.ptinfo.pti_faults.max(0) as u64),
+        major_faults: Some(info.ptinfo.pti_pageins.max(0) as u64),
+        total_ctxt_switches: Some(info.ptinfo.pti_csw.max(0) as u64),
+        io_read_bytes: rusage_ok.then_some(rusage.ri_diskio_bytesread),
+        io_write_bytes: rusage_ok.then_some(rusage.ri_diskio_byteswritten),
+        io_wchar_bytes: rusage_ok.then_some(rusage.ri_logical_writes),
+        open_fds,
+    })
+}
+
 /// Returns total physical RAM in bytes on macOS via `sysctl hw.memsize`.
 #[cfg(feature = "live")]
 pub(crate) fn total_mem_bytes() -> u64 {

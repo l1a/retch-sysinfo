@@ -71,6 +71,134 @@ pub struct ProcessSnapshot {
     pub start_id: u64,
 }
 
+/// Detailed on-demand per-process snapshot returned by [`inspect_process`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProcessDetail {
+    /// Process identifier (`PID`).
+    pub pid: u32,
+    /// Parent process identifier (`PPID`).
+    pub ppid: u32,
+    /// OS-specific start-time identity matching [`ProcessSnapshot::start_id`].
+    pub start_id: u64,
+    /// Process group ID (`PGID`), when available.
+    pub pgid: Option<u32>,
+    /// Session ID (`SID`), when available.
+    pub sid: Option<u32>,
+    /// Numeric owner user ID (`UID`), when available.
+    pub uid: Option<u32>,
+    /// Numeric primary group ID (`GID`), when available.
+    pub gid: Option<u32>,
+    /// Resolved primary group name (or numeric GID fallback), when available.
+    pub group: Option<String>,
+    /// Resolved executable binary path, when readable.
+    pub exe: Option<String>,
+    /// Whether the underlying executable was unlinked or replaced on disk (Linux ` (deleted)`).
+    pub exe_deleted: bool,
+    /// Current working directory (`CWD`), when readable.
+    pub cwd: Option<String>,
+    /// Process root directory (`chroot`/mount root), when readable.
+    pub root: Option<String>,
+    /// Full live command line (including full `KERN_PROCARGS2` arguments on macOS), when readable.
+    pub cmdline: Option<String>,
+    /// Controlling terminal name (for example `pts/5`, `tty1`, `ttys000`), when attached.
+    pub tty: Option<String>,
+    /// Kernel scheduling priority value, when reported.
+    pub priority: Option<i32>,
+    /// Scheduling nice value on Unix platforms, when reported.
+    pub nice: Option<i32>,
+    /// Last CPU logical core index on which the process ran (Linux `/proc/<pid>/stat` `processor`).
+    pub cpu_core: Option<u32>,
+    /// Allowed CPU core affinity list (Linux `Cpus_allowed_list`, for example `"0-15"`).
+    pub cpu_affinity: Option<String>,
+    /// Cumulative user-mode CPU time in milliseconds.
+    pub cpu_user_ms: Option<u64>,
+    /// Cumulative kernel/system-mode CPU time in milliseconds.
+    pub cpu_system_ms: Option<u64>,
+    /// Peak resident memory (`VmHWM` on Linux, `ri_lifetime_max_phys_footprint` on macOS, `PeakWorkingSetSize` on Windows), in bytes.
+    pub mem_peak_rss_bytes: Option<u64>,
+    /// Anonymous resident memory (`RssAnon` on Linux), in bytes.
+    pub mem_anon_bytes: Option<u64>,
+    /// File-backed resident memory (`RssFile` on Linux), in bytes.
+    pub mem_file_bytes: Option<u64>,
+    /// Shared resident memory (`RssShmem` on Linux), in bytes.
+    pub mem_shared_bytes: Option<u64>,
+    /// Physical memory footprint (`ri_phys_footprint` on macOS), in bytes.
+    pub mem_phys_footprint_bytes: Option<u64>,
+    /// Swapped-out or pagefile memory (`VmSwap` on Linux, `PagefileUsage` on Windows), in bytes.
+    pub mem_swap_bytes: Option<u64>,
+    /// Minor (soft) page fault count (or total page faults on Windows).
+    pub minor_faults: Option<u64>,
+    /// Major (hard / pagein) page fault count.
+    pub major_faults: Option<u64>,
+    /// Voluntary context switches (Linux).
+    pub voluntary_ctxt_switches: Option<u64>,
+    /// Involuntary/preempted context switches (Linux).
+    pub nonvoluntary_ctxt_switches: Option<u64>,
+    /// Total context switches (`voluntary + nonvoluntary` on Linux; `pti_csw` on macOS).
+    pub total_ctxt_switches: Option<u64>,
+    /// Cumulative physical storage bytes read.
+    pub io_read_bytes: Option<u64>,
+    /// Cumulative physical storage bytes written.
+    pub io_write_bytes: Option<u64>,
+    /// Cumulative logical bytes passed to read syscalls (Linux `rchar`).
+    pub io_rchar_bytes: Option<u64>,
+    /// Cumulative logical bytes passed to write syscalls (Linux `wchar`, macOS `ri_logical_writes`).
+    pub io_wchar_bytes: Option<u64>,
+    /// Cumulative read I/O operation or syscall count.
+    pub io_read_syscalls: Option<u64>,
+    /// Cumulative write I/O operation or syscall count.
+    pub io_write_syscalls: Option<u64>,
+    /// Current open file descriptor (Unix) or handle (Windows) count.
+    pub open_fds: Option<u32>,
+    /// Soft open-file-descriptor limit (`RLIMIT_NOFILE`), omitted if unlimited.
+    pub fd_soft_limit: Option<u64>,
+    /// Hard open-file-descriptor limit (`RLIMIT_NOFILE`), omitted if unlimited.
+    pub fd_hard_limit: Option<u64>,
+    /// Linux OOM killer score (`0..=1000`).
+    pub oom_score: Option<i32>,
+    /// Linux OOM killer score adjustment (`-1000..=1000`).
+    pub oom_score_adj: Option<i32>,
+    /// Linux cgroup path (v2 preferred, v1 fallback).
+    pub cgroup: Option<String>,
+    /// Kernel wait channel symbol when sleeping (Linux `/proc/<pid>/wchan`, omitted when `"0"` or empty).
+    pub wchan: Option<String>,
+    /// Linux seccomp filter mode (`"disabled"`, `"strict"`, or `"filter"`).
+    pub seccomp: Option<String>,
+    /// Tracing debugger PID when non-zero (Linux `TracerPid`).
+    pub tracer_pid: Option<u32>,
+    /// Count of environment variables exposed by the process (values are never exposed).
+    pub env_count: Option<u32>,
+}
+
+/// Inspects detailed on-demand metadata for a single running process.
+///
+/// When `expected_start_id` is `Some`, returns `None` if the target PID no longer matches
+/// that start-time identity (guarding against PID reuse before and after collection).
+/// Environment variable values are never read or returned — only [`ProcessDetail::env_count`].
+pub fn inspect_process(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inspect_process_linux(pid, expected_start_id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        inspect_process_macos(pid, expected_start_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        inspect_process_windows(pid, expected_start_id)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pid, expected_start_id);
+        None
+    }
+}
+
 /// Signals supported by [`send_process_signal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -305,6 +433,32 @@ mod win_proc {
         high: u32,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct ProcessMemoryCounters {
+        cb: u32,
+        pub(super) page_fault_count: u32,
+        pub(super) peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pub(super) pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        pub(super) read_transfer_count: u64,
+        pub(super) write_transfer_count: u64,
+        pub(super) other_transfer_count: u64,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
@@ -314,6 +468,13 @@ mod win_proc {
             exit: *mut FileTime,
             kernel: *mut FileTime,
             user: *mut FileTime,
+        ) -> i32;
+        fn GetProcessHandleCount(process: *mut c_void, handle_count: *mut u32) -> i32;
+        fn GetProcessIoCounters(process: *mut c_void, io_counters: *mut IoCounters) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
         ) -> i32;
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
@@ -362,6 +523,114 @@ mod win_proc {
             ERROR_INVALID_PARAMETER => SignalError::NotFound,
             other => SignalError::OsError(other as i32),
         }
+    }
+
+    pub(super) fn inspect(
+        pid: u32,
+        expected_start_id: Option<u64>,
+    ) -> Option<super::ProcessDetail> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: Querying process metadata requires only `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let filetime_to_u64 = |ft: &FileTime| (u64::from(ft.high) << 32) | u64::from(ft.low);
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: All four `FileTime` pointers refer to valid writable stack storage.
+        let times_ok =
+            unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if times_ok == 0 {
+            return None;
+        }
+        let start_id = filetime_to_u64(&creation);
+        if let Some(expected) = expected_start_id {
+            if start_id != expected {
+                return None;
+            }
+        }
+        let cpu_user_ms = Some(filetime_to_u64(&user) / 10_000);
+        let cpu_system_ms = Some(filetime_to_u64(&kernel) / 10_000);
+
+        let mut handle_count: u32 = 0;
+        // SAFETY: `handle.0` is a valid process handle and `handle_count` is writable.
+        let open_fds = (unsafe { GetProcessHandleCount(handle.0, &mut handle_count) } != 0)
+            .then_some(handle_count);
+
+        let mut mem = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        let mem_size = mem.cb;
+        // SAFETY: `mem` is initialized with `cb = size_of::<ProcessMemoryCounters>()`.
+        let mem_ok = unsafe { K32GetProcessMemoryInfo(handle.0, &mut mem, mem_size) } != 0;
+
+        let mut io = IoCounters::default();
+        // SAFETY: `io` points to valid writable `IoCounters` storage.
+        let io_ok = unsafe { GetProcessIoCounters(handle.0, &mut io) } != 0;
+
+        let mut detail = super::ProcessDetail {
+            pid,
+            start_id,
+            cpu_user_ms,
+            cpu_system_ms,
+            mem_peak_rss_bytes: mem_ok.then_some(mem.peak_working_set_size as u64),
+            mem_swap_bytes: mem_ok.then_some(mem.pagefile_usage as u64),
+            minor_faults: mem_ok.then_some(u64::from(mem.page_fault_count)),
+            io_read_bytes: io_ok.then_some(io.read_transfer_count),
+            io_write_bytes: io_ok.then_some(io.write_transfer_count),
+            io_read_syscalls: io_ok.then_some(io.read_operation_count),
+            io_write_syscalls: io_ok.then_some(io.write_operation_count),
+            open_fds,
+            ..Default::default()
+        };
+
+        if let Ok(mut sys) = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()) {
+            let target = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[target]),
+                true,
+                sysinfo::ProcessRefreshKind::nothing()
+                    .with_exe(sysinfo::UpdateKind::Always)
+                    .with_cwd(sysinfo::UpdateKind::Always)
+                    .with_root(sysinfo::UpdateKind::Always)
+                    .with_cmd(sysinfo::UpdateKind::Always)
+                    .with_environ(sysinfo::UpdateKind::Always)
+                    .without_tasks(),
+            );
+            if let Some(p) = sys.process(target) {
+                detail.ppid = p.parent().map(|pp| pp.as_u32()).unwrap_or(0);
+                detail.exe = p.exe().map(|path| path.to_string_lossy().into_owned());
+                detail.cwd = p.cwd().map(|path| path.to_string_lossy().into_owned());
+                detail.root = p.root().map(|path| path.to_string_lossy().into_owned());
+                let cmd = p
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !cmd.is_empty() {
+                    detail.cmdline = Some(cmd);
+                }
+                detail.env_count = Some(p.environ().len() as u32);
+            }
+        }
+
+        // Re-verify creation time after auxiliary queries so PID reuse cannot mix snapshots.
+        let mut creation2 = FileTime::default();
+        // SAFETY: All four `FileTime` pointers refer to valid writable stack storage.
+        let verify_ok =
+            unsafe { GetProcessTimes(handle.0, &mut creation2, &mut exit, &mut kernel, &mut user) };
+        if verify_ok == 0 || filetime_to_u64(&creation2) != start_id {
+            return None;
+        }
+        Some(detail)
     }
 
     pub(super) fn send_signal(
@@ -420,6 +689,11 @@ fn send_signal_windows(
     signal: ProcessSignal,
 ) -> Result<(), SignalError> {
     win_proc::send_signal(pid, expected_start_id, signal)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_process_windows(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
+    win_proc::inspect(pid, expected_start_id)
 }
 
 /// Parsed fields extracted from Linux `/proc/<pid>/stat`.
@@ -589,6 +863,572 @@ fn lookup_pwuid_name(uid: u32) -> Option<String> {
         return None;
     }
     None
+}
+
+#[cfg(unix)]
+fn lookup_grgid_name(gid: u32) -> Option<String> {
+    // SAFETY: `libc::group` is a plain C struct; the all-zero bit pattern is valid.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 1024];
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    for _ in 0..3 {
+        // SAFETY: `grp`, `buf`, and `result` are valid writable buffers sized to `buf.len()`.
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid as libc::gid_t,
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf.resize(buf.len().saturating_mul(2), 0);
+            continue;
+        }
+        if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
+            // SAFETY: `getgrgid_r` populated a valid NUL-terminated string inside `buf`.
+            let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+                .to_string_lossy()
+                .into_owned();
+            return (!name.is_empty()).then_some(name);
+        }
+        return None;
+    }
+    None
+}
+
+/// Detailed fields extracted from Linux `/proc/<pid>/stat`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinuxProcStatDetail {
+    pub ppid: u32,
+    pub pgid: Option<u32>,
+    pub sid: Option<u32>,
+    pub tty_nr: i32,
+    pub minflt: u64,
+    pub majflt: u64,
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub priority: i32,
+    pub nice: i32,
+    pub starttime_ticks: u64,
+    pub processor: Option<u32>,
+}
+
+/// Parses extended fields from Linux `/proc/<pid>/stat` safely even when `comm` contains spaces or `)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_stat_detail(stat: &str) -> Option<LinuxProcStatDetail> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let fields: Vec<&str> = stat[close + 1..].split_ascii_whitespace().collect();
+    if fields.len() < 20 || fields[0].is_empty() {
+        return None;
+    }
+    let ppid = fields[1].parse::<u32>().ok()?;
+    let pgid = fields[2]
+        .parse::<i32>()
+        .ok()
+        .and_then(|v| (v > 0).then_some(v as u32));
+    let sid = fields[3]
+        .parse::<i32>()
+        .ok()
+        .and_then(|v| (v > 0).then_some(v as u32));
+    let tty_nr = fields[4].parse::<i32>().ok()?;
+    let minflt = fields[7].parse::<u64>().ok()?;
+    let majflt = fields[9].parse::<u64>().ok()?;
+    let utime_ticks = fields[11].parse::<u64>().ok()?;
+    let stime_ticks = fields[12].parse::<u64>().ok()?;
+    let priority = fields[15].parse::<i32>().ok()?;
+    let nice = fields[16].parse::<i32>().ok()?;
+    let starttime_ticks = fields[19].parse::<u64>().ok()?;
+    let processor = fields.get(36).and_then(|s| s.parse::<u32>().ok());
+    Some(LinuxProcStatDetail {
+        ppid,
+        pgid,
+        sid,
+        tty_nr,
+        minflt,
+        majflt,
+        utime_ticks,
+        stime_ticks,
+        priority,
+        nice,
+        starttime_ticks,
+        processor,
+    })
+}
+
+/// Decodes Linux `/proc/<pid>/stat` `tty_nr` into a short terminal name.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_linux_tty(tty_nr: i32) -> Option<String> {
+    if tty_nr <= 0 {
+        return None;
+    }
+    let dev = tty_nr as u32;
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    let label = match major {
+        4 if minor < 64 => format!("tty{minor}"),
+        4 => format!("ttyS{}", minor - 64),
+        136..=143 => format!("pts/{}", (major - 136) * 256 + minor),
+        188 => format!("ttyUSB{minor}"),
+        204 => format!("ttyAMA{minor}"),
+        _ => format!("tty({major}:{minor})"),
+    };
+    Some(label)
+}
+
+/// Converts kernel clock ticks to milliseconds using `clk_tck`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ticks_to_ms(ticks: u64, clk_tck: u64) -> u64 {
+    ((u128::from(ticks) * 1000) / u128::from(clk_tck.max(1))) as u64
+}
+
+/// Parsed fields extracted from Linux `/proc/<pid>/status`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinuxProcStatusDetail {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub tracer_pid: Option<u32>,
+    pub mem_peak_rss_bytes: Option<u64>,
+    pub mem_anon_bytes: Option<u64>,
+    pub mem_file_bytes: Option<u64>,
+    pub mem_shared_bytes: Option<u64>,
+    pub mem_swap_bytes: Option<u64>,
+    pub cpu_affinity: Option<String>,
+    pub voluntary_ctxt_switches: Option<u64>,
+    pub nonvoluntary_ctxt_switches: Option<u64>,
+    pub seccomp: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_kb_bytes(value: &str) -> Option<u64> {
+    value
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())
+        .map(|kb| kb.saturating_mul(1024))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_effective_id(value: &str) -> Option<u32> {
+    let mut parts = value.split_ascii_whitespace();
+    let real = parts.next();
+    let effective = parts.next();
+    effective.or(real).and_then(|s| s.parse::<u32>().ok())
+}
+
+/// Parses memory breakdown, ownership, affinity, context-switch, tracer, and seccomp fields from `/proc/<pid>/status`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_status(content: &str) -> LinuxProcStatusDetail {
+    let mut out = LinuxProcStatusDetail::default();
+    for line in content.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        match key {
+            "Uid" => out.uid = parse_effective_id(val),
+            "Gid" => out.gid = parse_effective_id(val),
+            "TracerPid" => {
+                out.tracer_pid = val.parse::<u32>().ok().filter(|&p| p > 0);
+            }
+            "VmHWM" => out.mem_peak_rss_bytes = parse_kb_bytes(val),
+            "RssAnon" => out.mem_anon_bytes = parse_kb_bytes(val),
+            "RssFile" => out.mem_file_bytes = parse_kb_bytes(val),
+            "RssShmem" => out.mem_shared_bytes = parse_kb_bytes(val),
+            "VmSwap" => out.mem_swap_bytes = parse_kb_bytes(val),
+            "Cpus_allowed_list" => {
+                if !val.is_empty() {
+                    out.cpu_affinity = Some(val.to_string());
+                }
+            }
+            "voluntary_ctxt_switches" => out.voluntary_ctxt_switches = val.parse::<u64>().ok(),
+            "nonvoluntary_ctxt_switches" => {
+                out.nonvoluntary_ctxt_switches = val.parse::<u64>().ok();
+            }
+            "Seccomp" => {
+                out.seccomp = match val {
+                    "0" => Some("disabled".to_string()),
+                    "1" => Some("strict".to_string()),
+                    "2" => Some("filter".to_string()),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Cumulative I/O counters extracted from Linux `/proc/<pid>/io`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinuxProcIoDetail {
+    pub rchar: Option<u64>,
+    pub wchar: Option<u64>,
+    pub syscr: Option<u64>,
+    pub syscw: Option<u64>,
+    pub read_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
+}
+
+/// Parses individual cumulative counters from Linux `/proc/<pid>/io`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_io_detail(content: &str) -> LinuxProcIoDetail {
+    let mut out = LinuxProcIoDetail::default();
+    for line in content.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let parsed = raw_val.trim().parse::<u64>().ok();
+        match key {
+            "rchar" => out.rchar = parsed,
+            "wchar" => out.wchar = parsed,
+            "syscr" => out.syscr = parsed,
+            "syscw" => out.syscw = parsed,
+            "read_bytes" => out.read_bytes = parsed,
+            "write_bytes" => out.write_bytes = parsed,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses `(soft, hard)` open-file-descriptor limits from Linux `/proc/<pid>/limits`, mapping `"unlimited"` to `None`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_fd_limits(content: &str) -> (Option<u64>, Option<u64>) {
+    let parse_lim = |tok: &str| {
+        if tok == "unlimited" {
+            None
+        } else {
+            tok.parse::<u64>().ok()
+        }
+    };
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files") {
+            let mut toks = rest.split_ascii_whitespace();
+            let soft = toks.next().and_then(parse_lim);
+            let hard = toks.next().and_then(parse_lim);
+            return (soft, hard);
+        }
+    }
+    (None, None)
+}
+
+/// Selects the cgroup v2 path (`0::...`) when present, otherwise falling back to cgroup v1.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_cgroup(content: &str) -> Option<String> {
+    let mut v1_non_root: Option<String> = None;
+    let mut v1_root: Option<String> = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(path) = line.strip_prefix("0::") {
+            let p = path.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+            continue;
+        }
+        let mut parts = line.splitn(3, ':');
+        let (_hier, _ctrls, Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let p = path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "/" {
+            if v1_root.is_none() {
+                v1_root = Some(p.to_string());
+            }
+        } else if v1_non_root.is_none() {
+            v1_non_root = Some(p.to_string());
+        }
+    }
+    v1_non_root.or(v1_root)
+}
+
+/// Strips a trailing `" (deleted)"` marker from a Linux `/proc/<pid>/exe` symlink target.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_exe_link(raw: &str) -> (String, bool) {
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        (stripped.to_string(), true)
+    } else {
+        (raw.to_string(), false)
+    }
+}
+
+/// Normalizes Linux `/proc/<pid>/wchan`, omitting empty strings and `"0"`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_wchan(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Counts non-empty NUL-delimited entries in `/proc/<pid>/environ` without retaining values.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn count_linux_environ(raw: &[u8]) -> u32 {
+    raw.split(|&b| b == 0).filter(|s| !s.is_empty()).count() as u32
+}
+
+/// Decodes macOS `proc_bsdinfo::e_tdev` into a short terminal name.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn decode_macos_tty(e_tdev: u32) -> Option<String> {
+    if e_tdev == 0 || e_tdev == u32::MAX {
+        return None;
+    }
+    let major = (e_tdev >> 24) & 0xff;
+    let minor = e_tdev & 0x00ff_ffff;
+    let label = match major {
+        16 => format!("ttys{minor:03}"),
+        _ => format!("tty({major}:{minor})"),
+    };
+    Some(label)
+}
+
+/// Parses a macOS `KERN_PROCARGS2` buffer into `(cmdline, env_count)` without exposing env values.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_kern_procargs2(raw: &[u8]) -> (Option<String>, Option<u32>) {
+    if raw.len() < 4 {
+        return (None, None);
+    }
+    let argc = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if argc <= 0 {
+        return (None, None);
+    }
+    let mut pos = 4usize;
+    // Skip executable path and NUL padding preceding argv[0].
+    let Some(exec_end) = raw[pos..].iter().position(|&b| b == 0) else {
+        return (None, None);
+    };
+    pos += exec_end;
+    while pos < raw.len() && raw[pos] == 0 {
+        pos += 1;
+    }
+    let mut args = Vec::with_capacity((argc as usize).min(64));
+    let mut parsed_args = 0usize;
+    for _ in 0..(argc as usize) {
+        if pos >= raw.len() {
+            break;
+        }
+        let end = raw[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(raw.len());
+        parsed_args += 1;
+        if end > pos {
+            args.push(String::from_utf8_lossy(&raw[pos..end]).into_owned());
+        }
+        pos = end.saturating_add(1);
+    }
+    let cmdline = if args.is_empty() {
+        None
+    } else {
+        Some(args.join(" "))
+    };
+    let argv_complete = parsed_args == argc as usize;
+    let env_count = if argv_complete {
+        let mut count: u32 = 0;
+        while pos < raw.len() {
+            let end = raw[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|rel| pos + rel)
+                .unwrap_or(raw.len());
+            if end == pos {
+                break;
+            }
+            count = count.saturating_add(1);
+            pos = end.saturating_add(1);
+        }
+        Some(count)
+    } else {
+        None
+    };
+    (cmdline, env_count)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
+    if !is_valid_unix_pid(pid) {
+        return None;
+    }
+    let proc_dir = format!("/proc/{pid}");
+    let stat_text = std::fs::read_to_string(format!("{proc_dir}/stat")).ok()?;
+    let stat = parse_linux_proc_stat_detail(&stat_text)?;
+    if let Some(expected) = expected_start_id {
+        if stat.starttime_ticks != expected {
+            return None;
+        }
+    }
+    // SAFETY: `sysconf(_SC_CLK_TCK)` queries a read-only kernel constant.
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+
+    let status = std::fs::read_to_string(format!("{proc_dir}/status"))
+        .ok()
+        .map(|c| parse_linux_proc_status(&c))
+        .unwrap_or_default();
+    let io = std::fs::read_to_string(format!("{proc_dir}/io"))
+        .ok()
+        .map(|c| parse_linux_proc_io_detail(&c))
+        .unwrap_or_default();
+    let (fd_soft_limit, fd_hard_limit) = std::fs::read_to_string(format!("{proc_dir}/limits"))
+        .ok()
+        .map(|c| parse_linux_fd_limits(&c))
+        .unwrap_or((None, None));
+    let cgroup = std::fs::read_to_string(format!("{proc_dir}/cgroup"))
+        .ok()
+        .and_then(|c| parse_linux_cgroup(&c));
+    let wchan = std::fs::read_to_string(format!("{proc_dir}/wchan"))
+        .ok()
+        .and_then(|c| parse_linux_wchan(&c));
+    let oom_score = std::fs::read_to_string(format!("{proc_dir}/oom_score"))
+        .ok()
+        .and_then(|c| c.trim().parse::<i32>().ok());
+    let oom_score_adj = std::fs::read_to_string(format!("{proc_dir}/oom_score_adj"))
+        .ok()
+        .and_then(|c| c.trim().parse::<i32>().ok());
+    let cmdline = std::fs::read(format!("{proc_dir}/cmdline"))
+        .ok()
+        .map(|raw| format_linux_cmdline(&raw))
+        .filter(|s| !s.is_empty());
+    let (exe, exe_deleted) = match std::fs::read_link(format!("{proc_dir}/exe")) {
+        Ok(path) => {
+            let (clean, deleted) = parse_linux_exe_link(&path.to_string_lossy());
+            (Some(clean), deleted)
+        }
+        Err(_) => (None, false),
+    };
+    let cwd = std::fs::read_link(format!("{proc_dir}/cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let root = std::fs::read_link(format!("{proc_dir}/root"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let open_fds = std::fs::read_dir(format!("{proc_dir}/fd"))
+        .ok()
+        .map(|iter| iter.filter_map(Result::ok).count() as u32);
+    let env_count = std::fs::read(format!("{proc_dir}/environ"))
+        .ok()
+        .map(|raw| count_linux_environ(&raw));
+    let group = status
+        .gid
+        .and_then(|g| lookup_grgid_name(g).or_else(|| Some(g.to_string())));
+    let total_ctxt_switches = match (
+        status.voluntary_ctxt_switches,
+        status.nonvoluntary_ctxt_switches,
+    ) {
+        (Some(v), Some(n)) => Some(v.saturating_add(n)),
+        (Some(v), None) => Some(v),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
+
+    // Re-verify start identity after reading `/proc` files so PID reuse cannot mix snapshots.
+    if read_linux_proc_starttime(pid) != Some(stat.starttime_ticks) {
+        return None;
+    }
+
+    Some(ProcessDetail {
+        pid,
+        ppid: stat.ppid,
+        start_id: stat.starttime_ticks,
+        pgid: stat.pgid,
+        sid: stat.sid,
+        uid: status.uid,
+        gid: status.gid,
+        group,
+        exe,
+        exe_deleted,
+        cwd,
+        root,
+        cmdline,
+        tty: decode_linux_tty(stat.tty_nr),
+        priority: Some(stat.priority),
+        nice: Some(stat.nice),
+        cpu_core: stat.processor,
+        cpu_affinity: status.cpu_affinity,
+        cpu_user_ms: Some(ticks_to_ms(stat.utime_ticks, clk_tck)),
+        cpu_system_ms: Some(ticks_to_ms(stat.stime_ticks, clk_tck)),
+        mem_peak_rss_bytes: status.mem_peak_rss_bytes,
+        mem_anon_bytes: status.mem_anon_bytes,
+        mem_file_bytes: status.mem_file_bytes,
+        mem_shared_bytes: status.mem_shared_bytes,
+        mem_phys_footprint_bytes: None,
+        mem_swap_bytes: status.mem_swap_bytes,
+        minor_faults: Some(stat.minflt),
+        major_faults: Some(stat.majflt),
+        voluntary_ctxt_switches: status.voluntary_ctxt_switches,
+        nonvoluntary_ctxt_switches: status.nonvoluntary_ctxt_switches,
+        total_ctxt_switches,
+        io_read_bytes: io.read_bytes,
+        io_write_bytes: io.write_bytes,
+        io_rchar_bytes: io.rchar,
+        io_wchar_bytes: io.wchar,
+        io_read_syscalls: io.syscr,
+        io_write_syscalls: io.syscw,
+        open_fds,
+        fd_soft_limit,
+        fd_hard_limit,
+        oom_score,
+        oom_score_adj,
+        cgroup,
+        wchan,
+        seccomp: status.seccomp,
+        tracer_pid: status.tracer_pid,
+        env_count,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_process_macos(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
+    if !is_valid_unix_pid(pid) {
+        return None;
+    }
+    let raw = crate::macos_ffi::inspect_proc_macos(pid as i32, expected_start_id)?;
+    let group = lookup_grgid_name(raw.gid).or_else(|| Some(raw.gid.to_string()));
+    Some(ProcessDetail {
+        pid: raw.pid,
+        ppid: raw.ppid,
+        start_id: raw.start_id,
+        pgid: raw.pgid,
+        sid: raw.sid,
+        uid: Some(raw.uid),
+        gid: Some(raw.gid),
+        group,
+        exe: raw.exe,
+        exe_deleted: false,
+        cwd: raw.cwd,
+        root: raw.root,
+        cmdline: raw.cmdline,
+        tty: decode_macos_tty(raw.e_tdev),
+        priority: raw.priority,
+        nice: Some(raw.nice),
+        cpu_user_ms: raw.cpu_user_ms,
+        cpu_system_ms: raw.cpu_system_ms,
+        mem_peak_rss_bytes: raw.mem_peak_rss_bytes,
+        mem_phys_footprint_bytes: raw.mem_phys_footprint_bytes,
+        minor_faults: raw.minor_faults,
+        major_faults: raw.major_faults,
+        total_ctxt_switches: raw.total_ctxt_switches,
+        io_read_bytes: raw.io_read_bytes,
+        io_write_bytes: raw.io_write_bytes,
+        io_wchar_bytes: raw.io_wchar_bytes,
+        open_fds: raw.open_fds,
+        env_count: raw.env_count,
+        ..Default::default()
+    })
 }
 
 fn sort_processes(procs: &mut [ProcessSnapshot]) {
@@ -1167,6 +2007,239 @@ mod tests {
         assert_eq!(
             compute_macos_proc_disk_rates(Some((1000, 2000)), Some((3000, 1500)), 2.0),
             (Some(1000.0), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_detail_and_tty_decoding() {
+        // Real captured /proc/self/stat line plus spaces/parens in comm.
+        let stat = "212686 (my (cat) proc) R 212685 212685 212684 34821 212685 4194304 331 0 7 0 120 35 0 0 20 -5 1 0 1974638 18731008 1546 18446744073709551615 94314003566592 94314012558669 140725678239776 0 0 0 0 1 0 0 0 0 17 16 0 0 0 0 0 94314012564216 94314013029200 94314198081536 140725678247313 140725678247333 140725678247333 140725678256091 0";
+        let d = parse_linux_proc_stat_detail(stat).expect("valid stat detail");
+        assert_eq!(d.ppid, 212685);
+        assert_eq!(d.pgid, Some(212685));
+        assert_eq!(d.sid, Some(212684));
+        assert_eq!(d.tty_nr, 34821);
+        assert_eq!(d.minflt, 331);
+        assert_eq!(d.majflt, 7);
+        assert_eq!(d.utime_ticks, 120);
+        assert_eq!(d.stime_ticks, 35);
+        assert_eq!(d.priority, 20);
+        assert_eq!(d.nice, -5);
+        assert_eq!(d.starttime_ticks, 1974638);
+        assert_eq!(d.processor, Some(16));
+        assert_eq!(ticks_to_ms(d.utime_ticks, 100), 1200);
+        assert_eq!(ticks_to_ms(d.stime_ticks, 100), 350);
+
+        // Short stat without optional processor field (index 36).
+        let short = "42 (worker) S 1 42 42 0 0 0 10 0 0 0 5 2 0 0 20 0 1 0 999";
+        let sd = parse_linux_proc_stat_detail(short).expect("valid short stat");
+        assert_eq!(sd.processor, None);
+        assert_eq!(sd.pgid, Some(42));
+
+        // Malformed inputs rejected.
+        assert_eq!(parse_linux_proc_stat_detail("not valid"), None);
+        assert_eq!(parse_linux_proc_stat_detail("1 )bad( S 0"), None);
+        assert_eq!(parse_linux_proc_stat_detail("1 (short) S 0 1"), None);
+
+        // TTY decoding.
+        assert_eq!(decode_linux_tty(0), None);
+        assert_eq!(decode_linux_tty(-1), None);
+        assert_eq!(decode_linux_tty(34821).as_deref(), Some("pts/5"));
+        assert_eq!(decode_linux_tty((4 << 8) | 1).as_deref(), Some("tty1"));
+        assert_eq!(decode_linux_tty((4 << 8) | 64).as_deref(), Some("ttyS0"));
+        assert_eq!(decode_linux_tty((188 << 8) | 2).as_deref(), Some("ttyUSB2"));
+        assert_eq!(decode_linux_tty(204 << 8).as_deref(), Some("ttyAMA0"));
+    }
+
+    #[test]
+    fn parse_linux_proc_status_io_limits_cgroup_exe_wchan_and_environ() {
+        let status = "\
+Name:\tcat
+Uid:\t1000\t1001\t1000\t1000
+Gid:\t1000\t1002\t1000\t1000
+TracerPid:\t0
+VmHWM:\t    6760 kB
+RssAnon:\t     788 kB
+RssFile:\t    5972 kB
+RssShmem:\t       0 kB
+VmSwap:\t     128 kB
+Seccomp:\t2
+Cpus_allowed_list:\t0-31
+voluntary_ctxt_switches:\t12
+nonvoluntary_ctxt_switches:\t3
+";
+        let st = parse_linux_proc_status(status);
+        assert_eq!(st.uid, Some(1001));
+        assert_eq!(st.gid, Some(1002));
+        assert_eq!(st.tracer_pid, None);
+        assert_eq!(st.mem_peak_rss_bytes, Some(6760 * 1024));
+        assert_eq!(st.mem_anon_bytes, Some(788 * 1024));
+        assert_eq!(st.mem_file_bytes, Some(5972 * 1024));
+        assert_eq!(st.mem_shared_bytes, Some(0));
+        assert_eq!(st.mem_swap_bytes, Some(128 * 1024));
+        assert_eq!(st.seccomp.as_deref(), Some("filter"));
+        assert_eq!(st.cpu_affinity.as_deref(), Some("0-31"));
+        assert_eq!(st.voluntary_ctxt_switches, Some(12));
+        assert_eq!(st.nonvoluntary_ctxt_switches, Some(3));
+
+        let traced = parse_linux_proc_status("TracerPid:\t4242\nSeccomp:\t0\n");
+        assert_eq!(traced.tracer_pid, Some(4242));
+        assert_eq!(traced.seccomp.as_deref(), Some("disabled"));
+
+        let io =
+            "rchar: 10449\nwchar: 512\nsyscr: 14\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: 8192\n";
+        let parsed_io = parse_linux_proc_io_detail(io);
+        assert_eq!(parsed_io.rchar, Some(10449));
+        assert_eq!(parsed_io.wchar, Some(512));
+        assert_eq!(parsed_io.syscr, Some(14));
+        assert_eq!(parsed_io.syscw, Some(2));
+        assert_eq!(parsed_io.read_bytes, Some(4096));
+        assert_eq!(parsed_io.write_bytes, Some(8192));
+
+        let limits = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max open files            524288               unlimited            files
+";
+        assert_eq!(parse_linux_fd_limits(limits), (Some(524288), None));
+        assert_eq!(
+            parse_linux_fd_limits(
+                "Max open files            1024                 4096                 files\n"
+            ),
+            (Some(1024), Some(4096))
+        );
+
+        let cg_v2 = "0::/user.slice/user-1000.slice/app.scope\n";
+        assert_eq!(
+            parse_linux_cgroup(cg_v2).as_deref(),
+            Some("/user.slice/user-1000.slice/app.scope")
+        );
+        let cg_v1 = "12:memory:/\n6:pids:/system.slice/demo.service\n";
+        assert_eq!(
+            parse_linux_cgroup(cg_v1).as_deref(),
+            Some("/system.slice/demo.service")
+        );
+
+        assert_eq!(
+            parse_linux_exe_link("/usr/bin/tach"),
+            ("/usr/bin/tach".to_string(), false)
+        );
+        assert_eq!(
+            parse_linux_exe_link("/usr/bin/tach (deleted)"),
+            ("/usr/bin/tach".to_string(), true)
+        );
+
+        assert_eq!(parse_linux_wchan("0\n"), None);
+        assert_eq!(parse_linux_wchan(""), None);
+        assert_eq!(parse_linux_wchan("ep_poll\n").as_deref(), Some("ep_poll"));
+
+        assert_eq!(count_linux_environ(b"HOME=/home/a\0PATH=/bin\0\0"), 2);
+        assert_eq!(count_linux_environ(b"\0\0"), 0);
+    }
+
+    #[test]
+    fn parse_macos_kern_procargs2_and_tty_decoding() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/bin/demo\0\0\0");
+        buf.extend_from_slice(b"/usr/bin/demo\0--flag\0value\0");
+        buf.extend_from_slice(b"HOME=/Users/demo\0TERM=xterm-256color\0\0");
+        let (cmdline, env_count) = parse_macos_kern_procargs2(&buf);
+        assert_eq!(cmdline.as_deref(), Some("/usr/bin/demo --flag value"));
+        assert_eq!(env_count, Some(2));
+
+        // Invalid argc and truncated buffers return (None, None).
+        assert_eq!(parse_macos_kern_procargs2(&[]), (None, None));
+        assert_eq!(
+            parse_macos_kern_procargs2(&0i32.to_ne_bytes()),
+            (None, None)
+        );
+        assert_eq!(
+            parse_macos_kern_procargs2(&(-1i32).to_ne_bytes()),
+            (None, None)
+        );
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&2i32.to_ne_bytes());
+        trunc.extend_from_slice(b"/bin/a");
+        assert_eq!(parse_macos_kern_procargs2(&trunc), (None, None));
+
+        // TTY decoding.
+        assert_eq!(decode_macos_tty(0), None);
+        assert_eq!(decode_macos_tty(u32::MAX), None);
+        assert_eq!(decode_macos_tty((16 << 24) | 3).as_deref(), Some("ttys003"));
+        assert_eq!(decode_macos_tty((4 << 24) | 1).as_deref(), Some("tty(4:1)"));
+    }
+
+    #[test]
+    fn inspect_process_finds_self_and_rejects_mismatched_start_id() {
+        let mut collector = crate::live::LiveCollector::new();
+        let snap = collector.sample_masked(crate::live::LiveMask::PROCESSES);
+        let procs = snap.processes.expect("processes requested");
+        let own_pid = std::process::id();
+        let own = procs
+            .iter()
+            .find(|p| p.pid == own_pid)
+            .expect("current test process present");
+        let detail = inspect_process(own_pid, Some(own.start_id)).expect("inspect self");
+        assert_eq!(detail.pid, own_pid);
+        assert_eq!(detail.start_id, own.start_id);
+        assert!(detail.exe.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(detail.cwd.as_deref().is_some_and(|s| !s.is_empty()));
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        assert!(detail.open_fds.is_some());
+
+        // Compile-time check that `ProcessDetail` implements both `Serialize` and `Deserialize`.
+        fn assert_serde<T: Serialize + for<'de> Deserialize<'de>>() {}
+        assert_serde::<ProcessDetail>();
+
+        // PID-reuse guard and PID 0 rejection.
+        assert_eq!(
+            inspect_process(own_pid, Some(own.start_id.wrapping_add(1))),
+            None
+        );
+        assert_eq!(inspect_process(0, None), None);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(detail.cgroup.is_some());
+            assert!(detail.cpu_affinity.is_some());
+            assert!(detail.oom_score.is_some());
+            assert!(detail.fd_soft_limit.is_some() || detail.fd_hard_limit.is_some());
+            assert!(detail.group.is_some());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_proc_ffi_struct_layouts_match_win32_abi() {
+        let usize_sz = std::mem::size_of::<usize>();
+        assert_eq!(
+            std::mem::size_of::<win_proc::ProcessMemoryCounters>(),
+            8 + 8 * usize_sz
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::ProcessMemoryCounters, page_fault_count),
+            4
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::ProcessMemoryCounters, peak_working_set_size),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::ProcessMemoryCounters, pagefile_usage),
+            8 + 6 * usize_sz
+        );
+        assert_eq!(std::mem::size_of::<win_proc::IoCounters>(), 48);
+        assert_eq!(
+            std::mem::offset_of!(win_proc::IoCounters, read_transfer_count),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::IoCounters, write_transfer_count),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::IoCounters, other_transfer_count),
+            40
         );
     }
 }
