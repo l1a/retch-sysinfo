@@ -333,7 +333,7 @@ pub(crate) fn sample_net_io_with_loopback(include_loopback: bool) -> Vec<IoCount
 }
 
 /// Detailed network interface counters and link state for live telemetry consumers.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", all(not(target_os = "linux"), feature = "live")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetInterfaceSample {
     pub interface: String,
@@ -348,7 +348,7 @@ pub(crate) struct NetInterfaceSample {
 }
 
 /// Samples detailed network interface stats off Linux, optionally including loopback.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), feature = "live"))]
 pub(crate) fn sample_net_stats_with_loopback(include_loopback: bool) -> Vec<NetInterfaceSample> {
     #[cfg(target_os = "windows")]
     {
@@ -543,6 +543,7 @@ mod win_ffi {
     }
 
     /// Reads detailed per-interface counters and operational state via `GetIfTable2`.
+    #[cfg(feature = "live")]
     pub fn sample_interfaces_detailed(include_loopback: bool) -> Vec<super::NetInterfaceSample> {
         crate::win_iftable::interfaces_with_loopback(include_loopback)
             .into_iter()

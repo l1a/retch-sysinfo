@@ -195,6 +195,10 @@ extern "C" {
     /// `name` must point to an `io_name_t`, i.e. a 128-byte buffer.
     pub fn IORegistryEntryGetName(entry: IOService, name: *mut i8) -> i32;
     #[cfg(feature = "live")]
+    pub fn IOObjectGetClass(obj: IOService, class_name: *mut i8) -> i32;
+    #[cfg(feature = "live")]
+    pub fn IORegistryEntryGetRegistryEntryID(entry: IOService, entry_id: *mut u64) -> i32;
+    #[cfg(feature = "live")]
     pub fn IOServiceOpen(
         service: IOService,
         owning_task: u32,
@@ -3414,6 +3418,234 @@ impl Drop for OwnedIOObject {
     }
 }
 
+/// Live macOS GPU telemetry snapshot paired with optional `IOUserClient` samples.
+#[cfg(feature = "live")]
+pub struct MacGpuLiveEntry {
+    pub usage: crate::gpu_usage::GpuUsageEntry,
+    pub registry_id: u64,
+    pub clients: Vec<crate::live::MacGpuClientSample>,
+}
+
+/// Reads an optional `accumulatedGPUTime` direct counter or `AppUsage` queue array sum from a user client.
+#[cfg(feature = "live")]
+unsafe fn read_macos_gpu_client_sample(
+    child: IOService,
+) -> Option<crate::live::MacGpuClientSample> {
+    let mut class_buf = [0i8; 128];
+    if IOObjectGetClass(child, class_buf.as_mut_ptr()) != 0 {
+        return None;
+    }
+    let class_end = class_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(class_buf.len());
+    let class_bytes = std::slice::from_raw_parts(class_buf.as_ptr() as *const u8, class_end);
+    let class_name = std::str::from_utf8(class_bytes).ok()?;
+    if !crate::live::is_macos_accel_client_class(class_name) {
+        return None;
+    }
+    let creator = iokit_property_as_string(child, "IOUserClientCreator")?;
+    let pid = crate::live::parse_macos_user_client_creator(&creator)?;
+
+    let mut registry_entry_id: u64 = 0;
+    if IORegistryEntryGetRegistryEntryID(child, &mut registry_entry_id) != 0 {
+        return None;
+    }
+
+    // Prefer direct `accumulatedGPUTime` when present (matches Activity Monitor and avoids double-counting).
+    let direct_raw = with_cfstring("accumulatedGPUTime", |k| {
+        IORegistryEntryCreateCFProperty(child, k, kCFAllocatorDefault, 0)
+    });
+    if !direct_raw.is_null() {
+        let _owned = OwnedCF(direct_raw);
+        if CFGetTypeID(direct_raw) == CFNumberGetTypeID() {
+            let mut v: i64 = -1;
+            if CFNumberGetValue(
+                direct_raw as CFNumberRef,
+                kCFNumberSInt64Type,
+                &mut v as *mut i64 as *mut c_void,
+            ) && v >= 0
+            {
+                return Some(crate::live::MacGpuClientSample {
+                    registry_entry_id,
+                    pid,
+                    gpu_time_ns: Some(v as u64),
+                    queue_count: 0,
+                });
+            }
+        }
+    }
+
+    let app_usage_raw = with_cfstring("AppUsage", |k| {
+        IORegistryEntryCreateCFProperty(child, k, kCFAllocatorDefault, 0)
+    });
+    if !app_usage_raw.is_null() {
+        let _owned = OwnedCF(app_usage_raw);
+        if CFGetTypeID(app_usage_raw) == CFArrayGetTypeID() {
+            let arr = app_usage_raw as CFArrayRef;
+            let count = CFArrayGetCount(arr);
+            let mut total_ns: u64 = 0;
+            let mut queue_count: u32 = 0;
+            let mut overflow = false;
+            for idx in 0..count {
+                let item = CFArrayGetValueAtIndex(arr, idx);
+                if item.is_null() || CFGetTypeID(item) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                if let Some(ns) = cf_dict_u64(item as CFDictionaryRef, "accumulatedGPUTime") {
+                    match total_ns.checked_add(ns) {
+                        Some(sum) => {
+                            total_ns = sum;
+                            queue_count = queue_count.saturating_add(1);
+                        }
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let gpu_time_ns = (!overflow && queue_count > 0).then_some(total_ns);
+            return Some(crate::live::MacGpuClientSample {
+                registry_entry_id,
+                pid,
+                gpu_time_ns,
+                queue_count,
+            });
+        }
+    }
+
+    Some(crate::live::MacGpuClientSample {
+        registry_entry_id,
+        pid,
+        gpu_time_ns: None,
+        queue_count: 0,
+    })
+}
+
+/// Queries live GPU utilization, VRAM statistics, and optional per-process `IOUserClient` samples.
+#[cfg(feature = "live")]
+pub fn detect_gpu_usage_live(include_processes: bool) -> Vec<MacGpuLiveEntry> {
+    let mut out = Vec::new();
+    // SAFETY: IOKit service iteration and CoreFoundation dictionary reads obey Create/Get ownership.
+    unsafe {
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
+        if matching.is_null() {
+            return out;
+        }
+        let mut iter: IOIterator = MACH_PORT_NULL;
+        if IOServiceGetMatchingServices(IOKIT_MAIN_PORT, matching as CFDictionaryRef, &mut iter)
+            != 0
+            || iter == MACH_PORT_NULL
+        {
+            return out;
+        }
+        let _iter_guard = OwnedIOObject(iter);
+
+        loop {
+            let service = IOIteratorNext(iter);
+            if service == MACH_PORT_NULL {
+                break;
+            }
+            let _service_guard = OwnedIOObject(service);
+            let Some(usage) = read_ioaccelerator_usage(service) else {
+                continue;
+            };
+            let mut registry_id: u64 = 0;
+            let _ = IORegistryEntryGetRegistryEntryID(service, &mut registry_id);
+            let mut clients = Vec::new();
+            if include_processes {
+                let mut child_iter: IOIterator = MACH_PORT_NULL;
+                if IORegistryEntryGetChildIterator(service, c"IOService".as_ptr(), &mut child_iter)
+                    == 0
+                    && child_iter != MACH_PORT_NULL
+                {
+                    let _child_iter_guard = OwnedIOObject(child_iter);
+                    loop {
+                        let child = IOIteratorNext(child_iter);
+                        if child == MACH_PORT_NULL {
+                            break;
+                        }
+                        let _child_guard = OwnedIOObject(child);
+                        if let Some(sample) = read_macos_gpu_client_sample(child) {
+                            clients.push(sample);
+                        }
+                    }
+                }
+            }
+            out.push(MacGpuLiveEntry {
+                usage,
+                registry_id,
+                clients,
+            });
+        }
+    }
+    out
+}
+
+unsafe fn read_ioaccelerator_usage(service: IOService) -> Option<crate::gpu_usage::GpuUsageEntry> {
+    let perf_raw = with_cfstring("PerformanceStatistics", |k| {
+        IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
+    });
+    if perf_raw.is_null() {
+        return None;
+    }
+    let _owned_perf = OwnedCF(perf_raw);
+    if CFGetTypeID(perf_raw) != CFDictionaryGetTypeID() {
+        return None;
+    }
+    let perf_dict = perf_raw as CFDictionaryRef;
+
+    let renderer_util_pct = cf_dict_i64(perf_dict, "Renderer Utilization %")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v <= 100);
+    let tiler_util_pct = cf_dict_i64(perf_dict, "Tiler Utilization %")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v <= 100);
+    let util_pct = cf_dict_i64(perf_dict, "Device Utilization %")
+        .or_else(|| cf_dict_i64(perf_dict, "GPU Core Utilization"))
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v <= 100)
+        .or(renderer_util_pct);
+
+    let vram_used_bytes = cf_dict_i64(perf_dict, "In use system memory")
+        .or_else(|| cf_dict_i64(perf_dict, "vramUsedBytes"))
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v > 0);
+
+    let mut parent: IOService = MACH_PORT_NULL;
+    let has_parent = IORegistryEntryGetParentEntry(service, c"IOService".as_ptr(), &mut parent)
+        == 0
+        && parent != MACH_PORT_NULL;
+    let _parent_guard = OwnedIOObject(if has_parent { parent } else { MACH_PORT_NULL });
+
+    let vram_total_mb = iokit_property_as_u64(service, "VRAM,totalMB").or_else(|| {
+        has_parent
+            .then(|| iokit_property_as_u64(parent, "VRAM,totalMB"))
+            .flatten()
+    });
+    let vram_total_bytes = vram_total_mb.and_then(|mb| mb.checked_mul(1024 * 1024));
+
+    let name = iokit_property_as_string(service, "model").or_else(|| {
+        has_parent
+            .then(|| iokit_property_as_string(parent, "model"))
+            .flatten()
+    });
+
+    (util_pct.is_some()
+        || vram_used_bytes.is_some()
+        || renderer_util_pct.is_some()
+        || tiler_util_pct.is_some())
+    .then_some(crate::gpu_usage::GpuUsageEntry {
+        name,
+        util_pct,
+        renderer_util_pct,
+        tiler_util_pct,
+        vram_used_bytes,
+        vram_total_bytes,
+    })
+}
+
 /// Queries live GPU utilization and VRAM statistics from IOKit `IOAccelerator` entries.
 pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
     let mut out = Vec::new();
@@ -3438,68 +3670,8 @@ pub fn detect_gpu_usage() -> Vec<crate::gpu_usage::GpuUsageEntry> {
                 break;
             }
             let _service_guard = OwnedIOObject(service);
-
-            let perf_raw = with_cfstring("PerformanceStatistics", |k| {
-                IORegistryEntryCreateCFProperty(service, k, kCFAllocatorDefault, 0)
-            });
-            if perf_raw.is_null() {
-                continue;
-            }
-            let _owned_perf = OwnedCF(perf_raw);
-            if CFGetTypeID(perf_raw) != CFDictionaryGetTypeID() {
-                continue;
-            }
-            let perf_dict = perf_raw as CFDictionaryRef;
-
-            let renderer_util_pct = cf_dict_i64(perf_dict, "Renderer Utilization %")
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v <= 100);
-            let tiler_util_pct = cf_dict_i64(perf_dict, "Tiler Utilization %")
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v <= 100);
-            let util_pct = cf_dict_i64(perf_dict, "Device Utilization %")
-                .or_else(|| cf_dict_i64(perf_dict, "GPU Core Utilization"))
-                .and_then(|v| u32::try_from(v).ok())
-                .filter(|&v| v <= 100)
-                .or(renderer_util_pct);
-
-            let vram_used_bytes = cf_dict_i64(perf_dict, "In use system memory")
-                .or_else(|| cf_dict_i64(perf_dict, "vramUsedBytes"))
-                .and_then(|v| u64::try_from(v).ok())
-                .filter(|&v| v > 0);
-
-            let mut parent: IOService = MACH_PORT_NULL;
-            let has_parent =
-                IORegistryEntryGetParentEntry(service, c"IOService".as_ptr(), &mut parent) == 0
-                    && parent != MACH_PORT_NULL;
-            let _parent_guard = OwnedIOObject(if has_parent { parent } else { MACH_PORT_NULL });
-
-            let vram_total_mb = iokit_property_as_u64(service, "VRAM,totalMB").or_else(|| {
-                has_parent
-                    .then(|| iokit_property_as_u64(parent, "VRAM,totalMB"))
-                    .flatten()
-            });
-            let vram_total_bytes = vram_total_mb.and_then(|mb| mb.checked_mul(1024 * 1024));
-
-            let name = iokit_property_as_string(service, "model").or_else(|| {
-                has_parent
-                    .then(|| iokit_property_as_string(parent, "model"))
-                    .flatten()
-            });
-
-            if util_pct.is_some()
-                || vram_used_bytes.is_some()
-                || renderer_util_pct.is_some()
-                || tiler_util_pct.is_some()
-            {
-                out.push(crate::gpu_usage::GpuUsageEntry {
-                    name,
-                    util_pct,
-                    renderer_util_pct,
-                    tiler_util_pct,
-                    vram_used_bytes,
-                    vram_total_bytes,
-                });
+            if let Some(entry) = read_ioaccelerator_usage(service) {
+                out.push(entry);
             }
         }
     }

@@ -28,7 +28,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 pub use cpu::{CoreKind, CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage};
-pub use gpu::{GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot};
+#[cfg(target_os = "windows")]
+pub(crate) use gpu::{classify_gpu_process_kind, sort_gpu_processes};
+#[cfg(target_os = "macos")]
+pub(crate) use gpu::{
+    is_macos_accel_client_class, parse_macos_user_client_creator, MacGpuClientSample,
+};
+pub use gpu::{
+    GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind, GpuProcessSnapshot,
+};
 pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
 pub use npu::NpuLiveSnapshot;
@@ -70,8 +78,10 @@ impl LiveMask {
     pub const PROCESSES: Self = Self(1 << 8);
     /// Live NPU utilization, memory, and frequency metrics.
     pub const NPU: Self = Self(1 << 9);
+    /// Per-process GPU utilization, memory, and engine breakdowns.
+    pub const GPU_PROCESSES: Self = Self(1 << 10);
     /// All supported live telemetry subsystems.
-    pub const ALL: Self = Self(0x03FF);
+    pub const ALL: Self = Self(0x07FF);
 
     /// Returns an empty [`LiveMask`].
     pub const fn empty() -> Self {
@@ -327,7 +337,9 @@ impl LiveCollector {
             memory: mask
                 .contains(LiveMask::MEMORY)
                 .then(|| self.memory.sample()),
-            gpus: mask.contains(LiveMask::GPU).then(|| self.gpu.sample()),
+            gpus: mask
+                .contains(LiveMask::GPU)
+                .then(|| self.gpu.sample(mask.contains(LiveMask::GPU_PROCESSES))),
             npus: mask.contains(LiveMask::NPU).then(|| self.npu.sample()),
             disk_io: mask
                 .contains(LiveMask::DISK_IO)
@@ -366,9 +378,12 @@ mod tests {
         assert_default::<BatteryLiveSnapshot>();
         assert_default::<GpuEngineKind>();
         assert_default::<GpuEngineSnapshot>();
+        assert_default::<GpuProcessKind>();
+        assert_default::<GpuProcessSnapshot>();
         assert_default::<ProcessDetail>();
         assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
         assert_eq!(GpuEngineKind::default(), GpuEngineKind::Other);
+        assert_eq!(GpuProcessKind::default(), GpuProcessKind::Unknown);
     }
 
     #[test]
@@ -381,6 +396,8 @@ mod tests {
         assert_serialize::<ZramSnapshot>();
         assert_serialize::<GpuEngineKind>();
         assert_serialize::<GpuEngineSnapshot>();
+        assert_serialize::<GpuProcessKind>();
+        assert_serialize::<GpuProcessSnapshot>();
         assert_serialize::<GpuLiveSnapshot>();
         assert_serialize::<NpuLiveSnapshot>();
         assert_serialize::<DiskIoSnapshot>();
@@ -401,6 +418,11 @@ mod tests {
         assert!(!mask.contains(LiveMask::GPU));
         assert_eq!(mask & LiveMask::CPU, LiveMask::CPU);
         assert_eq!(LiveMask::empty(), LiveMask::EMPTY);
+        assert!(LiveMask::ALL.contains(LiveMask::GPU_PROCESSES));
+        assert!(!LiveMask::GPU.contains(LiveMask::GPU_PROCESSES));
+        let both = LiveMask::GPU | LiveMask::GPU_PROCESSES;
+        assert!(both.contains(LiveMask::GPU));
+        assert!(both.contains(LiveMask::GPU_PROCESSES));
     }
 
     #[test]
@@ -453,6 +475,22 @@ mod tests {
                         (0.0..=100.0).contains(&engine.util_pct),
                         "out-of-range engine util: {engine:?}"
                     );
+                }
+                for proc_snap in gpu.processes {
+                    assert!(proc_snap.pid > 0);
+                    if let Some(pct) = proc_snap.util_pct {
+                        assert!(
+                            (0.0..=100.0).contains(&pct),
+                            "out-of-range gpu process util: {proc_snap:?}"
+                        );
+                    }
+                    for engine in proc_snap.engines {
+                        assert!(!engine.name.is_empty());
+                        assert!(
+                            (0.0..=100.0).contains(&engine.util_pct),
+                            "out-of-range gpu process engine util: {engine:?}"
+                        );
+                    }
                 }
             }
         }

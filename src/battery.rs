@@ -281,7 +281,7 @@ pub(crate) fn classify_windows_battery_state(
 
 /// Converts Windows `BATTERY_STATUS` voltage (mV), rate (mW), and `BATTERY_INFORMATION.CycleCount`
 /// into live snapshot units `(power_watts, voltage_v, cycle_count)`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "live"), test))]
 pub(crate) fn compute_windows_battery_electrical(
     voltage_mv: Option<u32>,
     rate_mw: Option<i32>,
@@ -298,7 +298,7 @@ pub(crate) fn compute_windows_battery_electrical(
 }
 
 /// Returns live Windows battery electrical telemetry `(power_watts, voltage_v, cycle_count)`.
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "live"))]
 pub(crate) fn get_windows_battery_electrical() -> (Option<f32>, Option<f32>, Option<u32>) {
     win_battery::first_battery()
         .map(|d| compute_windows_battery_electrical(d.voltage_mv, d.rate_mw, d.cycle_count))

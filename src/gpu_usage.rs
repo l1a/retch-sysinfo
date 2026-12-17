@@ -13,6 +13,55 @@
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[allow(dead_code)]
+pub(crate) const NVML_SUCCESS: std::ffi::c_int = 0;
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) const NVML_ERROR_NOT_FOUND: std::ffi::c_int = 6;
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) const NVML_ERROR_INSUFFICIENT_SIZE: std::ffi::c_int = 7;
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) const NVML_VALUE_NOT_AVAILABLE: u64 = u64::MAX;
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NvmlProcessInfoV1 {
+    pub pid: u32,
+    pub used_gpu_memory: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NvmlProcessInfoV2 {
+    pub pid: u32,
+    pub used_gpu_memory: u64,
+    pub gpu_instance_id: u32,
+    pub compute_instance_id: u32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NvmlProcessUtilizationSample {
+    pub pid: u32,
+    pub timestamp: u64,
+    pub sm_util: u32,
+    pub mem_util: u32,
+    pub enc_util: u32,
+    pub dec_util: u32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NvmlUtilization {
@@ -649,6 +698,24 @@ mod tests {
         assert_eq!(offset_of!(NvmlPciInfo, bus), 20);
         assert_eq!(offset_of!(NvmlPciInfo, device), 24);
         assert_eq!(offset_of!(NvmlPciInfo, bus_id), 36);
+
+        assert_eq!(size_of::<NvmlProcessInfoV1>(), 16);
+        assert_eq!(offset_of!(NvmlProcessInfoV1, pid), 0);
+        assert_eq!(offset_of!(NvmlProcessInfoV1, used_gpu_memory), 8);
+
+        assert_eq!(size_of::<NvmlProcessInfoV2>(), 24);
+        assert_eq!(offset_of!(NvmlProcessInfoV2, pid), 0);
+        assert_eq!(offset_of!(NvmlProcessInfoV2, used_gpu_memory), 8);
+        assert_eq!(offset_of!(NvmlProcessInfoV2, gpu_instance_id), 16);
+        assert_eq!(offset_of!(NvmlProcessInfoV2, compute_instance_id), 20);
+
+        assert_eq!(size_of::<NvmlProcessUtilizationSample>(), 32);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, pid), 0);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, timestamp), 8);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, sm_util), 16);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, mem_util), 20);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, enc_util), 24);
+        assert_eq!(offset_of!(NvmlProcessUtilizationSample, dec_util), 28);
     }
 
     #[test]

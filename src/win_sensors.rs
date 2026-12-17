@@ -44,7 +44,7 @@ pub(crate) struct WinFanReading {
 }
 
 /// Instantaneous power-rail reading produced by native Windows EMI probes.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "live"), test))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WinPowerReading {
     pub source: String,
@@ -53,6 +53,7 @@ pub(crate) struct WinPowerReading {
 }
 
 /// Parsed channel metadata from an `EMI_METADATA_V1` or `EMI_METADATA_V2` payload.
+#[cfg(any(feature = "live", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EmiChannelMeta {
     pub name: String,
@@ -123,6 +124,7 @@ pub(crate) struct StorageTemperatureDataDescriptorHeader {
 }
 
 /// `EMI_CHANNEL_MEASUREMENT_DATA` from `emi.h` (16 bytes).
+#[cfg(any(feature = "live", test))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EmiChannelMeasurementData {
@@ -138,10 +140,13 @@ const PERF_TYPE_COUNTERSET: u32 = 6;
 const STORAGE_TEMP_HEADER_SIZE: usize = 24;
 const STORAGE_TEMP_INFO_SIZE: usize = 16;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "live"))]
 const EMI_UNIT_PICOWATT_HOURS: u32 = 0;
+#[cfg(any(feature = "live", test))]
 const EMI_V1_HEADER_SIZE: usize = 72;
+#[cfg(any(feature = "live", test))]
 const EMI_V2_HEADER_SIZE: usize = 68;
+#[cfg(any(feature = "live", test))]
 const EMI_V2_CHANNEL_HEADER_SIZE: usize = 6;
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -457,6 +462,7 @@ pub(crate) fn parse_storage_temperature_descriptor(buf: &[u8], chip: &str) -> Ve
 }
 
 /// Parses an `EMI_METADATA_V1` buffer from `IOCTL_EMI_GET_METADATA`.
+#[cfg(any(feature = "live", test))]
 pub(crate) fn parse_emi_metadata_v1(buf: &[u8]) -> Option<Vec<EmiChannelMeta>> {
     if buf.len() < EMI_V1_HEADER_SIZE {
         return None;
@@ -474,6 +480,7 @@ pub(crate) fn parse_emi_metadata_v1(buf: &[u8]) -> Option<Vec<EmiChannelMeta>> {
 ///
 /// Channels are packed back-to-back with stride `6 + ChannelNameSize` (no 4-byte inter-channel
 /// padding), matching `EMI_CHANNEL_V2_NEXT_CHANNEL` in `emi.h` and live multi-channel captures.
+#[cfg(any(feature = "live", test))]
 pub(crate) fn parse_emi_metadata_v2(buf: &[u8]) -> Option<Vec<EmiChannelMeta>> {
     if buf.len() < EMI_V2_HEADER_SIZE {
         return None;
@@ -503,6 +510,7 @@ pub(crate) fn parse_emi_metadata_v2(buf: &[u8]) -> Option<Vec<EmiChannelMeta>> {
 
 /// Computes average power draw in watts between two `EMI_CHANNEL_MEASUREMENT_DATA` samples
 /// (`AbsoluteEnergy` in picowatt-hours, `AbsoluteTime` in 100-ns ticks).
+#[cfg(any(feature = "live", test))]
 pub(crate) fn compute_emi_watts(
     prev_energy_pwh: u64,
     prev_time_100ns: u64,
@@ -521,6 +529,7 @@ pub(crate) fn compute_emi_watts(
 
 /// Normalizes a Windows EMI channel identifier (for example `RAPL_Package0_PKG` or
 /// `RAPL_Package0_Core3_CORE`) into `(source, label)` so package rails sort ahead of core rails.
+#[cfg(any(feature = "live", test))]
 pub(crate) fn format_emi_channel_label(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("RAPL_Package") {
@@ -570,6 +579,7 @@ pub(crate) fn format_windows_temp_line(
 #[cfg(target_os = "windows")]
 mod os {
     use super::*;
+    #[cfg(feature = "live")]
     use crate::win_setupapi::Guid;
     use std::ffi::{c_void, OsStr};
     use std::mem::size_of;
@@ -578,6 +588,7 @@ mod os {
 
     type Handle = *mut c_void;
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    #[cfg(feature = "live")]
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
@@ -597,6 +608,7 @@ mod os {
         data4: [0x8b, 0xc2, 0x96, 0x44, 0x38, 0x88, 0xfe, 0x6b],
     };
 
+    #[cfg(feature = "live")]
     const GUID_DEVICE_ENERGY_METER: Guid = Guid {
         data1: 0x45bd_8344,
         data2: 0x7ed6,
@@ -611,9 +623,13 @@ mod os {
     const BUS_TYPE_NVME: u32 = 17;
     const MAX_STORAGE_DRIVES: u32 = 16;
 
+    #[cfg(feature = "live")]
     const IOCTL_EMI_GET_VERSION: u32 = 0x0022_4000;
+    #[cfg(feature = "live")]
     const IOCTL_EMI_GET_METADATA_SIZE: u32 = 0x0022_4004;
+    #[cfg(feature = "live")]
     const IOCTL_EMI_GET_METADATA: u32 = 0x0022_4008;
+    #[cfg(feature = "live")]
     const IOCTL_EMI_GET_MEASUREMENT: u32 = 0x0022_400C;
 
     #[link(name = "advapi32")]
@@ -887,12 +903,14 @@ mod os {
         ok != 0 && returned >= 32 && read_u32_le(&buf, 28) == Some(BUS_TYPE_NVME)
     }
 
+    #[cfg(feature = "live")]
     struct EmiDevice {
         handle: Handle,
         channels: Vec<(String, String, u32)>,
         prev: Vec<Option<EmiChannelMeasurementData>>,
     }
 
+    #[cfg(feature = "live")]
     impl Drop for EmiDevice {
         fn drop(&mut self) {
             if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
@@ -904,6 +922,7 @@ mod os {
         }
     }
 
+    #[cfg(feature = "live")]
     impl EmiDevice {
         fn read_measurements(&self) -> Option<Vec<EmiChannelMeasurementData>> {
             let count = self.channels.len();
@@ -936,10 +955,12 @@ mod os {
     }
 
     /// Persistent `GUID_DEVICE_ENERGY_METER` sampler emitting live RAPL watts from energy deltas.
+    #[cfg(feature = "live")]
     pub(crate) struct WinEmiSampler {
         devices: Vec<EmiDevice>,
     }
 
+    #[cfg(feature = "live")]
     impl WinEmiSampler {
         /// Opens all unprivileged Windows energy meter interfaces and captures baseline counters.
         pub(crate) fn open() -> Option<Self> {
@@ -1027,6 +1048,7 @@ mod os {
         }
     }
 
+    #[cfg(feature = "live")]
     fn query_emi_metadata(handle: Handle) -> Option<Vec<EmiChannelMeta>> {
         let mut ver_buf = [0u8; 4];
         let mut returned: u32 = 0;
@@ -1115,9 +1137,9 @@ mod os {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use os::{
-    read_windows_storage_temperatures, windows_temp_lines, WinEmiSampler, WinPerfThermalQuery,
-};
+pub(crate) use os::windows_temp_lines;
+#[cfg(all(target_os = "windows", feature = "live"))]
+pub(crate) use os::{read_windows_storage_temperatures, WinEmiSampler, WinPerfThermalQuery};
 
 #[cfg(test)]
 mod tests {
