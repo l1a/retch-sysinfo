@@ -41,8 +41,9 @@ pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
 pub use npu::NpuLiveSnapshot;
 pub use process::{
-    inspect_process, send_process_signal, ProcessDetail, ProcessSignal, ProcessSnapshot,
-    ProcessState, SignalError,
+    inspect_process, inspect_process_env, send_process_signal, ProcessDetail, ProcessEnvVar,
+    ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, SignalError, SocketProtocol,
+    SocketState,
 };
 pub use sensors::{
     BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
@@ -381,6 +382,10 @@ mod tests {
         assert_default::<GpuProcessKind>();
         assert_default::<GpuProcessSnapshot>();
         assert_default::<ProcessDetail>();
+        assert_default::<ProcessEnvVar>();
+        assert_default::<ProcessSocket>();
+        assert_default::<SocketProtocol>();
+        assert_default::<SocketState>();
         assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
         assert_eq!(GpuEngineKind::default(), GpuEngineKind::Other);
         assert_eq!(GpuProcessKind::default(), GpuProcessKind::Unknown);
@@ -408,6 +413,10 @@ mod tests {
         assert_serialize::<ProcessState>();
         assert_serialize::<ProcessSnapshot>();
         assert_serialize::<ProcessDetail>();
+        assert_serialize::<ProcessEnvVar>();
+        assert_serialize::<ProcessSocket>();
+        assert_serialize::<SocketProtocol>();
+        assert_serialize::<SocketState>();
     }
 
     #[test]

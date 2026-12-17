@@ -5033,6 +5033,118 @@ pub(crate) struct MacProcDetailRaw {
     pub io_write_bytes: Option<u64>,
     pub io_wchar_bytes: Option<u64>,
     pub open_fds: Option<u32>,
+    pub sockets: Vec<crate::live::ProcessSocket>,
+    pub unix_sockets: Option<u32>,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+struct SockbufInfo {
+    sbi_cc: u32,
+    sbi_hiwat: u32,
+    sbi_mbcnt: u32,
+    sbi_mbmax: u32,
+    sbi_lowat: u32,
+    sbi_flags: i16,
+    sbi_timeo: i16,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InV4Info {
+    in4_tos: u8,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InV6Info {
+    in6_hlim: u8,
+    in6_cksum: i32,
+    in6_ifindex: u16,
+    in6_hops: i16,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InSockInfo {
+    insi_fport: i32,
+    insi_lport: i32,
+    insi_gencnt: u64,
+    insi_flags: u32,
+    insi_flow: u32,
+    insi_vflag: u8,
+    insi_ip_ttl: u8,
+    rfu_1: u32,
+    insi_faddr: [u8; 16],
+    insi_laddr: [u8; 16],
+    insi_v4: InV4Info,
+    insi_v6: InV6Info,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcpSockInfo {
+    tcpsi_ini: InSockInfo,
+    tcpsi_state: i32,
+    tcpsi_timer: [i32; 4],
+    tcpsi_mss: i32,
+    tcpsi_flags: u32,
+    rfu_1: u32,
+    tcpsi_tp: u64,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+union SocketProtoUnion {
+    pri_in: InSockInfo,
+    pri_tcp: TcpSockInfo,
+    raw: [u64; 66],
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+struct SocketInfo {
+    soi_stat: libc::vinfo_stat,
+    soi_so: u64,
+    soi_pcb: u64,
+    soi_type: i32,
+    soi_protocol: i32,
+    soi_family: i32,
+    soi_options: i16,
+    soi_linger: i16,
+    soi_state: i16,
+    soi_qlen: i16,
+    soi_incqlen: i16,
+    soi_qlimit: i16,
+    soi_timeo: i16,
+    soi_error: u16,
+    soi_oobmark: u32,
+    soi_rcv: SockbufInfo,
+    soi_snd: SockbufInfo,
+    soi_kind: i32,
+    rfu_1: u32,
+    soi_proto: SocketProtoUnion,
+}
+
+#[cfg(feature = "live")]
+#[repr(C)]
+struct SocketFdInfo {
+    pfi: ProcFileInfo,
+    psi: SocketInfo,
 }
 
 #[cfg(feature = "live")]
@@ -5073,21 +5185,121 @@ fn get_proc_vnode_paths(pid: i32) -> (Option<String>, Option<String>) {
 }
 
 #[cfg(feature = "live")]
-fn get_proc_open_fd_count(pid: i32) -> Option<u32> {
+fn get_proc_fds_and_sockets(
+    pid: i32,
+) -> (Option<u32>, Vec<crate::live::ProcessSocket>, Option<u32>) {
+    const MAX_FDS: usize = 65_536;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_IN: i32 = 1;
+    const SOCKINFO_TCP: i32 = 2;
+    const SOCKINFO_UN: i32 = 3;
+
     // SAFETY: Passing a null buffer and size 0 asks `proc_pidinfo` for required buffer bytes.
-    let ret = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
-    if ret <= 0 {
-        return None;
+    let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return (None, Vec::new(), None);
     }
     let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
     if entry_size == 0 {
-        return None;
+        return (None, Vec::new(), None);
     }
-    Some((ret as usize / entry_size) as u32)
+    let fd_count_est = (needed as usize / entry_size).min(MAX_FDS);
+    let cap = fd_count_est.saturating_add(16).min(MAX_FDS);
+    let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
+    let buf_bytes = (cap * entry_size) as libc::c_int;
+    // SAFETY: `fds` has capacity for `cap` `proc_fdinfo` entries (`buf_bytes` writable bytes).
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast::<c_void>(),
+            buf_bytes,
+        )
+    };
+    if got <= 0 {
+        return (Some(fd_count_est as u32), Vec::new(), None);
+    }
+    let actual = (got as usize / entry_size).min(cap);
+    // SAFETY: `proc_pidinfo` wrote `actual` initialized `proc_fdinfo` entries.
+    unsafe {
+        fds.set_len(actual);
+    }
+
+    let mut sockets = Vec::new();
+    let mut unix_handles = std::collections::HashSet::new();
+    let sock_size = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
+    for fd in &fds {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        // SAFETY: `SocketFdInfo` is a plain C struct; zero-initializing it is valid.
+        let mut sinfo: SocketFdInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: `sinfo` is writable for `sock_size` bytes.
+        let ret = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                (&raw mut sinfo).cast::<c_void>(),
+                sock_size,
+            )
+        };
+        if ret != sock_size {
+            continue;
+        }
+        match sinfo.psi.soi_kind {
+            SOCKINFO_UN => {
+                unix_handles.insert(sinfo.psi.soi_so);
+            }
+            SOCKINFO_TCP => {
+                // SAFETY: `soi_kind == SOCKINFO_TCP` selects the `pri_tcp` union member.
+                let tcp = unsafe { sinfo.psi.soi_proto.pri_tcp };
+                let ini = tcp.tcpsi_ini;
+                if let Some(sock) = crate::live::process::decode_macos_socket_fields(
+                    sinfo.psi.soi_kind,
+                    sinfo.psi.soi_family,
+                    sinfo.psi.soi_protocol,
+                    ini.insi_vflag,
+                    ini.insi_lport,
+                    ini.insi_fport,
+                    ini.insi_laddr,
+                    ini.insi_faddr,
+                    tcp.tcpsi_state,
+                ) {
+                    sockets.push(sock);
+                }
+            }
+            SOCKINFO_IN => {
+                // SAFETY: `soi_kind == SOCKINFO_IN` selects the `pri_in` union member.
+                let ini = unsafe { sinfo.psi.soi_proto.pri_in };
+                if let Some(sock) = crate::live::process::decode_macos_socket_fields(
+                    sinfo.psi.soi_kind,
+                    sinfo.psi.soi_family,
+                    sinfo.psi.soi_protocol,
+                    ini.insi_vflag,
+                    ini.insi_lport,
+                    ini.insi_fport,
+                    ini.insi_laddr,
+                    ini.insi_faddr,
+                    0,
+                ) {
+                    sockets.push(sock);
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::live::process::sort_and_dedup_sockets(&mut sockets);
+    (
+        Some(actual as u32),
+        sockets,
+        Some(unix_handles.len() as u32),
+    )
 }
 
 #[cfg(feature = "live")]
-fn get_proc_cmdline_and_env_count(pid: i32) -> (Option<String>, Option<u32>) {
+fn read_proc_kern_procargs2(pid: i32) -> Option<Vec<u8>> {
     const MAX_PROCARGS_BYTES: usize = 256 * 1024;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut len: usize = 0;
@@ -5103,7 +5315,7 @@ fn get_proc_cmdline_and_env_count(pid: i32) -> (Option<String>, Option<u32>) {
         )
     };
     if rc != 0 || len < 4 {
-        return (None, None);
+        return None;
     }
     let alloc = len.min(MAX_PROCARGS_BYTES);
     let mut buf = vec![0u8; alloc];
@@ -5120,10 +5332,41 @@ fn get_proc_cmdline_and_env_count(pid: i32) -> (Option<String>, Option<u32>) {
         )
     };
     if rc != 0 || out_len < 4 {
-        return (None, None);
+        return None;
     }
     buf.truncate(out_len.min(buf.len()));
-    crate::live::process::parse_macos_kern_procargs2(&buf)
+    Some(buf)
+}
+
+#[cfg(feature = "live")]
+fn get_proc_cmdline_and_env_count(pid: i32) -> (Option<String>, Option<u32>) {
+    match read_proc_kern_procargs2(pid) {
+        Some(buf) => crate::live::process::parse_macos_kern_procargs2(&buf),
+        None => (None, None),
+    }
+}
+
+/// Reads environment variables for a single macOS process via `KERN_PROCARGS2`, guarded against PID reuse.
+#[cfg(feature = "live")]
+pub(crate) fn inspect_proc_env_macos(
+    pid: i32,
+    expected_start_id: Option<u64>,
+) -> Option<Vec<crate::live::ProcessEnvVar>> {
+    if pid <= 0 {
+        return None;
+    }
+    let start_id = get_proc_start_id(pid)?;
+    if let Some(expected) = expected_start_id {
+        if start_id != expected {
+            return None;
+        }
+    }
+    let buf = read_proc_kern_procargs2(pid)?;
+    let vars = crate::live::process::parse_macos_kern_procargs2_env(&buf)?;
+    if get_proc_start_id(pid) != Some(start_id) {
+        return None;
+    }
+    Some(vars)
 }
 
 /// Inspects detailed live attributes for a single macOS process, guarding against PID reuse.
@@ -5153,7 +5396,7 @@ pub(crate) fn inspect_proc_macos(
     let exe = get_proc_pidpath(pid);
     let (cwd, root) = get_proc_vnode_paths(pid);
     let (cmdline, env_count) = get_proc_cmdline_and_env_count(pid);
-    let open_fds = get_proc_open_fd_count(pid);
+    let (open_fds, sockets, unix_sockets) = get_proc_fds_and_sockets(pid);
     // SAFETY: `getsid` accepts a plain integer PID and returns -1 on failure.
     let sid_raw = unsafe { libc::getsid(pid) };
     let sid = (sid_raw >= 0).then_some(sid_raw as u32);
@@ -5202,6 +5445,8 @@ pub(crate) fn inspect_proc_macos(
         io_write_bytes: rusage_ok.then_some(rusage.ri_diskio_byteswritten),
         io_wchar_bytes: rusage_ok.then_some(rusage.ri_logical_writes),
         open_fds,
+        sockets,
+        unix_sockets,
     })
 }
 
@@ -5802,5 +6047,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn macos_socket_fdinfo_layout_matches_xnu_abi() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<ProcFileInfo>(), 24);
+        assert_eq!(size_of::<SockbufInfo>(), 24);
+        assert_eq!(size_of::<InSockInfo>(), 80);
+        assert_eq!(size_of::<TcpSockInfo>(), 120);
+        assert_eq!(size_of::<SocketInfo>(), 768);
+        assert_eq!(size_of::<SocketFdInfo>(), 792);
+        assert_eq!(offset_of!(SocketFdInfo, psi), 24);
+        assert_eq!(offset_of!(SocketInfo, soi_so), 136);
+        assert_eq!(offset_of!(SocketInfo, soi_family), 160);
+        assert_eq!(offset_of!(SocketInfo, soi_kind), 232);
+        assert_eq!(offset_of!(SocketInfo, soi_proto), 240);
+        assert_eq!(offset_of!(InSockInfo, insi_vflag), 24);
+        assert_eq!(offset_of!(InSockInfo, insi_faddr), 32);
+        assert_eq!(offset_of!(InSockInfo, insi_laddr), 48);
+        assert_eq!(offset_of!(TcpSockInfo, tcpsi_state), 80);
     }
 }

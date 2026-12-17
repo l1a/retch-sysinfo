@@ -76,12 +76,13 @@ pub use gpu::{detect_gpus, GpuInfo};
 pub use gpu_api::{detect_gpu_apis, GpuApis};
 #[cfg(feature = "live")]
 pub use live::{
-    inspect_process, send_process_signal, BatteryLiveSnapshot, CoreKind, CoreSnapshot, CpuSnapshot,
-    CpuTopology, CpuUsage, DiskIoSnapshot, FanReading, FilesystemSnapshot, GpuEngineKind,
-    GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind, GpuProcessSnapshot, LiveCollector,
-    LiveMask, LiveOptions, LiveSnapshot, MemorySnapshot, NetIoSnapshot, NpuLiveSnapshot,
-    PowerReading, ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState, SensorCategory,
-    SensorsSnapshot, SignalError, StaticHardware, TempReading, ZramSnapshot,
+    inspect_process, inspect_process_env, send_process_signal, BatteryLiveSnapshot, CoreKind,
+    CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage, DiskIoSnapshot, FanReading,
+    FilesystemSnapshot, GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind,
+    GpuProcessSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, MemorySnapshot,
+    NetIoSnapshot, NpuLiveSnapshot, PowerReading, ProcessDetail, ProcessEnvVar, ProcessSignal,
+    ProcessSnapshot, ProcessSocket, ProcessState, SensorCategory, SensorsSnapshot, SignalError,
+    SocketProtocol, SocketState, StaticHardware, TempReading, ZramSnapshot,
 };
 pub use media::{detect_media, detect_media_info, MediaInfo};
 pub use network::NetworkInterface;

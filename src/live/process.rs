@@ -169,6 +169,137 @@ pub struct ProcessDetail {
     pub tracer_pid: Option<u32>,
     /// Count of environment variables exposed by the process (values are never exposed).
     pub env_count: Option<u32>,
+    /// Active IPv4/IPv6 TCP and UDP sockets owned by the process, sorted and deduplicated.
+    #[serde(default)]
+    pub sockets: Vec<ProcessSocket>,
+    /// Count of open Unix domain sockets owned by the process, when reported.
+    #[serde(default)]
+    pub unix_sockets: Option<u32>,
+}
+
+/// Single key/value environment variable returned on demand by [`inspect_process_env`].
+///
+/// Kept separate from [`ProcessDetail`] and [`crate::live::LiveSnapshot`] so secrets never
+/// enter headless JSON output or background polling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProcessEnvVar {
+    /// Environment variable name (non-empty).
+    pub key: String,
+    /// Raw environment variable value (may be empty).
+    pub value: String,
+}
+
+/// Transport protocol and address family for a [`ProcessSocket`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[non_exhaustive]
+pub enum SocketProtocol {
+    /// IPv4 TCP socket.
+    #[default]
+    Tcp,
+    /// IPv6 TCP socket.
+    Tcp6,
+    /// IPv4 UDP socket.
+    Udp,
+    /// IPv6 UDP socket.
+    Udp6,
+}
+
+/// Normalized connection state for a [`ProcessSocket`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[non_exhaustive]
+pub enum SocketState {
+    /// Listening for incoming connections.
+    Listen,
+    /// Active connected session.
+    Established,
+    /// Client connection initiation sent (`SYN_SENT`).
+    SynSent,
+    /// Incoming connection request received (`SYN_RECV`).
+    SynRecv,
+    /// Local half-close initiated (`FIN_WAIT1`).
+    FinWait1,
+    /// Local half-close acknowledged (`FIN_WAIT2`).
+    FinWait2,
+    /// Waiting after close before reuse (`TIME_WAIT`).
+    TimeWait,
+    /// Unbound or closed socket.
+    Close,
+    /// Remote half-close received (`CLOSE_WAIT`).
+    CloseWait,
+    /// Awaiting final acknowledgment after close (`LAST_ACK`).
+    LastAck,
+    /// Simultaneous close exchange (`CLOSING`).
+    Closing,
+    /// Bound UDP socket with no fixed remote peer.
+    Bound,
+    /// Any unrecognized or platform-specific state.
+    #[default]
+    Other,
+}
+
+/// Single IPv4 or IPv6 TCP/UDP socket owned by an inspected process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProcessSocket {
+    /// Transport protocol and IP family.
+    pub protocol: SocketProtocol,
+    /// Bound local IP address.
+    pub local_addr: std::net::IpAddr,
+    /// Bound local port number.
+    pub local_port: u16,
+    /// Connected remote IP address (`None` for listening or unconnected sockets).
+    pub remote_addr: Option<std::net::IpAddr>,
+    /// Connected remote port number (`None` for listening or unconnected sockets).
+    pub remote_port: Option<u16>,
+    /// Normalized socket state.
+    pub state: SocketState,
+}
+
+impl Default for ProcessSocket {
+    fn default() -> Self {
+        Self {
+            protocol: SocketProtocol::default(),
+            local_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            local_port: 0,
+            remote_addr: None,
+            remote_port: None,
+            state: SocketState::default(),
+        }
+    }
+}
+
+/// Reads environment variables on demand for a single running process.
+///
+/// Kept intentionally separate from [`inspect_process`] and [`ProcessDetail`] so sensitive
+/// values never enter headless `--json`/`--jsonl` output or background telemetry snapshots.
+/// When `expected_start_id` is `Some`, returns `None` if the target PID no longer matches
+/// that start-time identity (checked both before and after reading).
+pub fn inspect_process_env(pid: u32, expected_start_id: Option<u64>) -> Option<Vec<ProcessEnvVar>> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inspect_process_env_linux(pid, expected_start_id)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        inspect_process_env_macos(pid, expected_start_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        inspect_process_env_windows(pid, expected_start_id)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pid, expected_start_id);
+        None
+    }
 }
 
 /// Inspects detailed on-demand metadata for a single running process.
@@ -422,9 +553,77 @@ mod win_proc {
     use std::ffi::c_void;
 
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_VM_READ: u32 = 0x0010;
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+    const UDP_TABLE_OWNER_PID: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct MibTcpRowOwnerPid {
+        dw_state: u32,
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_remote_addr: u32,
+        dw_remote_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct MibTcp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        uc_remote_addr: [u8; 16],
+        dw_remote_scope_id: u32,
+        dw_remote_port: u32,
+        dw_state: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct MibUdpRowOwnerPid {
+        dw_local_addr: u32,
+        dw_local_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct MibUdp6RowOwnerPid {
+        uc_local_addr: [u8; 16],
+        dw_local_scope_id: u32,
+        dw_local_port: u32,
+        dw_owning_pid: u32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut c_void,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+        fn GetExtendedUdpTable(
+            p_udp_table: *mut c_void,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -622,6 +821,8 @@ mod win_proc {
             }
         }
 
+        detail.sockets = query_process_sockets(pid);
+
         // Re-verify creation time after auxiliary queries so PID reuse cannot mix snapshots.
         let mut creation2 = FileTime::default();
         // SAFETY: All four `FileTime` pointers refer to valid writable stack storage.
@@ -631,6 +832,186 @@ mod win_proc {
             return None;
         }
         Some(detail)
+    }
+
+    fn query_mib_table(mut call: impl FnMut(*mut c_void, *mut u32) -> u32) -> Option<Vec<u32>> {
+        let mut size: u32 = 0;
+        let rc = call(std::ptr::null_mut(), &mut size);
+        if rc != ERROR_INSUFFICIENT_BUFFER && rc != 0 {
+            return None;
+        }
+        if size < 4 {
+            return None;
+        }
+        for _ in 0..3 {
+            let words = (size as usize).div_ceil(4);
+            let mut buf = vec![0u32; words];
+            let mut out_size = (buf.len() * 4) as u32;
+            let rc = call(buf.as_mut_ptr().cast::<c_void>(), &mut out_size);
+            if rc == 0 {
+                return Some(buf);
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                return None;
+            }
+            size = out_size.max(size.saturating_mul(2));
+        }
+        None
+    }
+
+    fn iter_mib_rows<R: Copy>(buf: &[u32], mut f: impl FnMut(R)) {
+        let Some(&count_u32) = buf.first() else {
+            return;
+        };
+        let count = count_u32 as usize;
+        let row_size = std::mem::size_of::<R>();
+        let bytes_avail = buf.len().saturating_mul(4).saturating_sub(4);
+        if count
+            .checked_mul(row_size)
+            .is_none_or(|need| need > bytes_avail)
+        {
+            return;
+        }
+        // SAFETY: Bounds check above confirms `buf` holds `4 + count * size_of::<R>()` bytes.
+        unsafe {
+            let base = buf.as_ptr().cast::<u8>().add(4);
+            for i in 0..count {
+                let row = std::ptr::read_unaligned(base.add(i * row_size).cast::<R>());
+                f(row);
+            }
+        }
+    }
+
+    fn query_process_sockets(pid: u32) -> Vec<super::ProcessSocket> {
+        let mut sockets = Vec::new();
+        if let Some(buf) = query_mib_table(|ptr, sz| {
+            // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
+            unsafe { GetExtendedTcpTable(ptr, sz, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) }
+        }) {
+            iter_mib_rows::<MibTcpRowOwnerPid>(&buf, |row| {
+                if row.dw_owning_pid == pid {
+                    sockets.push(super::decode_windows_tcp4_row(
+                        row.dw_state,
+                        row.dw_local_addr,
+                        row.dw_local_port,
+                        row.dw_remote_addr,
+                        row.dw_remote_port,
+                    ));
+                }
+            });
+        }
+        if let Some(buf) = query_mib_table(|ptr, sz| {
+            // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
+            unsafe { GetExtendedTcpTable(ptr, sz, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) }
+        }) {
+            iter_mib_rows::<MibTcp6RowOwnerPid>(&buf, |row| {
+                if row.dw_owning_pid == pid {
+                    sockets.push(super::decode_windows_tcp6_row(
+                        row.dw_state,
+                        row.uc_local_addr,
+                        row.dw_local_port,
+                        row.uc_remote_addr,
+                        row.dw_remote_port,
+                    ));
+                }
+            });
+        }
+        if let Some(buf) = query_mib_table(|ptr, sz| {
+            // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
+            unsafe { GetExtendedUdpTable(ptr, sz, 0, AF_INET, UDP_TABLE_OWNER_PID, 0) }
+        }) {
+            iter_mib_rows::<MibUdpRowOwnerPid>(&buf, |row| {
+                if row.dw_owning_pid == pid {
+                    sockets.push(super::decode_windows_udp4_row(
+                        row.dw_local_addr,
+                        row.dw_local_port,
+                    ));
+                }
+            });
+        }
+        if let Some(buf) = query_mib_table(|ptr, sz| {
+            // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
+            unsafe { GetExtendedUdpTable(ptr, sz, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0) }
+        }) {
+            iter_mib_rows::<MibUdp6RowOwnerPid>(&buf, |row| {
+                if row.dw_owning_pid == pid {
+                    sockets.push(super::decode_windows_udp6_row(
+                        row.uc_local_addr,
+                        row.dw_local_port,
+                    ));
+                }
+            });
+        }
+        super::sort_and_dedup_sockets(&mut sockets);
+        sockets
+    }
+
+    pub(super) fn inspect_env(
+        pid: u32,
+        expected_start_id: Option<u64>,
+    ) -> Option<Vec<super::ProcessEnvVar>> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: Querying creation time requires only `PROCESS_QUERY_LIMITED_INFORMATION`.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        let filetime_to_u64 = |ft: &FileTime| (u64::from(ft.high) << 32) | u64::from(ft.low);
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: All four `FileTime` pointers refer to valid writable stack storage.
+        let times_ok =
+            unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) };
+        if times_ok == 0 {
+            return None;
+        }
+        let start_id = filetime_to_u64(&creation);
+        if let Some(expected) = expected_start_id {
+            if start_id != expected {
+                return None;
+            }
+        }
+
+        let mut sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()).ok()?;
+        let target = sysinfo::Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_environ(sysinfo::UpdateKind::Always)
+                .without_tasks(),
+        );
+        let proc_ = sys.process(target)?;
+        let raw_env = proc_.environ();
+        if raw_env.is_empty() {
+            // Distinguish genuinely empty env from insufficient read permissions.
+            // SAFETY: Probing read access with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`.
+            let probe = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+            if probe.is_null() {
+                return None;
+            }
+            let _probe_handle = OwnedHandle(probe);
+        }
+        let mut vars: Vec<super::ProcessEnvVar> = raw_env
+            .iter()
+            .filter_map(|entry| super::parse_env_entry(&entry.to_string_lossy()))
+            .collect();
+        super::sort_env_vars(&mut vars);
+
+        // Re-verify creation time after reading PEB environ to guard against PID reuse.
+        let mut creation2 = FileTime::default();
+        // SAFETY: All four `FileTime` pointers refer to valid writable stack storage.
+        let verify_ok =
+            unsafe { GetProcessTimes(handle.0, &mut creation2, &mut exit, &mut kernel, &mut user) };
+        if verify_ok == 0 || filetime_to_u64(&creation2) != start_id {
+            return None;
+        }
+        Some(vars)
     }
 
     pub(super) fn send_signal(
@@ -694,6 +1075,14 @@ fn send_signal_windows(
 #[cfg(target_os = "windows")]
 fn inspect_process_windows(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
     win_proc::inspect(pid, expected_start_id)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_process_env_windows(
+    pid: u32,
+    expected_start_id: Option<u64>,
+) -> Option<Vec<ProcessEnvVar>> {
+    win_proc::inspect_env(pid, expected_start_id)
 }
 
 /// Parsed fields extracted from Linux `/proc/<pid>/stat`.
@@ -1181,6 +1570,426 @@ pub(crate) fn count_linux_environ(raw: &[u8]) -> u32 {
     raw.split(|&b| b == 0).filter(|s| !s.is_empty()).count() as u32
 }
 
+/// Parses a single `KEY=VALUE` environment entry, skipping malformed entries and empty keys
+/// (including Windows drive pseudo-entries like `=C:=...`).
+pub(crate) fn parse_env_entry(entry: &str) -> Option<ProcessEnvVar> {
+    let (key, value) = entry.split_once('=')?;
+    if key.is_empty() {
+        return None;
+    }
+    Some(ProcessEnvVar {
+        key: key.to_string(),
+        value: value.to_string(),
+    })
+}
+
+/// Sorts environment variables deterministically by key then value.
+pub(crate) fn sort_env_vars(vars: &mut [ProcessEnvVar]) {
+    vars.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.value.cmp(&b.value)));
+}
+
+/// Parses NUL-delimited Linux `/proc/<pid>/environ` bytes into sorted [`ProcessEnvVar`] pairs.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_environ(raw: &[u8]) -> Vec<ProcessEnvVar> {
+    let mut vars: Vec<ProcessEnvVar> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| parse_env_entry(&String::from_utf8_lossy(s)))
+        .collect();
+    sort_env_vars(&mut vars);
+    vars
+}
+
+/// Returns a deterministic display priority for socket states (`Listen` and `Established` first).
+fn socket_state_rank(state: SocketState) -> u8 {
+    match state {
+        SocketState::Listen => 0,
+        SocketState::Established => 1,
+        SocketState::SynSent | SocketState::SynRecv => 2,
+        SocketState::FinWait1
+        | SocketState::FinWait2
+        | SocketState::CloseWait
+        | SocketState::Closing
+        | SocketState::LastAck
+        | SocketState::TimeWait => 3,
+        SocketState::Bound => 4,
+        SocketState::Close => 5,
+        SocketState::Other => 6,
+    }
+}
+
+/// Sorts sockets deterministically and deduplicates identical rows (e.g. `dup()`'d descriptors).
+pub(crate) fn sort_and_dedup_sockets(sockets: &mut Vec<ProcessSocket>) {
+    sockets.sort_by(|a, b| {
+        socket_state_rank(a.state)
+            .cmp(&socket_state_rank(b.state))
+            .then_with(|| a.state.cmp(&b.state))
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.local_port.cmp(&b.local_port))
+            .then_with(|| a.remote_port.cmp(&b.remote_port))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+            .then_with(|| a.remote_addr.cmp(&b.remote_addr))
+    });
+    sockets.dedup();
+}
+
+/// Normalizes remote endpoints so listeners and unconnected sockets omit `0.0.0.0:0` / `[::]:0`.
+fn normalize_remote(
+    state: SocketState,
+    addr: std::net::IpAddr,
+    port: u16,
+) -> (Option<std::net::IpAddr>, Option<u16>) {
+    if state == SocketState::Listen || (port == 0 && addr.is_unspecified()) {
+        (None, None)
+    } else {
+        (Some(addr), Some(port))
+    }
+}
+
+/// Extracts the numeric inode from a Linux `/proc/<pid>/fd/*` symlink target like `socket:[12345]`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_socket_inode(link: &str) -> Option<u64> {
+    link.strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse::<u64>()
+        .ok()
+}
+
+/// Decodes an 8-hex-digit Linux `/proc/net/{tcp,udp}` IPv4 address stored in host byte order.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_linux_ipv4_hex(hex: &str) -> Option<std::net::Ipv4Addr> {
+    if hex.len() != 8 {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(std::net::Ipv4Addr::from(val.to_ne_bytes()))
+}
+
+/// Decodes a 32-hex-digit Linux `/proc/net/{tcp6,udp6}` IPv6 address (four host-order `u32` words).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_linux_ipv6_hex(hex: &str) -> Option<std::net::Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for i in 0..4 {
+        let word = u32::from_str_radix(&hex[i * 8..(i + 1) * 8], 16).ok()?;
+        bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    Some(std::net::Ipv6Addr::from(bytes))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn map_linux_socket_state(proto: SocketProtocol, state_hex: &str, local_port: u16) -> SocketState {
+    match state_hex {
+        "01" => SocketState::Established,
+        "02" => SocketState::SynSent,
+        "03" => SocketState::SynRecv,
+        "04" => SocketState::FinWait1,
+        "05" => SocketState::FinWait2,
+        "06" => SocketState::TimeWait,
+        "07" => {
+            if matches!(proto, SocketProtocol::Udp | SocketProtocol::Udp6) && local_port > 0 {
+                SocketState::Bound
+            } else {
+                SocketState::Close
+            }
+        }
+        "08" => SocketState::CloseWait,
+        "09" => SocketState::LastAck,
+        "0A" | "0a" => SocketState::Listen,
+        "0B" | "0b" => SocketState::Closing,
+        _ => SocketState::Other,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_endpoint(token: &str, is_v6: bool) -> Option<(std::net::IpAddr, u16)> {
+    let (addr_hex, port_hex) = token.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let addr = if is_v6 {
+        std::net::IpAddr::V6(decode_linux_ipv6_hex(addr_hex)?)
+    } else {
+        std::net::IpAddr::V4(decode_linux_ipv4_hex(addr_hex)?)
+    };
+    Some((addr, port))
+}
+
+/// Parses Linux `/proc/{pid}/net/{tcp,tcp6,udp,udp6}`, keeping only rows whose inode is in `inodes`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_net(
+    content: &str,
+    proto: SocketProtocol,
+    inodes: &std::collections::HashSet<u64>,
+) -> Vec<ProcessSocket> {
+    if inodes.is_empty() {
+        return Vec::new();
+    }
+    let is_v6 = matches!(proto, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let Ok(inode) = cols[9].parse::<u64>() else {
+            continue;
+        };
+        if !inodes.contains(&inode) {
+            continue;
+        }
+        let Some((local_addr, local_port)) = parse_linux_endpoint(cols[1], is_v6) else {
+            continue;
+        };
+        let Some((rem_addr, rem_port)) = parse_linux_endpoint(cols[2], is_v6) else {
+            continue;
+        };
+        let state = map_linux_socket_state(proto, cols[3], local_port);
+        let (remote_addr, remote_port) = normalize_remote(state, rem_addr, rem_port);
+        out.push(ProcessSocket {
+            protocol: proto,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            state,
+        });
+    }
+    out
+}
+
+/// Counts unique Unix domain socket inodes in `/proc/{pid}/net/unix` matching `inodes`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn count_linux_unix_sockets(
+    content: &str,
+    inodes: &std::collections::HashSet<u64>,
+) -> u32 {
+    if inodes.is_empty() {
+        return 0;
+    }
+    let mut matched = std::collections::HashSet::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        if let Ok(inode) = cols[6].parse::<u64>() {
+            if inodes.contains(&inode) {
+                matched.insert(inode);
+            }
+        }
+    }
+    matched.len() as u32
+}
+
+/// Maps XNU `TSI_S_*` TCP socket states to [`SocketState`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn map_macos_tcp_state(tcpsi_state: i32) -> SocketState {
+    match tcpsi_state {
+        0 => SocketState::Close,
+        1 => SocketState::Listen,
+        2 => SocketState::SynSent,
+        3 => SocketState::SynRecv,
+        4 => SocketState::Established,
+        5 => SocketState::CloseWait,
+        6 => SocketState::FinWait1,
+        7 => SocketState::Closing,
+        8 => SocketState::LastAck,
+        9 => SocketState::FinWait2,
+        10 => SocketState::TimeWait,
+        _ => SocketState::Other,
+    }
+}
+
+/// Decodes raw XNU `socket_fdinfo` fields into a [`ProcessSocket`] for TCP and UDP sockets.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_macos_socket_fields(
+    soi_kind: i32,
+    soi_family: i32,
+    soi_protocol: i32,
+    insi_vflag: u8,
+    insi_lport: i32,
+    insi_fport: i32,
+    insi_laddr: [u8; 16],
+    insi_faddr: [u8; 16],
+    tcpsi_state: i32,
+) -> Option<ProcessSocket> {
+    const SOCKINFO_IN: i32 = 1;
+    const SOCKINFO_TCP: i32 = 2;
+    const INI_IPV4: u8 = 0x1;
+    const INI_IPV6: u8 = 0x2;
+    const AF_INET_MAC: i32 = 2;
+    const AF_INET6_MAC: i32 = 30;
+    const IPPROTO_UDP: i32 = 17;
+
+    let is_tcp = match soi_kind {
+        SOCKINFO_TCP => true,
+        SOCKINFO_IN if soi_protocol == IPPROTO_UDP => false,
+        _ => return None,
+    };
+
+    let is_v6 = if (insi_vflag & INI_IPV6) != 0 {
+        true
+    } else if (insi_vflag & INI_IPV4) != 0 {
+        false
+    } else if soi_family == AF_INET6_MAC {
+        true
+    } else if soi_family == AF_INET_MAC {
+        false
+    } else {
+        return None;
+    };
+
+    let protocol = match (is_tcp, is_v6) {
+        (true, false) => SocketProtocol::Tcp,
+        (true, true) => SocketProtocol::Tcp6,
+        (false, false) => SocketProtocol::Udp,
+        (false, true) => SocketProtocol::Udp6,
+    };
+    let local_addr = if is_v6 {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(insi_laddr))
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            insi_laddr[12],
+            insi_laddr[13],
+            insi_laddr[14],
+            insi_laddr[15],
+        ))
+    };
+    let raw_remote_addr = if is_v6 {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(insi_faddr))
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            insi_faddr[12],
+            insi_faddr[13],
+            insi_faddr[14],
+            insi_faddr[15],
+        ))
+    };
+    let local_port = u16::from_be((insi_lport & 0xFFFF) as u16);
+    let raw_remote_port = u16::from_be((insi_fport & 0xFFFF) as u16);
+    let state = if is_tcp {
+        map_macos_tcp_state(tcpsi_state)
+    } else if raw_remote_port > 0 && !raw_remote_addr.is_unspecified() {
+        SocketState::Established
+    } else {
+        SocketState::Bound
+    };
+    let (remote_addr, remote_port) = normalize_remote(state, raw_remote_addr, raw_remote_port);
+    Some(ProcessSocket {
+        protocol,
+        local_addr,
+        local_port,
+        remote_addr,
+        remote_port,
+        state,
+    })
+}
+
+/// Maps Win32 `MIB_TCP_STATE_*` values to [`SocketState`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn map_windows_tcp_state(dw_state: u32) -> SocketState {
+    match dw_state {
+        1 | 12 => SocketState::Close,
+        2 => SocketState::Listen,
+        3 => SocketState::SynSent,
+        4 => SocketState::SynRecv,
+        5 => SocketState::Established,
+        6 => SocketState::FinWait1,
+        7 => SocketState::FinWait2,
+        8 => SocketState::CloseWait,
+        9 => SocketState::Closing,
+        10 => SocketState::LastAck,
+        11 => SocketState::TimeWait,
+        _ => SocketState::Other,
+    }
+}
+
+/// Decodes a Windows `MIB_TCPROW_OWNER_PID` entry into a [`ProcessSocket`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_windows_tcp4_row(
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+) -> ProcessSocket {
+    let state = map_windows_tcp_state(dw_state);
+    let local_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(dw_local_addr.to_ne_bytes()));
+    let raw_remote_addr =
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(dw_remote_addr.to_ne_bytes()));
+    let local_port = u16::from_be((dw_local_port & 0xFFFF) as u16);
+    let raw_remote_port = u16::from_be((dw_remote_port & 0xFFFF) as u16);
+    let (remote_addr, remote_port) = normalize_remote(state, raw_remote_addr, raw_remote_port);
+    ProcessSocket {
+        protocol: SocketProtocol::Tcp,
+        local_addr,
+        local_port,
+        remote_addr,
+        remote_port,
+        state,
+    }
+}
+
+/// Decodes a Windows `MIB_TCP6ROW_OWNER_PID` entry into a [`ProcessSocket`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_windows_tcp6_row(
+    dw_state: u32,
+    uc_local_addr: [u8; 16],
+    dw_local_port: u32,
+    uc_remote_addr: [u8; 16],
+    dw_remote_port: u32,
+) -> ProcessSocket {
+    let state = map_windows_tcp_state(dw_state);
+    let local_addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(uc_local_addr));
+    let raw_remote_addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(uc_remote_addr));
+    let local_port = u16::from_be((dw_local_port & 0xFFFF) as u16);
+    let raw_remote_port = u16::from_be((dw_remote_port & 0xFFFF) as u16);
+    let (remote_addr, remote_port) = normalize_remote(state, raw_remote_addr, raw_remote_port);
+    ProcessSocket {
+        protocol: SocketProtocol::Tcp6,
+        local_addr,
+        local_port,
+        remote_addr,
+        remote_port,
+        state,
+    }
+}
+
+/// Decodes a Windows `MIB_UDPROW_OWNER_PID` entry into a [`ProcessSocket`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_windows_udp4_row(dw_local_addr: u32, dw_local_port: u32) -> ProcessSocket {
+    let local_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::from(dw_local_addr.to_ne_bytes()));
+    let local_port = u16::from_be((dw_local_port & 0xFFFF) as u16);
+    ProcessSocket {
+        protocol: SocketProtocol::Udp,
+        local_addr,
+        local_port,
+        remote_addr: None,
+        remote_port: None,
+        state: SocketState::Bound,
+    }
+}
+
+/// Decodes a Windows `MIB_UDP6ROW_OWNER_PID` entry into a [`ProcessSocket`].
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_windows_udp6_row(
+    uc_local_addr: [u8; 16],
+    dw_local_port: u32,
+) -> ProcessSocket {
+    let local_addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(uc_local_addr));
+    let local_port = u16::from_be((dw_local_port & 0xFFFF) as u16);
+    ProcessSocket {
+        protocol: SocketProtocol::Udp6,
+        local_addr,
+        local_port,
+        remote_addr: None,
+        remote_port: None,
+        state: SocketState::Bound,
+    }
+}
+
 /// Decodes macOS `proc_bsdinfo::e_tdev` into a short terminal name.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_macos_tty(e_tdev: u32) -> Option<String> {
@@ -1259,6 +2068,84 @@ pub(crate) fn parse_macos_kern_procargs2(raw: &[u8]) -> (Option<String>, Option<
     (cmdline, env_count)
 }
 
+/// Parses environment variables from a macOS `KERN_PROCARGS2` buffer into sorted [`ProcessEnvVar`] pairs.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_kern_procargs2_env(raw: &[u8]) -> Option<Vec<ProcessEnvVar>> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let mut pos = 4usize;
+    let exec_end = raw[pos..].iter().position(|&b| b == 0)?;
+    pos += exec_end;
+    while pos < raw.len() && raw[pos] == 0 {
+        pos += 1;
+    }
+    let mut parsed_args = 0usize;
+    for _ in 0..(argc as usize) {
+        if pos >= raw.len() {
+            break;
+        }
+        let end = raw[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(raw.len());
+        parsed_args += 1;
+        pos = end.saturating_add(1);
+    }
+    if parsed_args != argc as usize {
+        return None;
+    }
+    let mut vars = Vec::new();
+    while pos < raw.len() {
+        let end = raw[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(raw.len());
+        if end == pos {
+            break;
+        }
+        let entry = String::from_utf8_lossy(&raw[pos..end]);
+        if let Some(var) = parse_env_entry(&entry) {
+            vars.push(var);
+        }
+        pos = end.saturating_add(1);
+    }
+    sort_env_vars(&mut vars);
+    Some(vars)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_process_env_linux(
+    pid: u32,
+    expected_start_id: Option<u64>,
+) -> Option<Vec<ProcessEnvVar>> {
+    use std::io::Read;
+
+    const MAX_ENV_BYTES: u64 = 2 * 1024 * 1024;
+    if !is_valid_unix_pid(pid) {
+        return None;
+    }
+    let start_id = read_linux_proc_starttime(pid)?;
+    if let Some(expected) = expected_start_id {
+        if start_id != expected {
+            return None;
+        }
+    }
+    let file = std::fs::File::open(format!("/proc/{pid}/environ")).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_ENV_BYTES).read_to_end(&mut raw).ok()?;
+    if read_linux_proc_starttime(pid) != Some(start_id) {
+        return None;
+    }
+    Some(parse_linux_environ(&raw))
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<ProcessDetail> {
     if !is_valid_unix_pid(pid) {
@@ -1316,9 +2203,44 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
     let root = std::fs::read_link(format!("{proc_dir}/root"))
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    let mut socket_inodes = std::collections::HashSet::new();
     let open_fds = std::fs::read_dir(format!("{proc_dir}/fd"))
         .ok()
-        .map(|iter| iter.filter_map(Result::ok).count() as u32);
+        .map(|iter| {
+            let mut count = 0u32;
+            for entry in iter.filter_map(Result::ok) {
+                count = count.saturating_add(1);
+                if let Ok(target) = std::fs::read_link(entry.path()) {
+                    if let Some(inode) = parse_linux_socket_inode(&target.to_string_lossy()) {
+                        socket_inodes.insert(inode);
+                    }
+                }
+            }
+            count
+        });
+    let (sockets, unix_sockets) = if socket_inodes.is_empty() {
+        (Vec::new(), open_fds.map(|_| 0))
+    } else {
+        let read_net = |name: &str| {
+            std::fs::read_to_string(format!("{proc_dir}/net/{name}"))
+                .or_else(|_| std::fs::read_to_string(format!("/proc/net/{name}")))
+                .ok()
+        };
+        let mut socks = Vec::new();
+        for (name, proto) in [
+            ("tcp", SocketProtocol::Tcp),
+            ("tcp6", SocketProtocol::Tcp6),
+            ("udp", SocketProtocol::Udp),
+            ("udp6", SocketProtocol::Udp6),
+        ] {
+            if let Some(content) = read_net(name) {
+                socks.extend(parse_linux_proc_net(&content, proto, &socket_inodes));
+            }
+        }
+        sort_and_dedup_sockets(&mut socks);
+        let unix_count = read_net("unix").map(|c| count_linux_unix_sockets(&c, &socket_inodes));
+        (socks, unix_count)
+    };
     let env_count = std::fs::read(format!("{proc_dir}/environ"))
         .ok()
         .map(|raw| count_linux_environ(&raw));
@@ -1388,7 +2310,20 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         seccomp: status.seccomp,
         tracer_pid: status.tracer_pid,
         env_count,
+        sockets,
+        unix_sockets,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_process_env_macos(
+    pid: u32,
+    expected_start_id: Option<u64>,
+) -> Option<Vec<ProcessEnvVar>> {
+    if !is_valid_unix_pid(pid) {
+        return None;
+    }
+    crate::macos_ffi::inspect_proc_env_macos(pid as i32, expected_start_id)
 }
 
 #[cfg(target_os = "macos")]
@@ -1427,6 +2362,8 @@ fn inspect_process_macos(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         io_wchar_bytes: raw.io_wchar_bytes,
         open_fds: raw.open_fds,
         env_count: raw.env_count,
+        sockets: raw.sockets,
+        unix_sockets: raw.unix_sockets,
         ..Default::default()
     })
 }
@@ -2205,7 +3142,426 @@ Max open files            524288               unlimited            files
             assert!(detail.oom_score.is_some());
             assert!(detail.fd_soft_limit.is_some() || detail.fd_hard_limit.is_some());
             assert!(detail.group.is_some());
+            assert!(detail.unix_sockets.is_some());
         }
+    }
+
+    #[test]
+    fn parse_env_helpers_handle_equals_empty_keys_and_truncation() {
+        assert_eq!(
+            parse_env_entry("KEY=a=b=c"),
+            Some(ProcessEnvVar {
+                key: "KEY".to_string(),
+                value: "a=b=c".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_env_entry("EMPTY="),
+            Some(ProcessEnvVar {
+                key: "EMPTY".to_string(),
+                value: String::new(),
+            })
+        );
+        assert_eq!(parse_env_entry("=C:=C:\\"), None);
+        assert_eq!(parse_env_entry("=no_key"), None);
+        assert_eq!(parse_env_entry("NO_EQUALS"), None);
+
+        let raw = b"Z_VAR=last\0=BAD=1\0A_VAR=1=2\0EMPTY=\0MALFORMED\0\0";
+        let vars = parse_linux_environ(raw);
+        assert_eq!(
+            vars,
+            vec![
+                ProcessEnvVar {
+                    key: "A_VAR".to_string(),
+                    value: "1=2".to_string(),
+                },
+                ProcessEnvVar {
+                    key: "EMPTY".to_string(),
+                    value: String::new(),
+                },
+                ProcessEnvVar {
+                    key: "Z_VAR".to_string(),
+                    value: "last".to_string(),
+                },
+            ]
+        );
+
+        let mut mac_buf = Vec::new();
+        mac_buf.extend_from_slice(&2i32.to_ne_bytes());
+        mac_buf.extend_from_slice(b"/usr/bin/demo\0\0");
+        mac_buf.extend_from_slice(b"/usr/bin/demo\0--arg\0");
+        mac_buf.extend_from_slice(b"Z=2\0=SKIP=1\0A=x=y\0\0");
+        let mac_vars = parse_macos_kern_procargs2_env(&mac_buf).expect("valid procargs2 env");
+        assert_eq!(
+            mac_vars,
+            vec![
+                ProcessEnvVar {
+                    key: "A".to_string(),
+                    value: "x=y".to_string(),
+                },
+                ProcessEnvVar {
+                    key: "Z".to_string(),
+                    value: "2".to_string(),
+                },
+            ]
+        );
+
+        let mut empty_env = Vec::new();
+        empty_env.extend_from_slice(&1i32.to_ne_bytes());
+        empty_env.extend_from_slice(b"/bin/true\0/bin/true\0\0");
+        assert_eq!(parse_macos_kern_procargs2_env(&empty_env), Some(Vec::new()));
+
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&3i32.to_ne_bytes());
+        trunc.extend_from_slice(b"/bin/a\0/bin/a\0");
+        assert_eq!(parse_macos_kern_procargs2_env(&trunc), None);
+        assert_eq!(parse_macos_kern_procargs2_env(&[]), None);
+    }
+
+    #[test]
+    fn linux_socket_parsers_decode_addresses_states_and_unix_counts() {
+        assert_eq!(parse_linux_socket_inode("socket:[12345]"), Some(12345));
+        assert_eq!(parse_linux_socket_inode("pipe:[12345]"), None);
+        assert_eq!(parse_linux_socket_inode("socket:[bad]"), None);
+
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(
+                decode_linux_ipv4_hex("0100007F"),
+                Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+            );
+            assert_eq!(
+                decode_linux_ipv4_hex("50010A0A"),
+                Some(std::net::Ipv4Addr::new(10, 10, 1, 80))
+            );
+            assert_eq!(
+                decode_linux_ipv6_hex("00000000000000000000000001000000"),
+                Some(std::net::Ipv6Addr::LOCALHOST)
+            );
+            assert_eq!(
+                decode_linux_ipv6_hex("B80D0120000000000000000001000000"),
+                Some("2001:db8::1".parse().unwrap())
+            );
+        }
+        assert_eq!(decode_linux_ipv4_hex("1234"), None);
+        assert_eq!(decode_linux_ipv6_hex("1234"), None);
+
+        let tcp_table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0 100 0 0 10 0
+   1: 50010A0A:C350 01010101:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 200 1 0 100 0 0 10 0
+   2: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999 1 0 100 0 0 10 0
+";
+        let udp_table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 0100007F:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 300 2 0 0
+   1: 50010A0A:AE1B 08080808:0035 01 00000000:00000000 00:00000000 00000000  1000        0 400 2 0 0
+";
+        let inodes: std::collections::HashSet<u64> =
+            [100, 200, 300, 400, 500].into_iter().collect();
+        let mut socks = parse_linux_proc_net(tcp_table, SocketProtocol::Tcp, &inodes);
+        socks.extend(parse_linux_proc_net(
+            udp_table,
+            SocketProtocol::Udp,
+            &inodes,
+        ));
+        sort_and_dedup_sockets(&mut socks);
+
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(socks.len(), 4);
+            assert_eq!(socks[0].state, SocketState::Listen);
+            assert_eq!(socks[0].local_port, 8080);
+            assert_eq!(socks[0].remote_addr, None);
+            assert_eq!(socks[0].remote_port, None);
+            assert_eq!(socks[1].state, SocketState::Established);
+            assert_eq!(socks[1].protocol, SocketProtocol::Tcp);
+            assert_eq!(socks[1].local_port, 50000);
+            assert_eq!(socks[1].remote_port, Some(443));
+            assert_eq!(socks[2].state, SocketState::Established);
+            assert_eq!(socks[2].protocol, SocketProtocol::Udp);
+            assert_eq!(socks[2].remote_port, Some(53));
+            assert_eq!(socks[3].state, SocketState::Bound);
+            assert_eq!(socks[3].protocol, SocketProtocol::Udp);
+            assert_eq!(socks[3].local_port, 5353);
+            assert_eq!(socks[3].remote_port, None);
+        }
+
+        let unix_table = "\
+Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000001: 00000003 00000000 00000000 0001 03 500 /run/test.sock
+0000000000000002: 00000003 00000000 00000000 0001 03 500 /run/test.sock
+0000000000000003: 00000003 00000000 00000000 0001 03 888 /run/other.sock
+";
+        assert_eq!(count_linux_unix_sockets(unix_table, &inodes), 1);
+    }
+
+    #[test]
+    fn macos_and_windows_socket_decoders_and_dedup_work() {
+        let mut v4_local = [0u8; 16];
+        v4_local[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        let mut v6_local = [0u8; 16];
+        v6_local[15] = 1;
+        let mut v6_remote = [0u8; 16];
+        v6_remote[0..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        v6_remote[15] = 1;
+
+        let tcp_listen = decode_macos_socket_fields(
+            2,
+            2,
+            6,
+            0x1,
+            i32::from(8080u16.to_be()),
+            i32::from(1234u16.to_be()),
+            v4_local,
+            [0u8; 16],
+            1, // TSI_S_LISTEN
+        )
+        .expect("tcp4 listen");
+        assert_eq!(tcp_listen.protocol, SocketProtocol::Tcp);
+        assert_eq!(tcp_listen.state, SocketState::Listen);
+        assert_eq!(tcp_listen.local_port, 8080);
+        assert_eq!(tcp_listen.remote_port, None);
+
+        let tcp6_est = decode_macos_socket_fields(
+            2,
+            30,
+            6,
+            0x2,
+            i32::from(51234u16.to_be()),
+            i32::from(443u16.to_be()),
+            v6_local,
+            v6_remote,
+            4, // TSI_S_ESTABLISHED
+        )
+        .expect("tcp6 established");
+        assert_eq!(tcp6_est.protocol, SocketProtocol::Tcp6);
+        assert_eq!(tcp6_est.state, SocketState::Established);
+        assert_eq!(tcp6_est.remote_port, Some(443));
+
+        let udp4_bound = decode_macos_socket_fields(
+            1,
+            2,
+            17,
+            0x1,
+            i32::from(5353u16.to_be()),
+            0,
+            v4_local,
+            [0u8; 16],
+            0,
+        )
+        .expect("udp4 bound");
+        assert_eq!(udp4_bound.protocol, SocketProtocol::Udp);
+        assert_eq!(udp4_bound.state, SocketState::Bound);
+        assert_eq!(udp4_bound.remote_port, None);
+
+        let udp6_conn = decode_macos_socket_fields(
+            1,
+            30,
+            17,
+            0x2,
+            i32::from(55000u16.to_be()),
+            i32::from(53u16.to_be()),
+            v6_local,
+            v6_remote,
+            0,
+        )
+        .expect("udp6 connected");
+        assert_eq!(udp6_conn.protocol, SocketProtocol::Udp6);
+        assert_eq!(udp6_conn.state, SocketState::Established);
+        assert_eq!(udp6_conn.remote_port, Some(53));
+
+        // Non-INET / unix socket kind ignored by TCP/UDP decoder.
+        assert_eq!(
+            decode_macos_socket_fields(3, 1, 0, 0, 0, 0, [0; 16], [0; 16], 0),
+            None
+        );
+
+        let win_listen = decode_windows_tcp4_row(
+            2, // MIB_TCP_STATE_LISTEN
+            u32::from_ne_bytes([127, 0, 0, 1]),
+            u32::from(8080u16.to_be()),
+            u32::from_ne_bytes([10, 0, 0, 9]),
+            u32::from(54321u16.to_be()),
+        );
+        assert_eq!(win_listen.state, SocketState::Listen);
+        assert_eq!(win_listen.remote_addr, None);
+        assert_eq!(win_listen.remote_port, None);
+
+        let win_tcp6 = decode_windows_tcp6_row(
+            5, // MIB_TCP_STATE_ESTAB
+            v6_local,
+            u32::from(50000u16.to_be()),
+            v6_remote,
+            u32::from(443u16.to_be()),
+        );
+        assert_eq!(win_tcp6.protocol, SocketProtocol::Tcp6);
+        assert_eq!(win_tcp6.state, SocketState::Established);
+        assert_eq!(win_tcp6.remote_port, Some(443));
+
+        let win_udp4 = decode_windows_udp4_row(
+            u32::from_ne_bytes([127, 0, 0, 1]),
+            u32::from(5353u16.to_be()),
+        );
+        assert_eq!(win_udp4.protocol, SocketProtocol::Udp);
+        assert_eq!(win_udp4.state, SocketState::Bound);
+
+        let win_udp6 = decode_windows_udp6_row(v6_local, u32::from(5354u16.to_be()));
+        assert_eq!(win_udp6.protocol, SocketProtocol::Udp6);
+        assert_eq!(win_udp6.local_port, 5354);
+
+        let mut list = vec![
+            win_udp4.clone(),
+            win_tcp6.clone(),
+            win_listen.clone(),
+            win_listen.clone(),
+        ];
+        sort_and_dedup_sockets(&mut list);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].state, SocketState::Listen);
+        assert_eq!(list[1].state, SocketState::Established);
+        assert_eq!(list[2].state, SocketState::Bound);
+
+        // Backwards compatibility: older ProcessDetail payloads without sockets/unix_sockets
+        // still deserialize cleanly via `#[serde(default)]`.
+        struct LegacyDetailMap<'a> {
+            fields: &'a [(&'static str, u64)],
+            idx: usize,
+        }
+        impl<'de> serde::de::MapAccess<'de> for LegacyDetailMap<'_> {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                if let Some(&(k, _)) = self.fields.get(self.idx) {
+                    Ok(Some(
+                        seed.deserialize(serde::de::value::StrDeserializer::new(k))?,
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let &(_, v) = &self.fields[self.idx];
+                self.idx += 1;
+                if self.fields[self.idx - 1].0 == "exe_deleted" {
+                    seed.deserialize(serde::de::value::BoolDeserializer::new(v != 0))
+                } else {
+                    seed.deserialize(serde::de::value::U64Deserializer::new(v))
+                }
+            }
+        }
+        struct LegacyDetailDe(&'static [(&'static str, u64)]);
+        impl<'de> serde::Deserializer<'de> for LegacyDetailDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(LegacyDetailMap {
+                    fields: self.0,
+                    idx: 0,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        let legacy = ProcessDetail::deserialize(LegacyDetailDe(&[
+            ("pid", 1),
+            ("ppid", 0),
+            ("start_id", 10),
+            ("exe_deleted", 0),
+        ]))
+        .expect("legacy ProcessDetail deserialization");
+        assert_eq!(legacy.pid, 1);
+        assert_eq!(legacy.start_id, 10);
+        assert!(legacy.sockets.is_empty());
+        assert_eq!(legacy.unix_sockets, None);
+    }
+
+    #[test]
+    fn inspect_process_env_finds_self_and_guards_pid_reuse() {
+        let mut collector = crate::live::LiveCollector::new();
+        let snap = collector.sample_masked(crate::live::LiveMask::PROCESSES);
+        let procs = snap.processes.expect("processes requested");
+        let own_pid = std::process::id();
+        let own = procs
+            .iter()
+            .find(|p| p.pid == own_pid)
+            .expect("current test process present");
+
+        let vars = inspect_process_env(own_pid, Some(own.start_id)).expect("inspect own env");
+        if let Some((sample_key, sample_val)) =
+            std::env::vars().find(|(k, _)| !k.is_empty() && !k.starts_with('='))
+        {
+            assert!(
+                vars.iter()
+                    .any(|v| v.key == sample_key && v.value == sample_val),
+                "expected env var {sample_key:?} in inspect_process_env output"
+            );
+        }
+        assert_eq!(
+            inspect_process_env(own_pid, Some(own.start_id.wrapping_add(1))),
+            None
+        );
+        assert_eq!(inspect_process_env(0, None), None);
+    }
+
+    #[test]
+    fn inspect_process_detects_live_loopback_sockets() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
+        let listen_port = listener.local_addr().expect("listener addr").port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", listen_port)).expect("connect tcp");
+        let (_server, _peer) = listener.accept().expect("accept tcp");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let udp_port = udp.local_addr().expect("udp addr").port();
+
+        let mut collector = crate::live::LiveCollector::new();
+        let snap = collector.sample_masked(crate::live::LiveMask::PROCESSES);
+        let procs = snap.processes.expect("processes requested");
+        let own_pid = std::process::id();
+        let own = procs
+            .iter()
+            .find(|p| p.pid == own_pid)
+            .expect("current test process present");
+        let detail = inspect_process(own_pid, Some(own.start_id)).expect("inspect self");
+
+        assert!(
+            detail.sockets.iter().any(|s| {
+                s.protocol == SocketProtocol::Tcp
+                    && s.local_port == listen_port
+                    && s.state == SocketState::Listen
+                    && s.remote_port.is_none()
+            }),
+            "expected listening TCP socket on port {listen_port}, got: {:?}",
+            detail.sockets
+        );
+        assert!(
+            detail.sockets.iter().any(|s| {
+                s.protocol == SocketProtocol::Tcp
+                    && s.state == SocketState::Established
+                    && (s.local_port == listen_port || s.remote_port == Some(listen_port))
+            }),
+            "expected established TCP socket for port {listen_port}, got: {:?}",
+            detail.sockets
+        );
+        assert!(
+            detail.sockets.iter().any(|s| {
+                s.protocol == SocketProtocol::Udp
+                    && s.local_port == udp_port
+                    && s.state == SocketState::Bound
+            }),
+            "expected bound UDP socket on port {udp_port}, got: {:?}",
+            detail.sockets
+        );
+        drop(client);
     }
 
     #[cfg(target_os = "windows")]
@@ -2240,6 +3596,30 @@ Max open files            524288               unlimited            files
         assert_eq!(
             std::mem::offset_of!(win_proc::IoCounters, other_transfer_count),
             40
+        );
+        assert_eq!(std::mem::size_of::<win_proc::MibTcpRowOwnerPid>(), 24);
+        assert_eq!(
+            std::mem::offset_of!(win_proc::MibTcpRowOwnerPid, dw_owning_pid),
+            20
+        );
+        assert_eq!(std::mem::size_of::<win_proc::MibTcp6RowOwnerPid>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(win_proc::MibTcp6RowOwnerPid, dw_state),
+            48
+        );
+        assert_eq!(
+            std::mem::offset_of!(win_proc::MibTcp6RowOwnerPid, dw_owning_pid),
+            52
+        );
+        assert_eq!(std::mem::size_of::<win_proc::MibUdpRowOwnerPid>(), 12);
+        assert_eq!(
+            std::mem::offset_of!(win_proc::MibUdpRowOwnerPid, dw_owning_pid),
+            8
+        );
+        assert_eq!(std::mem::size_of::<win_proc::MibUdp6RowOwnerPid>(), 28);
+        assert_eq!(
+            std::mem::offset_of!(win_proc::MibUdp6RowOwnerPid, dw_owning_pid),
+            24
         );
     }
 }
