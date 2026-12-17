@@ -1,0 +1,91 @@
+# NOTES.md
+
+Standing project state for **retch-sysinfo**: architecture, public API surface, consumers, and hard-won platform lessons.
+**Not a changelog:** Per-release history lives in `git log` (extracted from `crates/sysinfo` in `l1a/retch` at `c9231be`). Add entries only when a change alters enduring behaviour or leaves behind a rule.
+
+---
+
+## 1. Project Overview
+- **Name:** `retch-sysinfo` (on crates.io)
+- **Repository:** `https://github.com/l1a/retch-sysinfo` (extracted from `l1a/retch` `crates/sysinfo` at `c9231be`)
+- **Consumers:** [`l1a/retch`](https://github.com/l1a/retch) (`retch-cli`) and [`l1a/tach`](https://github.com/l1a/tach)
+- **Goal:** Fast, concurrent, cross-platform system information and live telemetry library for Linux, macOS, and Windows with no `clap` dependency and zero unnecessary subprocesses.
+- **License:** GPL-3.0-or-later
+
+---
+
+## 2. Module Layout
+
+```
+src/
+  lib.rs              ← public API surface, root re-exports, `#![doc = include_str!("../README.md")]`
+  fetch/              ← concurrently-scoped probe orchestration, CPU/system/time helpers
+  live/               ← stateful numeric live-telemetry engine behind feature `live`
+  macos_ffi.rs        ← macOS FFI (CF, IOKit, CoreAudio, CG, CoreWLAN, ObjC, IOReport, AppleSMC)
+  proc_tree.rs        ← direct Linux /proc reads (procs, audio, shell, terminal, top)
+  http.rs             ← shared IPv4-first plain HTTP/1.1 client with curl fallback
+  win_d3dkmt.rs       ← Windows WDDM D3DKMT GPU/NPU detection and live telemetry
+  win_iftable.rs      ← Windows GetIfTable2 + GetUnicastIpAddressTable interface enumeration
+  win_reg.rs          ← Windows registry helpers
+  win_sensors.rs      ← Windows unprivileged PerfLib v2 / Storage / D3DKMT / Energy Meter sensors
+  win_setupapi.rs     ← Windows SetupAPI device enumeration
+  win_users.rs        ← Windows logged-in user count (WTS API)
+  battery.rs, gpu.rs, gpu_api.rs, gpu_usage.rs, npu.rs, npu_usage.rs,
+  network.rs, media.rs, weather.rs, memory.rs, disk.rs, theme.rs, ...
+build.rs              ← macOS framework link directives
+```
+
+---
+
+## Current State (v0.3.8)
+
+- Extracted from `l1a/retch` (`c9231be`) into standalone repository `l1a/retch-sysinfo` at version `0.3.8` (matching the live crates.io release; tagged `v0.3.8`).
+- **Public API surface (`0.x`):** 8 curated public modules (`battery`, `fetch`, `gpu`, `gpu_api`, `live`, `media`, `network`, `weather`) with root re-exports (`CollectOptions::new()` + builders, `SystemInfo: Default`, `NetworkInterface::new()` + `Default`, serde-enabled `WeatherUnit` with `c`/`f` aliases and `as_str()`, serde-enabled `BatteryState` with `Default` + `NotCharging`, and `GpuInfo`), `#[non_exhaustive]` on public structs/enums, 4 `#[doc(hidden)] pub` compatibility modules (`audio`, `camera`, `display`, `gamepad`), and internal OS probe modules scoped `pub(crate)` with target-OS + `test` `#[cfg]` guards.
+- **Cargo features (`default = ["packages", "live"]`):**
+  - `packages`: gates optional bundled `rusqlite` RPM SQLite counting so pure-Rust live-telemetry consumers can build with `default-features = false, features = ["live"]`.
+  - `live`: exposes `StaticHardware`, `LiveCollector` (`!Send` due to internal NVML `DlGuard`), `LiveMask`, `LiveOptions`, numeric `serde::Serialize` snapshots for CPU (with P/E topology including Apple Silicon `IODeviceTree:/cpus` `cluster-type` mapping and live per-core E/P frequencies), memory/ZRAM (with macOS `host_statistics64` breakdown), D3cold-safe GPU (with per-engine `GpuEngineKind`/`GpuEngineSnapshot`), NPU (`LiveMask::NPU` / `NpuLiveSnapshot`), disk I/O + filesystems (deduplicating APFS `/System/Volumes/Data` against `/`), network I/O (including tunnel `operstate=unknown` + `carrier=1`), unprivileged sensors (Linux `hwmon`/RAPL/`BAT*`, macOS `AppleSMC` fans/rails, Windows `PerfLib v2` / `StorageDeviceTemperatureProperty = 52` / `D3DKMT` / `GUID_DEVICE_ENERGY_METER`, non-Linux `TempReading::high_c` left `None`), battery (including Windows `IOCTL_BATTERY_QUERY_STATUS` electricals and `CycleCount`), live process table (`LiveMask::PROCESSES`), on-demand PID-reuse-safe `inspect_process` / `ProcessDetail`, and PID-reuse-safe `send_process_signal`.
+- **CI & Tooling:** GitHub Actions `ci.yml` (`lints`, 5-platform `test` matrix across all 3 feature combinations incl. doctests, `CI OK` gate), `ci-macos.yml` (overnight + `workflow_dispatch`), `security.yml` (`cargo audit`), `claude-code-review.yml` + `claude.yml`, and weekly Dependabot. Pure library — no distro packaging.
+
+---
+
+## 3. Hard-Won Lessons & Platform Gotchas
+
+### Testing & Design Conventions
+- **Purity & fixtures:** Split every probe into a pure parser/formatter (tested with captured real fixtures) + thin OS I/O wrapper. Asymmetric fixtures (`2P + 6E`, not `4P + 4E`) catch swapped orderings.
+- **FFI struct safety:** Guard FFI structs with `size_of` + `offset_of!` assertions.
+- **Under-reporting rule:** Omit unknown fields rather than guessing (and never report `sysinfo::Component::max()` session peaks as `high_c` thresholds on non-Linux targets).
+- **Deterministic ordering:** Sort `sysinfo::Networks` results by natural interface name (`en2` < `en10`) — never rely on `HashMap` iteration order.
+- **Doctests:** `cargo test --all-targets` skips doctests; run `cargo test --locked --all-features` so `README.md` doctests execute.
+- **Measure across hardware vendors:** Vendor-specific fast paths (e.g., AMD `amdgpu.ids`) can mask full scans paid on other GPU vendors.
+
+### Windows
+- **PDH init (~185 ms):** `CpuRefreshKind::everything()` sets `frequency` and triggers PDH `get_frequencies()`; request frequency only when `cpu-freq` is selected. `System::load_average()` uses a zero-seeded PDH counter (useless -> skipped).
+- **SMBIOS / SetupAPI / IOCTLs:** SMBIOS Speed is at offset `0x15` (`0x13–0x14` is Type Detail). `SP_DEVICE_INTERFACE_DETAIL_DATA_W` `cbSize` is 8 on x64 while `DevicePath` starts at offset 4. Storage IOCTLs use `FILE_ANY_ACCESS` (zero-access handle); battery IOCTLs need `GENERIC_READ`. `StorageDeviceTemperatureProperty` is `52` (not `51`); reject `-274`/`i16::MIN` sentinels.
+- **WDDM `D3DKMT`:** `D3DKMT_NODEMETADATA` packs at 78 bytes; `RunningTime` is in 100-ns ticks; never map `Power` % of TDP to watts. Energy meter RAPL deltas scale at `0.036 W/(pWh/100ns-tick)`.
+- **Networking (`GetIfTable2`):** Filter out `FilterInterface` (NDIS filters duplicate counters), but don't restrict to `HardwareInterface` (drops WireGuard/VPN tunnels). Never use `GetIfTable` (32-bit counters wrap at 4 GB). Note `GAA_FLAG_SKIP_DNS_SERVER` leaves `FirstDnsServerAddress` null.
+- **Job Object `own_cpu_time`:** Never mix `GetProcessTimes` and Job Object time via `max()` across snapshots — prefer Job Object whenever present.
+- **OpenGL / DLLs / Terminal:** Stock Windows has no headless EGL — WGL needs a hidden window + registered class cleaned up by a Drop guard. Load system DLLs with `LOAD_LIBRARY_SEARCH_SYSTEM32`. Windows Terminal version is in its MSIX package folder name.
+
+### macOS
+- **ObjC `objc_msgSend` ABI:** Declare bare symbol and `transmute` to exact non-variadic `extern "C"` signatures — C-variadic (`...`) spills args to stack on `aarch64-apple-darwin` while ObjC expects registers `x2+`.
+- **Network & Alignment:** `getifaddrs` `if_data` counters wrap at 4 GiB -> use `sysctl(NET_RT_IFLIST2)` / `if_data64` (4-byte aligned -> copy fields, never borrow `&data.ifi_ibytes`, E0793).
+- **Frameworks & CGL:** `dlopen` requires full `/System/Library/Frameworks/X.framework/X` paths. CGL requires core profile attribute to report OpenGL `4.1` instead of legacy `2.1`.
+- **IOKit / CoreFoundation fast paths:** Use `IOBlockStorageDriver` instead of `diskutil`; `IODeviceTree:/chosen` instead of `system_profiler`; read `AppleARMBacklight` only when `CGDisplayIsBuiltin` is active, else `IOMobileFramebuffer`.
+- **Volumes & Caskroom:** Avoid `kCFURLVolumeAvailableCapacityForImportantUsageKey` (~9 ms/mount); use `statfs` `f_bavail` + CF `IsBrowsable`/`IsLocal` (`/System/Volumes/Data` has `MNT_DONTBROWSE`). Skip dotfiles in `/opt/homebrew/Caskroom`.
+- **Apple Silicon Cache Topology:** Top-level `hw.l*cachesize` reports Efficiency cores only -> iterate `hw.perflevel0..hw.nperflevels-1`, handling both 4-byte `CTLTYPE_INT` and 8-byte `CTLTYPE_QUAD` sysctl sizes.
+- **Process Enumeration (`libproc` vs `sysinfo`):** Query `proc_listallpids` + `PROC_PIDTBSDINFO` / `PROC_PIDTASKALLINFO` directly via `macos_ffi`, calling `proc_pidpath` only on ancestor PIDs and top N winners.
+- **`IOReport` ANE residency fast path:** Walk up from `H11ANEIn` to `RTBuddy(ANE)` and call `IOReportCopyChannelsForDriver` (~0.32 ms unprivileged vs ~43 ms full scan).
+
+### Linux
+- **`/proc/diskstats`:** Counts 512-byte sectors regardless of `hw_sector_size`.
+- **`resolvectl` vs `/proc/net/route`:** `Default Route: yes` in `resolvectl` marks DNS routing (can include VPNs); resolve default interface from `/proc/net/route`.
+- **HID & Input:** Kernel capability bitmaps print most-significant word first (bits 0–63 are last). Logitech Unifying/Bolt receivers expose identical HID descriptors for keyboards and mice — do not guess via heuristics.
+- **`udev` & `pci.ids`:** Read `/run/udev/data/+pci:<slot>` before walking 1.6 MB `pci.ids`. Read `/sys/bus/hdaudio/devices/*` before `/proc/asound/card*/codec#*` (SOF DSP codecs stall ~115 ms).
+- **RPM SQLite & `wpaperd`:** `rusqlite` `Connection::open` fails on queries against `0644` rpmdb unless opened with `immutable=1`. For `wpaperd`, prefer `config.toml` (1.0) exclusively when readable over leftover pre-1.0 `wallpaper.toml`.
+- **IPv4-first HTTP DNS:** Query `AF_INET` first in `http.rs` to avoid Docker `127.0.0.11` dual-stack UDP conntrack races.
+
+### Cross-Platform
+- **UTF-8 URL encoding:** Iterate `s.bytes()`, never `c as u32`.
+- **Terminal sanitization:** Plain HTTP weather replies (`wttr.in`) are untrusted input -> reject replies with control bytes while preserving combining marks (`U+FE0F`).
+- **GPU APIs:** Vulkan < 1.2 silently ignores `pNext`; `vkEnumerateInstanceVersion` returns loader version, not device `apiVersion`; skip Mesa `llvmpipe` software device.
+- **Open items:** Confirm `intel_vpu` `npu_memory_utilization` sysfs units on real Intel NPU hardware; macOS Bluetooth power state on macOS 26+ (omitted rather than reporting false `Off`); Intel Mac internal NVMe label verification.

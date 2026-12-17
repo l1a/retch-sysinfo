@@ -1,0 +1,4 @@
+# cargo-audit configuration file
+
+[advisories]
+ignore = []
