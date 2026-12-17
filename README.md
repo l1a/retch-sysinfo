@@ -4,9 +4,9 @@
 [![Documentation](https://docs.rs/retch-sysinfo/badge.svg)](https://docs.rs/retch-sysinfo)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 
-A fast, concurrent, cross-platform hardware and system information gathering library for [**retch**](https://github.com/l1a/retch).
+A fast, concurrent, cross-platform hardware, system information, and live telemetry library powering [**retch**](https://github.com/l1a/retch) and [**tach**](https://github.com/l1a/tach).
 
-Extracted from the `retch-cli` binary to allow reuse as a standalone, zero-unnecessary-subprocess system probing library on Linux, macOS, and Windows.
+Standalone repository: [`l1a/retch-sysinfo`](https://github.com/l1a/retch-sysinfo). Originally extracted from `retch-cli` to allow reuse as a zero-unnecessary-subprocess system probing library on Linux, macOS, and Windows.
 
 ---
 
@@ -113,4 +113,4 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 
 ## License
 
-This project is licensed under the **GPL-3.0-or-later** license. See the top-level repository for details.
+This project is licensed under the **GPL-3.0-or-later** license. See [LICENSE](https://github.com/l1a/retch-sysinfo/blob/main/LICENSE) for details.

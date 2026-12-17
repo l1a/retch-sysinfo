@@ -5,10 +5,20 @@ edition = "2021"
 authors = ["Ken Tobias"]
 description = "Cross-platform system and hardware information library (Linux, macOS, Windows) behind the retch fetcher"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/l1a/retch"
+repository = "https://github.com/l1a/retch-sysinfo"
 readme = "README.md"
 keywords = ["system", "sysinfo", "hardware", "fetch"]
 categories = ["os", "hardware-support"]
+exclude = [
+    ".claude/",
+    ".github/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "NOTES.md",
+    "Justfile",
+    "scripts/",
+    "WIP.md",
+]
 
 [features]
 default = ["packages", "live"]
