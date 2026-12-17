@@ -572,7 +572,7 @@ mod win_proc {
         dw_local_port: u32,
         dw_remote_addr: u32,
         dw_remote_port: u32,
-        dw_owning_pid: u32,
+        pub(super) dw_owning_pid: u32,
     }
 
     #[repr(C)]
@@ -584,8 +584,8 @@ mod win_proc {
         uc_remote_addr: [u8; 16],
         dw_remote_scope_id: u32,
         dw_remote_port: u32,
-        dw_state: u32,
-        dw_owning_pid: u32,
+        pub(super) dw_state: u32,
+        pub(super) dw_owning_pid: u32,
     }
 
     #[repr(C)]
@@ -593,7 +593,7 @@ mod win_proc {
     pub(super) struct MibUdpRowOwnerPid {
         dw_local_addr: u32,
         dw_local_port: u32,
-        dw_owning_pid: u32,
+        pub(super) dw_owning_pid: u32,
     }
 
     #[repr(C)]
@@ -602,7 +602,7 @@ mod win_proc {
         uc_local_addr: [u8; 16],
         dw_local_scope_id: u32,
         dw_local_port: u32,
-        dw_owning_pid: u32,
+        pub(super) dw_owning_pid: u32,
     }
 
     #[link(name = "iphlpapi")]
