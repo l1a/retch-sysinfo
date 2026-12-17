@@ -10,13 +10,15 @@
 //! Pure struct layouts, filtering rules, unit conversions, and counter-delta calculations compile
 //! on non-Windows targets under `#[cfg(test)]` so every CI leg verifies them.
 
+#[cfg(all(target_os = "windows", feature = "live"))]
+use std::collections::HashMap;
 #[cfg(target_os = "windows")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use std::mem::{size_of, zeroed};
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "live"))]
 use std::time::Instant;
 
 // `KMTQUERYADAPTERINFOTYPE` constants from Windows SDK `10.0.26100.0/shared/d3dkmthk.h`.
@@ -44,10 +46,23 @@ const KMTQAITYPE_DRIVER_DESCRIPTION: u32 = 65;
 // `D3DKMT_QUERYSTATISTICS_TYPE` constants from `d3dkmthk.h`.
 #[cfg(target_os = "windows")]
 const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_QUERYSTATISTICS_PROCESS: u32 = 1;
 #[cfg(target_os = "windows")]
 const D3DKMT_QUERYSTATISTICS_SEGMENT: u32 = 3;
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT: u32 = 4;
 #[cfg(target_os = "windows")]
 const D3DKMT_QUERYSTATISTICS_NODE: u32 = 5;
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_QUERYSTATISTICS_PROCESS_NODE: u32 = 6;
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP: u32 = 9;
+
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL: u32 = 0;
+#[cfg(all(target_os = "windows", feature = "live"))]
+const D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL: u32 = 1;
 
 #[cfg(target_os = "windows")]
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
@@ -312,6 +327,7 @@ pub(crate) fn is_hardware_gpu(adapter_type: u32, vendor_id: u32) -> bool {
 }
 
 /// Maps a PCI vendor ID to a canonical display label.
+#[cfg(any(feature = "live", test))]
 pub(crate) fn classify_d3dkmt_vendor(vendor_id: u32) -> Option<&'static str> {
     match vendor_id {
         0x1002 | 0x1022 => Some("AMD"),
@@ -434,6 +450,7 @@ pub(crate) fn classify_d3dkmt_engine(
 ///
 /// Combines nodes sharing the same `(class, label)` (such as `3D` and `High Priority 3D`) and
 /// preserves idle classified engines at `0.0%`. Counter rollbacks clamp to `0.0%`.
+#[cfg(any(feature = "live", test))]
 pub(crate) fn compute_d3dkmt_engine_deltas(
     nodes: &[Option<(D3dEngineClass, &'static str)>],
     prev_ticks: &[u64],
@@ -526,6 +543,104 @@ pub(crate) fn sum_all_segment_resident(segments: &[SegmentStats]) -> u64 {
     segments
         .iter()
         .fold(0u64, |acc, seg| acc.saturating_add(seg.bytes_resident))
+}
+
+/// Extracts current process memory `Usage` (bytes) from
+/// `D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP_INFORMATION` (`[Budget, Requested, Usage, ...]`).
+#[cfg(any(feature = "live", test))]
+pub(crate) fn parse_process_segment_group_usage(query_result: &[u64; 97]) -> u64 {
+    query_result[2]
+}
+
+/// Extracts cumulative 100-ns `RunningTime` ticks from `D3DKMT_QUERYSTATISTICS_PROCESS_NODE_INFORMATION`.
+#[cfg(any(feature = "live", test))]
+pub(crate) fn parse_process_node_running_time(query_result: &[u64; 97]) -> u64 {
+    query_result[0]
+}
+
+/// Picks dedicated VRAM bytes when non-zero, otherwise shared system memory bytes (or `None`).
+#[cfg(any(feature = "live", test))]
+pub(crate) fn select_process_vram_bytes(dedicated: u64, shared: u64) -> Option<u64> {
+    if dedicated > 0 {
+        Some(dedicated)
+    } else if shared > 0 {
+        Some(shared)
+    } else {
+        None
+    }
+}
+
+/// Classifies whether a process touched graphics and/or compute WDDM engine nodes.
+#[cfg(any(feature = "live", test))]
+pub(crate) fn classify_d3dkmt_process_kind(
+    nodes: &[Option<(D3dEngineClass, &'static str)>],
+    curr_ticks: &[u64],
+) -> (bool, bool) {
+    let mut has_gfx = false;
+    let mut has_compute = false;
+    for (class_opt, &ticks) in nodes.iter().zip(curr_ticks.iter()) {
+        if ticks == 0 {
+            continue;
+        }
+        if let Some((class, _)) = class_opt {
+            if *class == D3dEngineClass::Compute {
+                has_compute = true;
+            } else {
+                has_gfx = true;
+            }
+        }
+    }
+    (has_gfx, has_compute)
+}
+
+/// Computes overall utilization and per-engine deltas for one WDDM process.
+///
+/// Returns `(None, Vec::new())` when no prior baseline exists (first tick / new process) or
+/// `elapsed_secs` is invalid, avoiding startup spikes.
+#[cfg(any(feature = "live", test))]
+pub(crate) fn compute_d3dkmt_process_engines(
+    nodes: &[Option<(D3dEngineClass, &'static str)>],
+    prev_ticks: Option<&[u64]>,
+    curr_ticks: &[u64],
+    elapsed_secs: f64,
+) -> (Option<f32>, Vec<(D3dEngineClass, &'static str, f32)>) {
+    let Some(prev) = prev_ticks else {
+        return (None, Vec::new());
+    };
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return (None, Vec::new());
+    }
+    let count = nodes.len().min(prev.len()).min(curr_ticks.len());
+    let mut totals: std::collections::BTreeMap<(D3dEngineClass, &'static str), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for i in 0..count {
+        let Some(key) = nodes[i] else {
+            continue;
+        };
+        let curr = curr_ticks[i];
+        let delta = curr.saturating_sub(prev[i]);
+        totals
+            .entry(key)
+            .and_modify(|(c_sum, d_sum)| {
+                *c_sum = c_sum.saturating_add(curr);
+                *d_sum = d_sum.saturating_add(delta);
+            })
+            .or_insert((curr, delta));
+    }
+
+    let denom = elapsed_secs * RUNNING_TIME_TICKS_PER_SEC;
+    let mut max_util = 0.0f32;
+    let mut engines = Vec::new();
+    for ((class, label), (curr_sum, delta_sum)) in totals {
+        let pct = ((delta_sum as f64 / denom) * 100.0).clamp(0.0, 100.0) as f32;
+        if pct > max_util {
+            max_util = pct;
+        }
+        if pct > 0.0 || curr_sum > 0 {
+            engines.push((class, label, pct));
+        }
+    }
+    (Some(max_util), engines)
 }
 
 /// Known marketing names for common NPU PCI vendor/device pairs when Windows reports a generic
@@ -624,6 +739,7 @@ pub(crate) struct D3dLiveGpu {
     pub mem_clock_mhz: Option<u32>,
     pub fan_rpm: Option<u32>,
     pub engines: Vec<crate::live::GpuEngineSnapshot>,
+    pub processes: Vec<crate::live::GpuProcessSnapshot>,
 }
 
 #[cfg(target_os = "windows")]
@@ -675,9 +791,13 @@ struct CachedAdapterMeta {
     pci_bus_dev: Option<(u32, u32)>,
     dedicated_limit: u64,
     shared_limit: u64,
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     max_fan_rpm: u32,
     nb_segments: u32,
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
+    segment_is_aperture: Vec<bool>,
     node_count: u32,
+    #[cfg_attr(not(feature = "live"), allow(dead_code))]
     node_classes: Vec<Option<(D3dEngineClass, &'static str)>>,
     primary_gfx_node: u32,
 }
@@ -848,10 +968,21 @@ impl D3dkmtSession {
     }
 
     fn query_stats(&self, luid: Luid, query_type: u32, query_param: u32) -> Option<[u64; 97]> {
+        self.query_stats_for_process(luid, std::ptr::null_mut(), query_type, query_param)
+    }
+
+    fn query_stats_for_process(
+        &self,
+        luid: Luid,
+        h_process: *mut c_void,
+        query_type: u32,
+        query_param: u32,
+    ) -> Option<[u64; 97]> {
         // SAFETY: all-zero bit pattern is valid for `D3dkmtQueryStatistics`.
         let mut qs: D3dkmtQueryStatistics = unsafe { zeroed() };
         qs.query_type = query_type;
         qs.adapter_luid = luid;
+        qs.h_process = h_process;
         qs.query_param = query_param;
         // SAFETY: `qs` matches `D3DKMT_QUERYSTATISTICS` (`0x328` bytes on 64-bit Windows).
         (unsafe { (self.query_statistics)(&mut qs) } == 0).then_some(qs.query_result)
@@ -896,6 +1027,15 @@ impl D3dkmtSession {
         let nb_segments = nb_segments.min(MAX_SEGMENTS_CAP);
         let node_count = node_count.min(MAX_NODES_CAP);
 
+        let mut segment_is_aperture = Vec::with_capacity(nb_segments as usize);
+        for s in 0..nb_segments {
+            let is_ap = self
+                .query_stats(luid, D3DKMT_QUERYSTATISTICS_SEGMENT, s)
+                .map(|r| parse_segment_stats(&r).is_aperture)
+                .unwrap_or(false);
+            segment_is_aperture.push(is_ap);
+        }
+
         let mut node_classes = Vec::with_capacity(node_count as usize);
         let mut primary_gfx_node = 0u32;
         let mut saw_gfx = false;
@@ -929,6 +1069,7 @@ impl D3dkmtSession {
                 shared_limit: seg_size.shared_system_memory_size,
                 max_fan_rpm: caps.max_fan_rpm,
                 nb_segments,
+                segment_is_aperture,
                 node_count,
                 node_classes,
                 primary_gfx_node,
@@ -1176,12 +1317,101 @@ pub(crate) fn sample_windows_npus() -> Vec<WindowsNpuSample> {
     out
 }
 
+/// Minimal Win32 process enumeration/handle wrapper for WDDM per-process GPU statistics.
+#[cfg(all(target_os = "windows", feature = "live"))]
+mod win_enum {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const MAX_PIDS_CAP: usize = 16_384;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32EnumProcesses(lpid_process: *mut u32, cb: u32, lpcb_needed: *mut u32) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) struct OwnedHandle(pub(super) *mut c_void);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `OwnedHandle` exclusively owns this valid Win32 process handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn list_pids() -> Vec<u32> {
+        let mut cap = 1024usize;
+        for _ in 0..5 {
+            let mut pids = vec![0u32; cap];
+            let byte_cap = (pids.len() * std::mem::size_of::<u32>()) as u32;
+            let mut needed: u32 = 0;
+            // SAFETY: `pids` provides `byte_cap` writable bytes and `needed` is valid.
+            if unsafe { K32EnumProcesses(pids.as_mut_ptr(), byte_cap, &mut needed) } == 0 {
+                return Vec::new();
+            }
+            if (needed as usize) < byte_cap as usize || cap >= MAX_PIDS_CAP {
+                let count = (needed as usize / std::mem::size_of::<u32>()).min(pids.len());
+                pids.truncate(count);
+                return pids;
+            }
+            cap = (cap * 2).min(MAX_PIDS_CAP);
+        }
+        Vec::new()
+    }
+
+    pub(super) fn open_query_info(pid: u32) -> Option<OwnedHandle> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `dxgkrnl` rejects `PROCESS_QUERY_LIMITED_INFORMATION` (0x1000) with
+        // `STATUS_INVALID_PARAMETER` (0xC000000D) on `D3DKMTQueryStatistics` process queries;
+        // `PROCESS_QUERY_INFORMATION` (0x0400) is required and inaccessible PIDs return NULL.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+        (!raw.is_null()).then_some(OwnedHandle(raw))
+    }
+
+    pub(super) fn query_start_id(handle: &OwnedHandle) -> Option<u64> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: all four `FileTime` pointers are valid writable stack structs.
+        if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) }
+            == 0
+        {
+            return None;
+        }
+        Some((u64::from(creation.high) << 32) | u64::from(creation.low))
+    }
+}
+
 /// Stateful Windows WDDM `D3DKMT` live GPU sampler carrying per-LUID metadata and engine baselines.
 #[cfg(all(target_os = "windows", feature = "live"))]
 pub(crate) struct D3dkmtGpuSampler {
     session: D3dkmtSession,
     meta_cache: HashMap<Luid, CachedAdapterMeta>,
     prev_nodes: HashMap<Luid, (Instant, Vec<u64>)>,
+    prev_proc_nodes: HashMap<(Luid, u32, u64), (Instant, Vec<u64>)>,
 }
 
 #[cfg(all(target_os = "windows", feature = "live"))]
@@ -1192,15 +1422,17 @@ impl D3dkmtGpuSampler {
             session: D3dkmtSession::open()?,
             meta_cache: HashMap::new(),
             prev_nodes: HashMap::new(),
+            prev_proc_nodes: HashMap::new(),
         })
     }
 
     /// Samples all hardware GPUs, computing per-engine utilization deltas from the previous tick.
-    pub(crate) fn sample(&mut self) -> Vec<D3dLiveGpu> {
+    pub(crate) fn sample(&mut self, include_processes: bool) -> Vec<D3dLiveGpu> {
         let now = Instant::now();
         let guards = self.session.enum_raw_adapters(0);
         let mut active_luids = HashSet::new();
         let mut out = Vec::new();
+        let mut ordered_luids = Vec::new();
 
         for guard in &guards {
             let luid = guard.info.adapter_luid;
@@ -1219,6 +1451,7 @@ impl D3dkmtGpuSampler {
             });
             if !meta_valid {
                 self.prev_nodes.remove(&luid);
+                self.prev_proc_nodes.retain(|&(l, _, _), _| l != luid);
                 let Some((_adapter_type, meta)) = self.session.query_adapter_meta(guard) else {
                     self.meta_cache.remove(&luid);
                     continue;
@@ -1273,6 +1506,7 @@ impl D3dkmtGpuSampler {
                 .flatten()
                 .and_then(|np| parse_d3dkmt_freq_mhz(np.frequency));
 
+            ordered_luids.push(luid);
             out.push(D3dLiveGpu {
                 name: meta.name.clone(),
                 vendor_id: meta.vendor_id,
@@ -1284,13 +1518,154 @@ impl D3dkmtGpuSampler {
                 mem_clock_mhz,
                 fan_rpm,
                 engines,
+                processes: Vec::new(),
             });
+        }
+        drop(guards);
+
+        if include_processes && !out.is_empty() {
+            self.sample_processes(now, &ordered_luids, &mut out);
+        } else if !include_processes {
+            self.prev_proc_nodes
+                .retain(|&(l, _, _), _| active_luids.contains(&l));
         }
 
         // Drop cached metadata and baselines for disconnected GPUs (for example eGPUs).
         self.meta_cache.retain(|k, _| active_luids.contains(k));
         self.prev_nodes.retain(|k, _| active_luids.contains(k));
         out
+    }
+
+    fn sample_processes(&mut self, now: Instant, luids: &[Luid], out: &mut [D3dLiveGpu]) {
+        let pids = win_enum::list_pids();
+        let mut seen_keys = HashSet::new();
+        for pid in pids {
+            let Some(handle) = win_enum::open_query_info(pid) else {
+                continue;
+            };
+            let start_id = win_enum::query_start_id(&handle).unwrap_or(0);
+            for (gpu_idx, &luid) in luids.iter().enumerate() {
+                let Some(meta) = self.meta_cache.get(&luid) else {
+                    continue;
+                };
+                if self
+                    .session
+                    .query_stats_for_process(luid, handle.0, D3DKMT_QUERYSTATISTICS_PROCESS, 0)
+                    .is_none()
+                {
+                    continue;
+                }
+                let ded_group = self.session.query_stats_for_process(
+                    luid,
+                    handle.0,
+                    D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
+                    D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,
+                );
+                let shared_group = self.session.query_stats_for_process(
+                    luid,
+                    handle.0,
+                    D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
+                    D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                );
+                let (dedicated, shared) = match (ded_group, shared_group) {
+                    (Some(d), Some(s)) => (
+                        parse_process_segment_group_usage(&d),
+                        parse_process_segment_group_usage(&s),
+                    ),
+                    (Some(d), None) => (parse_process_segment_group_usage(&d), 0),
+                    (None, Some(s)) => (0, parse_process_segment_group_usage(&s)),
+                    (None, None) => {
+                        let mut d_sum = 0u64;
+                        let mut s_sum = 0u64;
+                        for seg_idx in 0..meta.nb_segments {
+                            if let Some(res) = self.session.query_stats_for_process(
+                                luid,
+                                handle.0,
+                                D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
+                                seg_idx,
+                            ) {
+                                let committed = res[0];
+                                let is_ap = meta
+                                    .segment_is_aperture
+                                    .get(seg_idx as usize)
+                                    .copied()
+                                    .unwrap_or(false);
+                                if is_ap {
+                                    s_sum = s_sum.saturating_add(committed);
+                                } else {
+                                    d_sum = d_sum.saturating_add(committed);
+                                }
+                            }
+                        }
+                        (d_sum, s_sum)
+                    }
+                };
+                let mem_bytes = select_process_vram_bytes(dedicated, shared);
+
+                let mut curr_ticks = vec![0u64; meta.node_count as usize];
+                for n in 0..meta.node_count {
+                    if meta
+                        .node_classes
+                        .get(n as usize)
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(res) = self.session.query_stats_for_process(
+                        luid,
+                        handle.0,
+                        D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+                        n,
+                    ) {
+                        curr_ticks[n as usize] = parse_process_node_running_time(&res);
+                    }
+                }
+                if mem_bytes.is_none() && curr_ticks.iter().all(|&t| t == 0) {
+                    continue;
+                }
+
+                let key = (luid, pid, start_id);
+                seen_keys.insert(key);
+                let prev_entry = self.prev_proc_nodes.get(&key);
+                let (util_pct, engine_deltas) = if let Some((prev_at, prev_ticks)) = prev_entry {
+                    let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
+                    compute_d3dkmt_process_engines(
+                        &meta.node_classes,
+                        Some(prev_ticks.as_slice()),
+                        &curr_ticks,
+                        elapsed,
+                    )
+                } else {
+                    (None, Vec::new())
+                };
+                self.prev_proc_nodes.insert(key, (now, curr_ticks.clone()));
+                let (has_gfx, has_compute) =
+                    classify_d3dkmt_process_kind(&meta.node_classes, &curr_ticks);
+                let engines = engine_deltas
+                    .into_iter()
+                    .map(|(class, label, pct)| crate::live::GpuEngineSnapshot {
+                        name: label.to_string(),
+                        kind: class.to_live_kind(),
+                        util_pct: pct,
+                    })
+                    .collect();
+                out[gpu_idx]
+                    .processes
+                    .push(crate::live::GpuProcessSnapshot {
+                        pid,
+                        kind: crate::live::classify_gpu_process_kind(has_gfx, has_compute),
+                        util_pct,
+                        mem_bytes,
+                        engines,
+                    });
+            }
+        }
+        self.prev_proc_nodes.retain(|k, _| seen_keys.contains(k));
+        for gpu in out.iter_mut() {
+            crate::live::sort_gpu_processes(&mut gpu.processes);
+        }
     }
 }
 
@@ -1756,5 +2131,61 @@ mod tests {
         );
         assert_eq!(D3dEngineClass::Jpeg.to_live_kind(), GpuEngineKind::Jpeg);
         assert_eq!(D3dEngineClass::Tiler.to_live_kind(), GpuEngineKind::Tiler);
+    }
+
+    #[test]
+    fn d3dkmt_process_parsers_classification_and_deltas() {
+        let mut seg_group = [0u64; 97];
+        seg_group[0] = 8 * 1024 * 1024 * 1024; // Budget
+        seg_group[1] = 512 * 1024 * 1024; // Requested
+        seg_group[2] = 256 * 1024 * 1024; // Usage
+        assert_eq!(
+            parse_process_segment_group_usage(&seg_group),
+            256 * 1024 * 1024
+        );
+
+        let mut node_res = [0u64; 97];
+        node_res[0] = 12_345_678;
+        assert_eq!(parse_process_node_running_time(&node_res), 12_345_678);
+
+        assert_eq!(select_process_vram_bytes(500, 1000), Some(500));
+        assert_eq!(select_process_vram_bytes(0, 1000), Some(1000));
+        assert_eq!(select_process_vram_bytes(0, 0), None);
+
+        let nodes = [
+            Some((D3dEngineClass::Graphics, "GFX")),
+            Some((D3dEngineClass::Compute, "Compute")),
+            None,
+            Some((D3dEngineClass::VideoDecode, "Decode")),
+        ];
+        // Tick 1 (no baseline) reports None util and empty engine list.
+        let curr1 = [1_000_000u64, 0, 999, 500_000];
+        assert_eq!(
+            compute_d3dkmt_process_engines(&nodes, None, &curr1, 1.0),
+            (None, Vec::new())
+        );
+        assert_eq!(classify_d3dkmt_process_kind(&nodes, &curr1), (true, false));
+
+        // Invalid elapsed time also returns None.
+        assert_eq!(
+            compute_d3dkmt_process_engines(&nodes, Some(&curr1), &curr1, 0.0),
+            (None, Vec::new())
+        );
+
+        // Tick 2: GFX +2_500_000 (25%), Compute +1_000_000 (10%), Decode rolled back (0%).
+        let curr2 = [3_500_000u64, 1_000_000, 1000, 100_000];
+        let (util, engines) = compute_d3dkmt_process_engines(&nodes, Some(&curr1), &curr2, 1.0);
+        assert_eq!(util, Some(25.0));
+        assert_eq!(engines.len(), 3);
+        assert_eq!(engines[0], (D3dEngineClass::Graphics, "GFX", 25.0));
+        assert_eq!(engines[1], (D3dEngineClass::Compute, "Compute", 10.0));
+        assert_eq!(engines[2], (D3dEngineClass::VideoDecode, "Decode", 0.0));
+        assert_eq!(classify_d3dkmt_process_kind(&nodes, &curr2), (true, true));
+
+        // Compute-only classification.
+        assert_eq!(
+            classify_d3dkmt_process_kind(&nodes, &[0, 500_000, 0, 0]),
+            (false, true)
+        );
     }
 }

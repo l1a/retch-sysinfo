@@ -7,7 +7,7 @@
 //! `suspended: true` without touching `hwmon`, DRM performance sysfs files, or NVML.
 
 use serde::Serialize;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
 use std::collections::HashMap;
 
 /// Functional class of a hardware GPU engine queue.
@@ -49,6 +49,65 @@ pub struct GpuEngineSnapshot {
     pub util_pct: f32,
 }
 
+/// Functional class of a process's active GPU context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[non_exhaustive]
+pub enum GpuProcessKind {
+    /// Graphics / rendering context (3D, compositor, video, copy).
+    Graphics,
+    /// General-purpose compute context (CUDA, ROCm, OpenCL, MPS).
+    Compute,
+    /// Process holds both graphics and compute contexts on the adapter.
+    GraphicsAndCompute,
+    /// Context class could not be determined.
+    #[default]
+    Unknown,
+}
+
+/// Live GPU usage snapshot for one process on a specific adapter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct GpuProcessSnapshot {
+    /// Process identifier (`PID`).
+    pub pid: u32,
+    /// Functional context class on this adapter.
+    pub kind: GpuProcessKind,
+    /// Overall GPU utilization percentage (`0.0..=100.0`) over the last sample window, when known.
+    pub util_pct: Option<f32>,
+    /// Resident/allocated GPU memory attributed to this process in bytes, when reported.
+    pub mem_bytes: Option<u64>,
+    /// Per-engine utilization breakdown for this process when exposed by the OS or driver.
+    pub engines: Vec<GpuEngineSnapshot>,
+}
+
+/// Classifies a GPU process from observed graphics and compute activity flags.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn classify_gpu_process_kind(has_gfx: bool, has_compute: bool) -> GpuProcessKind {
+    match (has_gfx, has_compute) {
+        (true, true) => GpuProcessKind::GraphicsAndCompute,
+        (true, false) => GpuProcessKind::Graphics,
+        (false, true) => GpuProcessKind::Compute,
+        (false, false) => GpuProcessKind::Unknown,
+    }
+}
+
+/// Sorts GPU process rows by `util_pct` desc (`Some` before `None`), `mem_bytes` desc, `pid` asc.
+pub(crate) fn sort_gpu_processes(procs: &mut [GpuProcessSnapshot]) {
+    procs.sort_by(|a, b| {
+        let util_a = a.util_pct.filter(|v| v.is_finite());
+        let util_b = b.util_pct.filter(|v| v.is_finite());
+        let util_ord = match (util_a, util_b) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        util_ord
+            .then_with(|| b.mem_bytes.unwrap_or(0).cmp(&a.mem_bytes.unwrap_or(0)))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+}
+
 /// Live metrics for one GPU adapter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -83,6 +142,8 @@ pub struct GpuLiveSnapshot {
     pub fan_rpm: Option<u32>,
     /// Per-engine utilization breakdown when exposed by the OS or driver.
     pub engines: Vec<GpuEngineSnapshot>,
+    /// Active per-process GPU usage on this adapter when [`super::LiveMask::GPU_PROCESSES`] is requested.
+    pub processes: Vec<GpuProcessSnapshot>,
 }
 
 /// Computes VRAM occupancy percentage (`0..=100`) from used and total byte counts.
@@ -236,6 +297,84 @@ struct DrmClientEngines {
     capacities: HashMap<String, u32>,
     mem_resident: HashMap<String, u64>,
     mem_shared: HashMap<String, u64>,
+    mem_legacy: HashMap<String, u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DrmClientEngines {
+    /// Returns standardized `drm-resident-*` counters when present, else legacy `drm-memory-*`.
+    fn effective_mem(&self) -> &HashMap<String, u64> {
+        if !self.mem_resident.is_empty() {
+            &self.mem_resident
+        } else {
+            &self.mem_legacy
+        }
+    }
+
+    fn merge_max_from(&mut self, other: &Self) {
+        for (eng, &ns) in &other.engines {
+            self.engines
+                .entry(eng.clone())
+                .and_modify(|cur| *cur = (*cur).max(ns))
+                .or_insert(ns);
+        }
+        for (eng, &cap) in &other.capacities {
+            self.capacities
+                .entry(eng.clone())
+                .and_modify(|cur| *cur = (*cur).max(cap))
+                .or_insert(cap);
+        }
+        for (region, &bytes) in &other.mem_resident {
+            self.mem_resident
+                .entry(region.clone())
+                .and_modify(|cur| *cur = (*cur).max(bytes))
+                .or_insert(bytes);
+        }
+        for (region, &bytes) in &other.mem_shared {
+            self.mem_shared
+                .entry(region.clone())
+                .and_modify(|cur| *cur = (*cur).max(bytes))
+                .or_insert(bytes);
+        }
+        for (region, &bytes) in &other.mem_legacy {
+            self.mem_legacy
+                .entry(region.clone())
+                .and_modify(|cur| *cur = (*cur).max(bytes))
+                .or_insert(bytes);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+type DrmClientKey = (u32, String);
+
+/// Deduplicates DRM clients inherited across forked PIDs by attributing each real
+/// `drm-client-id` to its lowest observed PID (taking `max` across counters).
+#[cfg(any(target_os = "linux", test))]
+fn dedupe_drm_clients(
+    raw: &HashMap<DrmClientKey, DrmClientEngines>,
+) -> HashMap<DrmClientKey, DrmClientEngines> {
+    let mut min_pid_by_cid: HashMap<&str, u32> = HashMap::new();
+    for (pid, cid) in raw.keys() {
+        if !cid.starts_with("pid:") {
+            min_pid_by_cid
+                .entry(cid.as_str())
+                .and_modify(|cur| *cur = (*cur).min(*pid))
+                .or_insert(*pid);
+        }
+    }
+    let mut out: HashMap<DrmClientKey, DrmClientEngines> = HashMap::with_capacity(raw.len());
+    for ((pid, cid), data) in raw {
+        let owner_pid = if cid.starts_with("pid:") {
+            *pid
+        } else {
+            min_pid_by_cid.get(cid.as_str()).copied().unwrap_or(*pid)
+        };
+        out.entry((owner_pid, cid.clone()))
+            .and_modify(|existing| existing.merge_max_from(data))
+            .or_insert_with(|| data.clone());
+    }
+    out
 }
 
 /// Parsed DRM `fdinfo` metadata, per-engine busy counters, and memory counters for one GPU client fd.
@@ -283,10 +422,13 @@ pub(crate) fn parse_drm_memory_bytes(raw: &str) -> Option<u64> {
 /// in that region. Prefers dedicated VRAM regions (`local*`, `vram*`) when non-zero; otherwise
 /// sums system/stolen memory regions.
 #[cfg(any(target_os = "linux", test))]
-fn compute_drm_memory_used_bytes(clients: &HashMap<String, DrmClientEngines>) -> Option<u64> {
+fn compute_drm_memory_used_bytes(clients: &HashMap<DrmClientKey, DrmClientEngines>) -> Option<u64> {
     let mut by_region: HashMap<&str, (u64, u64)> = HashMap::new();
     for client in clients.values() {
-        for (region, &resident) in &client.mem_resident {
+        for (region, &resident) in client.effective_mem() {
+            if region == "cpu" {
+                continue;
+            }
             let shared = client.mem_shared.get(region).copied().unwrap_or(0);
             let private = resident.saturating_sub(shared);
             by_region
@@ -326,7 +468,10 @@ pub(crate) fn classify_drm_engine(raw: &str) -> (GpuEngineKind, String) {
     let lower = trimmed.to_ascii_lowercase();
     let base = lower.trim_end_matches(|c: char| c.is_ascii_digit());
     match base {
-        "gfx" | "rcs" | "render" => (GpuEngineKind::Graphics, "GFX".to_string()),
+        "gfx" | "rcs" | "render" | "gpu" | "panthor" | "fragment" => {
+            (GpuEngineKind::Graphics, "GFX".to_string())
+        }
+        "vertex-tiler" => (GpuEngineKind::Tiler, "Tiler".to_string()),
         "compute" | "ccs" => (GpuEngineKind::Compute, "Compute".to_string()),
         "dma" | "sdma" | "bcs" | "copy" => (GpuEngineKind::Copy, "Copy".to_string()),
         "dec" | "vcn_dec" | "uvd_dec" | "dec_" => {
@@ -400,17 +545,29 @@ fn parse_drm_fdinfo_gpu_engines(content: &str) -> Option<DrmFdinfoGpu> {
                     }
                 }
             }
+            _ if key.starts_with("drm-memory-") => {
+                let region = &key["drm-memory-".len()..];
+                let lower = region.to_ascii_lowercase();
+                if !lower.is_empty() && lower != "cpu" {
+                    if let Some(bytes) = parse_drm_memory_bytes(val) {
+                        out.data.mem_legacy.insert(lower, bytes);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    (!out.data.engines.is_empty() || !out.data.mem_resident.is_empty()).then_some(out)
+    (!out.data.engines.is_empty()
+        || !out.data.mem_resident.is_empty()
+        || !out.data.mem_legacy.is_empty())
+    .then_some(out)
 }
 
 /// Computes per-engine utilization percentages across clients present in both snapshots.
 #[cfg(any(target_os = "linux", test))]
 fn compute_drm_engine_deltas(
-    prev_clients: &HashMap<String, DrmClientEngines>,
-    curr_clients: &HashMap<String, DrmClientEngines>,
+    prev_clients: &HashMap<DrmClientKey, DrmClientEngines>,
+    curr_clients: &HashMap<DrmClientKey, DrmClientEngines>,
     elapsed_secs: f64,
 ) -> Vec<GpuEngineSnapshot> {
     if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
@@ -458,6 +615,130 @@ fn compute_drm_engine_deltas(
         })
         .collect();
     out.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Computes sorted per-process GPU snapshots from deduplicated Linux DRM `fdinfo` client maps.
+#[cfg(any(target_os = "linux", test))]
+fn compute_drm_process_snapshots(
+    prev_clients: Option<&HashMap<DrmClientKey, DrmClientEngines>>,
+    curr_clients: &HashMap<DrmClientKey, DrmClientEngines>,
+    elapsed_secs: f64,
+) -> Vec<GpuProcessSnapshot> {
+    #[derive(Default)]
+    struct PidAcc {
+        has_baseline: bool,
+        has_gfx: bool,
+        has_compute: bool,
+        any_engine_ns: bool,
+        engine_totals: HashMap<(GpuEngineKind, String), (u64, u64, u32)>, // (curr_ns, delta_ns, cap)
+        dedicated_mem: u64,
+        system_mem: u64,
+    }
+
+    let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs > 0.0;
+    let mut by_pid: HashMap<u32, PidAcc> = HashMap::new();
+
+    for (client_key, curr) in curr_clients {
+        let pid = client_key.0;
+        let acc = by_pid.entry(pid).or_default();
+
+        for (region, &bytes) in curr.effective_mem() {
+            if region == "cpu" {
+                continue;
+            }
+            if region.starts_with("local") || region.starts_with("vram") {
+                acc.dedicated_mem = acc.dedicated_mem.saturating_add(bytes);
+            } else {
+                acc.system_mem = acc.system_mem.saturating_add(bytes);
+            }
+        }
+
+        let prev = prev_clients.and_then(|map| map.get(client_key));
+        for (raw_name, &curr_ns) in &curr.engines {
+            let (kind, label) = classify_drm_engine(raw_name);
+            if curr_ns > 0 {
+                acc.any_engine_ns = true;
+                if kind == GpuEngineKind::Compute {
+                    acc.has_compute = true;
+                } else {
+                    acc.has_gfx = true;
+                }
+            }
+            let cap = curr
+                .capacities
+                .get(raw_name)
+                .copied()
+                .or_else(|| prev.and_then(|p| p.capacities.get(raw_name).copied()))
+                .unwrap_or(1)
+                .max(1);
+            let delta_ns = if valid_elapsed {
+                if let Some(&prev_ns) = prev.and_then(|p| p.engines.get(raw_name)) {
+                    acc.has_baseline = true;
+                    curr_ns.saturating_sub(prev_ns)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            acc.engine_totals
+                .entry((kind, label))
+                .and_modify(|(c_sum, d_sum, max_cap)| {
+                    *c_sum = c_sum.saturating_add(curr_ns);
+                    *d_sum = d_sum.saturating_add(delta_ns);
+                    *max_cap = (*max_cap).max(cap);
+                })
+                .or_insert((curr_ns, delta_ns, cap));
+        }
+    }
+
+    let elapsed_ns = if valid_elapsed {
+        elapsed_secs * 1_000_000_000.0
+    } else {
+        0.0
+    };
+    let mut out = Vec::new();
+    for (pid, acc) in by_pid {
+        let mem_bytes = if acc.dedicated_mem > 0 {
+            Some(acc.dedicated_mem)
+        } else if acc.system_mem > 0 {
+            Some(acc.system_mem)
+        } else {
+            None
+        };
+        let mut engines = Vec::new();
+        let mut util_pct = None;
+        if acc.has_baseline && valid_elapsed {
+            let mut max_util = 0.0f32;
+            for ((kind, name), (curr_ns, delta_ns, cap)) in acc.engine_totals {
+                let pct = ((delta_ns as f64 / (elapsed_ns * f64::from(cap))) * 100.0)
+                    .clamp(0.0, 100.0) as f32;
+                if pct > max_util {
+                    max_util = pct;
+                }
+                if pct > 0.0 || curr_ns > 0 {
+                    engines.push(GpuEngineSnapshot {
+                        name,
+                        kind,
+                        util_pct: pct,
+                    });
+                }
+            }
+            engines.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+            util_pct = Some(max_util);
+        }
+        if mem_bytes.is_some() || util_pct.is_some() || acc.any_engine_ns {
+            out.push(GpuProcessSnapshot {
+                pid,
+                kind: classify_gpu_process_kind(acc.has_gfx, acc.has_compute),
+                util_pct,
+                mem_bytes,
+                engines,
+            });
+        }
+    }
+    sort_gpu_processes(&mut out);
     out
 }
 
@@ -561,6 +842,123 @@ fn build_nvml_gpu_engines(
     out
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn merge_nvml_gpu_processes(
+    gfx: &[(u32, u64)],
+    compute: &[(u32, u64)],
+    samples: Option<&[crate::gpu_usage::NvmlProcessUtilizationSample]>,
+    last_seen_ts: &mut u64,
+) -> Vec<GpuProcessSnapshot> {
+    struct Entry {
+        has_gfx: bool,
+        has_compute: bool,
+        mem_bytes: Option<u64>,
+        sample: Option<(u64, u32, u32, u32)>, // (timestamp, sm, enc, dec)
+    }
+
+    let mut by_pid: HashMap<u32, Entry> = HashMap::new();
+    let mut record = |pid: u32, raw_mem: u64, is_gfx: bool| {
+        if pid == 0 {
+            return;
+        }
+        let valid_mem = (raw_mem != crate::gpu_usage::NVML_VALUE_NOT_AVAILABLE).then_some(raw_mem);
+        let entry = by_pid.entry(pid).or_insert(Entry {
+            has_gfx: false,
+            has_compute: false,
+            mem_bytes: None,
+            sample: None,
+        });
+        if is_gfx {
+            entry.has_gfx = true;
+        } else {
+            entry.has_compute = true;
+        }
+        if let Some(m) = valid_mem {
+            entry.mem_bytes = Some(entry.mem_bytes.map_or(m, |cur| cur.max(m)));
+        }
+    };
+
+    for &(pid, mem) in gfx {
+        record(pid, mem, true);
+    }
+    for &(pid, mem) in compute {
+        record(pid, mem, false);
+    }
+
+    if let Some(sample_slice) = samples {
+        let prev_ts = *last_seen_ts;
+        let mut newest_ts = prev_ts;
+        for s in sample_slice {
+            if s.sm_util > 100 || s.enc_util > 100 || s.dec_util > 100 || s.timestamp <= prev_ts {
+                continue;
+            }
+            let Some(entry) = by_pid.get_mut(&s.pid) else {
+                continue;
+            };
+            if s.timestamp > newest_ts {
+                newest_ts = s.timestamp;
+            }
+            let replace = entry
+                .sample
+                .is_none_or(|(cur_ts, _, _, _)| s.timestamp >= cur_ts);
+            if replace {
+                entry.sample = Some((s.timestamp, s.sm_util, s.enc_util, s.dec_util));
+            }
+        }
+        *last_seen_ts = newest_ts;
+    }
+
+    let util_supported = samples.is_some();
+    let mut out = Vec::with_capacity(by_pid.len());
+    for (pid, entry) in by_pid {
+        let kind = classify_gpu_process_kind(entry.has_gfx, entry.has_compute);
+        let (util_pct, engines) = match entry.sample {
+            Some((_, sm, enc, dec)) => {
+                let mut engs = Vec::new();
+                if sm > 0 || (enc == 0 && dec == 0) {
+                    let (ekind, ename) = if entry.has_compute && !entry.has_gfx {
+                        (GpuEngineKind::Compute, "Compute")
+                    } else {
+                        (GpuEngineKind::Graphics, "GFX")
+                    };
+                    engs.push(GpuEngineSnapshot {
+                        name: ename.to_string(),
+                        kind: ekind,
+                        util_pct: sm as f32,
+                    });
+                }
+                if dec > 0 {
+                    engs.push(GpuEngineSnapshot {
+                        name: "Decode".to_string(),
+                        kind: GpuEngineKind::VideoDecode,
+                        util_pct: dec as f32,
+                    });
+                }
+                if enc > 0 {
+                    engs.push(GpuEngineSnapshot {
+                        name: "Encode".to_string(),
+                        kind: GpuEngineKind::VideoEncode,
+                        util_pct: enc as f32,
+                    });
+                }
+                engs.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+                (Some(sm.max(enc).max(dec) as f32), engs)
+            }
+            None if util_supported => (Some(0.0), Vec::new()),
+            None => (None, Vec::new()),
+        };
+        out.push(GpuProcessSnapshot {
+            pid,
+            kind,
+            util_pct,
+            mem_bytes: entry.mem_bytes,
+            engines,
+        });
+    }
+    sort_gpu_processes(&mut out);
+    out
+}
+
 /// Overlays richer NVML metrics onto a Windows D3DKMT snapshot for the same NVIDIA GPU.
 #[cfg(any(target_os = "windows", test))]
 fn merge_windows_nvml_into_d3dkmt(d3d: &mut GpuLiveSnapshot, nvml: GpuLiveSnapshot) {
@@ -588,6 +986,10 @@ fn merge_windows_nvml_into_d3dkmt(d3d: &mut GpuLiveSnapshot, nvml: GpuLiveSnapsh
         }
         d3d.engines
             .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+    }
+    // Prefer WDDM D3DKMT per-process data (includes VRAM under WDDM); fall back to NVML (e.g. TCC).
+    if d3d.processes.is_empty() {
+        d3d.processes = nvml.processes;
     }
 }
 
@@ -617,7 +1019,7 @@ fn build_macos_gpu_engines(
 }
 
 #[cfg(target_os = "linux")]
-type DrmFdinfoMap = HashMap<String, HashMap<String, DrmClientEngines>>;
+type DrmFdinfoMap = HashMap<String, HashMap<DrmClientKey, DrmClientEngines>>;
 
 #[cfg(target_os = "linux")]
 fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
@@ -632,6 +1034,12 @@ fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
             continue;
         };
         if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
             continue;
         }
         let Ok(fds) = fs::read_dir(proc_entry.path().join("fd")) else {
@@ -654,49 +1062,143 @@ fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
             let Some(dev_key) = parsed.pdev else {
                 continue;
             };
-            let cid = parsed.client_id.unwrap_or_else(|| "0".to_string());
-            let client_key = format!("{pid_str}:{cid}");
-            let entry = by_device
+            let cid = parsed.client_id.unwrap_or_else(|| format!("pid:{pid}"));
+            let client_key = (pid, cid);
+            by_device
                 .entry(dev_key)
                 .or_default()
                 .entry(client_key)
-                .or_default();
-            for (eng, ns) in parsed.data.engines {
-                entry
-                    .engines
-                    .entry(eng)
-                    .and_modify(|cur| *cur = (*cur).max(ns))
-                    .or_insert(ns);
-            }
-            for (eng, cap) in parsed.data.capacities {
-                entry
-                    .capacities
-                    .entry(eng)
-                    .and_modify(|cur| *cur = (*cur).max(cap))
-                    .or_insert(cap);
-            }
-            for (region, bytes) in parsed.data.mem_resident {
-                entry
-                    .mem_resident
-                    .entry(region)
-                    .and_modify(|cur| *cur = (*cur).max(bytes))
-                    .or_insert(bytes);
-            }
-            for (region, bytes) in parsed.data.mem_shared {
-                entry
-                    .mem_shared
-                    .entry(region)
-                    .and_modify(|cur| *cur = (*cur).max(bytes))
-                    .or_insert(bytes);
-            }
+                .and_modify(|existing| existing.merge_max_from(&parsed.data))
+                .or_insert(parsed.data);
         }
     }
     by_device
+        .into_iter()
+        .map(|(dev, raw)| (dev, dedupe_drm_clients(&raw)))
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 type FnGetCodecUtil =
     unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32, *mut u32) -> std::ffi::c_int;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+type FnGetProcListV2 = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut u32,
+    *mut crate::gpu_usage::NvmlProcessInfoV2,
+) -> std::ffi::c_int;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+type FnGetProcListV1 = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut u32,
+    *mut crate::gpu_usage::NvmlProcessInfoV1,
+) -> std::ffi::c_int;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+type FnGetProcessUtilization = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut crate::gpu_usage::NvmlProcessUtilizationSample,
+    *mut u32,
+    u64,
+) -> std::ffi::c_int;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy)]
+enum NvmlProcListFn {
+    V2(FnGetProcListV2),
+    V1(FnGetProcListV1),
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl NvmlProcListFn {
+    fn resolve(
+        lib: *mut std::ffi::c_void,
+        v2_sym: &std::ffi::CStr,
+        v3_sym: &std::ffi::CStr,
+        v1_sym: &std::ffi::CStr,
+    ) -> Option<Self> {
+        use crate::gpu_api::dl;
+        // Prefer `_v2` (frozen 24-byte ABI), then `_v3` (24-byte ABI on driver libs), then v1 (16-byte).
+        if let Some(p) = dl::sym(lib, v2_sym).or_else(|| dl::sym(lib, v3_sym)) {
+            // SAFETY: NVML C ABI signature for `nvmlDeviceGet*RunningProcesses_v{2,3}`.
+            return Some(Self::V2(unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, FnGetProcListV2>(p)
+            }));
+        }
+        dl::sym(lib, v1_sym).map(|p| {
+            // SAFETY: NVML C ABI signature for unversioned `nvmlDeviceGet*RunningProcesses`.
+            Self::V1(unsafe { std::mem::transmute::<*mut std::ffi::c_void, FnGetProcListV1>(p) })
+        })
+    }
+
+    fn query(self, dev: *mut std::ffi::c_void) -> Vec<(u32, u64)> {
+        const MAX_NVML_PROCS: u32 = 4096;
+        match self {
+            Self::V2(f) => {
+                let mut count: u32 = 0;
+                // SAFETY: `dev` is a valid NVML handle; NULL buffer probes required element count.
+                let st = unsafe { f(dev, &mut count, std::ptr::null_mut()) };
+                if st != crate::gpu_usage::NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {
+                    return Vec::new();
+                }
+                let mut cap = count.min(MAX_NVML_PROCS) as usize;
+                for _ in 0..3 {
+                    let mut buf = vec![crate::gpu_usage::NvmlProcessInfoV2::default(); cap];
+                    let mut got = buf.len() as u32;
+                    // SAFETY: `buf` holds `got` writable `NvmlProcessInfoV2` entries.
+                    let st = unsafe { f(dev, &mut got, buf.as_mut_ptr()) };
+                    if st == crate::gpu_usage::NVML_SUCCESS {
+                        let n = (got as usize).min(buf.len());
+                        return buf[..n]
+                            .iter()
+                            .map(|p| (p.pid, p.used_gpu_memory))
+                            .collect();
+                    }
+                    if st == crate::gpu_usage::NVML_ERROR_INSUFFICIENT_SIZE
+                        && cap < MAX_NVML_PROCS as usize
+                    {
+                        cap = got.max((cap * 2) as u32).min(MAX_NVML_PROCS) as usize;
+                        continue;
+                    }
+                    break;
+                }
+                Vec::new()
+            }
+            Self::V1(f) => {
+                let mut count: u32 = 0;
+                // SAFETY: `dev` is a valid NVML handle; NULL buffer probes required element count.
+                let st = unsafe { f(dev, &mut count, std::ptr::null_mut()) };
+                if st != crate::gpu_usage::NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {
+                    return Vec::new();
+                }
+                let mut cap = count.min(MAX_NVML_PROCS) as usize;
+                for _ in 0..3 {
+                    let mut buf = vec![crate::gpu_usage::NvmlProcessInfoV1::default(); cap];
+                    let mut got = buf.len() as u32;
+                    // SAFETY: `buf` holds `got` writable `NvmlProcessInfoV1` entries.
+                    let st = unsafe { f(dev, &mut got, buf.as_mut_ptr()) };
+                    if st == crate::gpu_usage::NVML_SUCCESS {
+                        let n = (got as usize).min(buf.len());
+                        return buf[..n]
+                            .iter()
+                            .map(|p| (p.pid, p.used_gpu_memory))
+                            .collect();
+                    }
+                    if st == crate::gpu_usage::NVML_ERROR_INSUFFICIENT_SIZE
+                        && cap < MAX_NVML_PROCS as usize
+                    {
+                        cap = got.max((cap * 2) as u32).min(MAX_NVML_PROCS) as usize;
+                        continue;
+                    }
+                    break;
+                }
+                Vec::new()
+            }
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 struct ExtendedNvml {
@@ -717,6 +1219,10 @@ struct ExtendedNvml {
         Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> std::ffi::c_int>,
     get_encoder_util: Option<FnGetCodecUtil>,
     get_decoder_util: Option<FnGetCodecUtil>,
+    get_gfx_procs: Option<NvmlProcListFn>,
+    get_compute_procs: Option<NvmlProcListFn>,
+    get_mps_procs: Option<NvmlProcListFn>,
+    get_proc_util: Option<FnGetProcessUtilization>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -744,6 +1250,28 @@ impl ExtendedNvml {
         });
         let get_decoder_util = dl::sym(lib, c"nvmlDeviceGetDecoderUtilization").map(|p| {
             // SAFETY: NVML C ABI `nvmlDeviceGetDecoderUtilization(dev, *mut util, *mut period_us)`.
+            unsafe { std::mem::transmute(p) }
+        });
+        let get_gfx_procs = NvmlProcListFn::resolve(
+            lib,
+            c"nvmlDeviceGetGraphicsRunningProcesses_v2",
+            c"nvmlDeviceGetGraphicsRunningProcesses_v3",
+            c"nvmlDeviceGetGraphicsRunningProcesses",
+        );
+        let get_compute_procs = NvmlProcListFn::resolve(
+            lib,
+            c"nvmlDeviceGetComputeRunningProcesses_v2",
+            c"nvmlDeviceGetComputeRunningProcesses_v3",
+            c"nvmlDeviceGetComputeRunningProcesses",
+        );
+        let get_mps_procs = NvmlProcListFn::resolve(
+            lib,
+            c"nvmlDeviceGetMPSComputeRunningProcesses_v2",
+            c"nvmlDeviceGetMPSComputeRunningProcesses_v3",
+            c"nvmlDeviceGetMPSComputeRunningProcesses",
+        );
+        let get_proc_util = dl::sym(lib, c"nvmlDeviceGetProcessUtilization").map(|p| {
+            // SAFETY: NVML C ABI `nvmlDeviceGetProcessUtilization(dev, buf, *mut count, last_ts)`.
             unsafe { std::mem::transmute(p) }
         });
 
@@ -774,7 +1302,55 @@ impl ExtendedNvml {
             get_clock,
             get_encoder_util,
             get_decoder_util,
+            get_gfx_procs,
+            get_compute_procs,
+            get_mps_procs,
+            get_proc_util,
         })
+    }
+
+    fn query_processes(
+        &self,
+        dev: *mut std::ffi::c_void,
+        last_seen_ts: &mut u64,
+    ) -> Vec<GpuProcessSnapshot> {
+        const MAX_UTIL_SAMPLES: u32 = 4096;
+        let gfx = self.get_gfx_procs.map(|f| f.query(dev)).unwrap_or_default();
+        let mut compute = self
+            .get_compute_procs
+            .map(|f| f.query(dev))
+            .unwrap_or_default();
+        if let Some(f) = self.get_mps_procs {
+            compute.extend(f.query(dev));
+        }
+        if gfx.is_empty() && compute.is_empty() {
+            return Vec::new();
+        }
+        let samples = self.get_proc_util.and_then(|f| {
+            let mut count: u32 = 0;
+            // SAFETY: `dev` is a valid NVML device handle; NULL probes required sample count.
+            let st = unsafe { f(dev, std::ptr::null_mut(), &mut count, *last_seen_ts) };
+            if st == crate::gpu_usage::NVML_ERROR_NOT_FOUND {
+                return Some(Vec::new());
+            }
+            if st != crate::gpu_usage::NVML_ERROR_INSUFFICIENT_SIZE || count == 0 {
+                return None;
+            }
+            let cap = count.min(MAX_UTIL_SAMPLES) as usize;
+            let mut buf = vec![crate::gpu_usage::NvmlProcessUtilizationSample::default(); cap];
+            let mut got = buf.len() as u32;
+            // SAFETY: `buf` holds `got` writable `NvmlProcessUtilizationSample` entries.
+            let st = unsafe { f(dev, buf.as_mut_ptr(), &mut got, *last_seen_ts) };
+            if st == crate::gpu_usage::NVML_ERROR_NOT_FOUND {
+                return Some(Vec::new());
+            }
+            if st != crate::gpu_usage::NVML_SUCCESS {
+                return None;
+            }
+            buf.truncate((got as usize).min(buf.len()));
+            Some(buf)
+        });
+        merge_nvml_gpu_processes(&gfx, &compute, samples.as_deref(), last_seen_ts)
     }
 
     fn query_live(
@@ -782,6 +1358,8 @@ impl ExtendedNvml {
         dev: *mut std::ffi::c_void,
         card_id: Option<String>,
         fallback_name: &str,
+        include_processes: bool,
+        last_seen_ts: &mut u64,
     ) -> Option<GpuLiveSnapshot> {
         const NVML_TEMPERATURE_GPU: u32 = 0;
         const NVML_CLOCK_GRAPHICS: u32 = 0;
@@ -874,6 +1452,11 @@ impl ExtendedNvml {
 
         let mem_util_pct = compute_vram_util_pct(vram_used_bytes, vram_total_bytes);
         let engines = build_nvml_gpu_engines(util_pct, enc_pct, dec_pct);
+        let processes = if include_processes {
+            self.query_processes(dev, last_seen_ts)
+        } else {
+            Vec::new()
+        };
 
         // `nvmlDeviceGetFanSpeed` reports percentage (0..=100), not RPM; leave `fan_rpm` as `None`
         // so callers never misinterpret a percentage as revolutions per minute.
@@ -893,6 +1476,7 @@ impl ExtendedNvml {
             mem_clock_mhz,
             fan_rpm: None,
             engines,
+            processes,
         })
     }
 }
@@ -902,7 +1486,7 @@ pub(crate) struct GpuCollector {
     #[cfg(target_os = "linux")]
     device_cache: HashMap<std::path::PathBuf, (Option<String>, String)>,
     #[cfg(target_os = "linux")]
-    prev_fdinfo: HashMap<String, (std::time::Instant, HashMap<String, DrmClientEngines>)>,
+    prev_fdinfo: HashMap<String, (std::time::Instant, HashMap<DrmClientKey, DrmClientEngines>)>,
     #[cfg(target_os = "windows")]
     d3dkmt: Option<crate::win_d3dkmt::D3dkmtGpuSampler>,
     #[cfg(target_os = "windows")]
@@ -911,8 +1495,12 @@ pub(crate) struct GpuCollector {
     nvml: Option<ExtendedNvml>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     nvml_attempted: bool,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    nvml_last_util_ts: HashMap<String, u64>,
     #[cfg(target_os = "macos")]
     gpu_clock: Option<crate::macos_ffi::MacGpuClockSampler>,
+    #[cfg(target_os = "macos")]
+    prev_mac_clients: HashMap<u64, MacClientBaseline>,
 }
 
 impl GpuCollector {
@@ -930,26 +1518,31 @@ impl GpuCollector {
             nvml: None,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             nvml_attempted: false,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            nvml_last_util_ts: HashMap::new(),
             #[cfg(target_os = "macos")]
             gpu_clock: crate::macos_ffi::MacGpuClockSampler::open(),
+            #[cfg(target_os = "macos")]
+            prev_mac_clients: HashMap::new(),
         }
     }
 
-    pub(crate) fn sample(&mut self) -> Vec<GpuLiveSnapshot> {
+    pub(crate) fn sample(&mut self, include_processes: bool) -> Vec<GpuLiveSnapshot> {
         #[cfg(target_os = "linux")]
         {
-            self.sample_linux()
+            self.sample_linux(include_processes)
         }
         #[cfg(target_os = "macos")]
         {
-            self.sample_macos()
+            self.sample_macos(include_processes)
         }
         #[cfg(target_os = "windows")]
         {
-            self.sample_windows()
+            self.sample_windows(include_processes)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
+            let _ = include_processes;
             Vec::new()
         }
     }
@@ -997,7 +1590,7 @@ impl GpuCollector {
     }
 
     #[cfg(target_os = "linux")]
-    fn sample_linux(&mut self) -> Vec<GpuLiveSnapshot> {
+    fn sample_linux(&mut self, include_processes: bool) -> Vec<GpuLiveSnapshot> {
         use std::collections::HashSet;
 
         let Ok(drm_dir) = std::fs::read_dir("/sys/class/drm") else {
@@ -1051,21 +1644,33 @@ impl GpuCollector {
             let now = std::time::Instant::now();
             let curr_fdinfo = scan_linux_drm_fdinfo();
             for (card_name, name, vendor, card_path, dev_path, slot) in active_non_nvidia {
-                let (fdinfo_engines, fdinfo_mem_bytes) =
+                let (fdinfo_engines, fdinfo_mem_bytes, fdinfo_processes) =
                     if let Some(curr_clients) = curr_fdinfo.get(&slot) {
-                        let engines =
-                            if let Some((prev_at, prev_clients)) = self.prev_fdinfo.get(&slot) {
-                                let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
-                                compute_drm_engine_deltas(prev_clients, curr_clients, elapsed)
-                            } else {
-                                Vec::new()
-                            };
+                        let prev_entry = self.prev_fdinfo.get(&slot);
+                        let (engines, elapsed) = if let Some((prev_at, prev_clients)) = prev_entry {
+                            let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
+                            (
+                                compute_drm_engine_deltas(prev_clients, curr_clients, elapsed),
+                                elapsed,
+                            )
+                        } else {
+                            (Vec::new(), 0.0)
+                        };
+                        let processes = if include_processes {
+                            compute_drm_process_snapshots(
+                                prev_entry.map(|(_, c)| c),
+                                curr_clients,
+                                elapsed,
+                            )
+                        } else {
+                            Vec::new()
+                        };
                         let mem = compute_drm_memory_used_bytes(curr_clients);
                         self.prev_fdinfo
                             .insert(slot.clone(), (now, curr_clients.clone()));
-                        (engines, mem)
+                        (engines, mem, processes)
                     } else {
-                        (Vec::new(), None)
+                        (Vec::new(), None, Vec::new())
                     };
                 out.push(read_linux_sysfs_gpu(
                     card_name,
@@ -1075,6 +1680,7 @@ impl GpuCollector {
                     &dev_path,
                     fdinfo_engines,
                     fdinfo_mem_bytes,
+                    fdinfo_processes,
                 ));
             }
         }
@@ -1093,7 +1699,15 @@ impl GpuCollector {
                             if unsafe { get_by_pci(slot_cstr.as_ptr(), &mut dev) } == 0
                                 && !dev.is_null()
                             {
-                                queried = nvml.query_live(dev, Some(card_name.clone()), &name);
+                                let last_ts =
+                                    self.nvml_last_util_ts.entry(slot.clone()).or_insert(0);
+                                queried = nvml.query_live(
+                                    dev,
+                                    Some(card_name.clone()),
+                                    &name,
+                                    include_processes,
+                                    last_ts,
+                                );
                             }
                         }
                     }
@@ -1110,6 +1724,7 @@ impl GpuCollector {
                         &dev_path,
                         Vec::new(),
                         None,
+                        Vec::new(),
                     ));
                 }
             }
@@ -1120,8 +1735,11 @@ impl GpuCollector {
     }
 
     #[cfg(target_os = "windows")]
-    fn sample_windows(&mut self) -> Vec<GpuLiveSnapshot> {
-        let d3d = self.ensure_d3dkmt().map(|s| s.sample()).unwrap_or_default();
+    fn sample_windows(&mut self, include_processes: bool) -> Vec<GpuLiveSnapshot> {
+        let d3d = self
+            .ensure_d3dkmt()
+            .map(|s| s.sample(include_processes))
+            .unwrap_or_default();
         if !d3d.is_empty() {
             let has_nvidia = d3d
                 .iter()
@@ -1154,12 +1772,13 @@ impl GpuCollector {
                         mem_clock_mhz: d.mem_clock_mhz,
                         fan_rpm: d.fan_rpm,
                         engines: d.engines,
+                        processes: d.processes,
                     }
                 })
                 .collect();
 
-            if has_nvidia {
-                if let Some(nvml) = self.ensure_nvml(c"nvml.dll") {
+            if has_nvidia && self.ensure_nvml(c"nvml.dll").is_some() {
+                if let Some(nvml) = self.nvml.as_ref() {
                     if let (Some(get_count), Some(get_by_index)) =
                         (nvml.get_count, nvml.get_by_index)
                     {
@@ -1182,7 +1801,17 @@ impl GpuCollector {
                                     };
                                     let fallback = out[target_idx].name.clone();
                                     let card_id = out[target_idx].card_id.clone();
-                                    if let Some(snap) = nvml.query_live(dev, card_id, &fallback) {
+                                    let need_nvml_procs =
+                                        include_processes && out[target_idx].processes.is_empty();
+                                    let ts_key = format!("gpu{target_idx}");
+                                    let last_ts = self.nvml_last_util_ts.entry(ts_key).or_insert(0);
+                                    if let Some(snap) = nvml.query_live(
+                                        dev,
+                                        card_id,
+                                        &fallback,
+                                        need_nvml_procs,
+                                        last_ts,
+                                    ) {
                                         matched[target_idx] = true;
                                         merge_windows_nvml_into_d3dkmt(&mut out[target_idx], snap);
                                     }
@@ -1195,7 +1824,10 @@ impl GpuCollector {
             return out;
         }
 
-        let Some(nvml) = self.ensure_nvml(c"nvml.dll") else {
+        if self.ensure_nvml(c"nvml.dll").is_none() {
+            return Vec::new();
+        }
+        let Some(nvml) = self.nvml.as_ref() else {
             return Vec::new();
         };
         let (Some(get_count), Some(get_by_index)) = (nvml.get_count, nvml.get_by_index) else {
@@ -1212,7 +1844,15 @@ impl GpuCollector {
             // SAFETY: `dev` receives an opaque NVML device handle for `idx`.
             if unsafe { get_by_index(idx, &mut dev) } == 0 && !dev.is_null() {
                 let fallback = format!("NVIDIA GPU {idx}");
-                if let Some(snap) = nvml.query_live(dev, Some(format!("gpu{idx}")), &fallback) {
+                let ts_key = format!("gpu{idx}");
+                let last_ts = self.nvml_last_util_ts.entry(ts_key).or_insert(0);
+                if let Some(snap) = nvml.query_live(
+                    dev,
+                    Some(format!("gpu{idx}")),
+                    &fallback,
+                    include_processes,
+                    last_ts,
+                ) {
                     out.push(snap);
                 }
             }
@@ -1222,6 +1862,7 @@ impl GpuCollector {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn read_linux_sysfs_gpu(
     card_name: String,
     name: String,
@@ -1230,6 +1871,7 @@ fn read_linux_sysfs_gpu(
     dev_path: &std::path::Path,
     fdinfo_engines: Vec<GpuEngineSnapshot>,
     fdinfo_mem_bytes: Option<u64>,
+    processes: Vec<GpuProcessSnapshot>,
 ) -> GpuLiveSnapshot {
     let read_u32 =
         |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u32>().ok();
@@ -1312,6 +1954,7 @@ fn read_linux_sysfs_gpu(
         mem_clock_mhz,
         fan_rpm,
         engines,
+        processes,
     }
 }
 
@@ -1333,13 +1976,97 @@ pub(crate) fn infer_gpu_vendor_from_name(name: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacGpuClientSample {
+    pub registry_entry_id: u64,
+    pub pid: u32,
+    pub gpu_time_ns: Option<u64>,
+    pub queue_count: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_accel_client_class(class_name: &str) -> bool {
+    class_name.starts_with("AGX") || class_name.contains("Accel")
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_user_client_creator(raw: &str) -> Option<u32> {
+    let rest = raw.trim().strip_prefix("pid ")?;
+    let digits = rest.split(',').next()?.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+#[cfg(any(target_os = "macos", test))]
+type MacClientBaseline = HashMap<(u64, u32), (std::time::Instant, u64, u32)>;
+
+#[cfg(any(target_os = "macos", test))]
+fn compute_macos_gpu_process_deltas(
+    prev: &MacClientBaseline,
+    curr: &[MacGpuClientSample],
+    now: std::time::Instant,
+) -> (Vec<GpuProcessSnapshot>, MacClientBaseline) {
+    let mut next_cache: MacClientBaseline = HashMap::with_capacity(curr.len());
+    let mut by_pid: HashMap<u32, Option<f32>> = HashMap::new();
+
+    for sample in curr {
+        if sample.pid == 0 {
+            continue;
+        }
+        let key = (sample.registry_entry_id, sample.pid);
+        let mut delta_pct: Option<f32> = None;
+        if let Some(curr_ns) = sample.gpu_time_ns {
+            if let Some(&(prev_at, prev_ns, prev_queues)) = prev.get(&key) {
+                if prev_queues == sample.queue_count && curr_ns >= prev_ns && now >= prev_at {
+                    let elapsed_ns = now.saturating_duration_since(prev_at).as_nanos();
+                    if elapsed_ns > 0 {
+                        let gpu_delta = u128::from(curr_ns - prev_ns);
+                        let pct = ((gpu_delta as f64 / elapsed_ns as f64) * 100.0).clamp(0.0, 100.0)
+                            as f32;
+                        delta_pct = Some(pct);
+                    }
+                }
+            }
+            next_cache.insert(key, (now, curr_ns, sample.queue_count));
+        }
+
+        by_pid
+            .entry(sample.pid)
+            .and_modify(|acc| {
+                if let Some(p) = delta_pct {
+                    *acc = Some((acc.unwrap_or(0.0) + p).clamp(0.0, 100.0));
+                }
+            })
+            .or_insert(delta_pct);
+    }
+
+    let mut out: Vec<GpuProcessSnapshot> = by_pid
+        .into_iter()
+        .map(|(pid, util_pct)| GpuProcessSnapshot {
+            pid,
+            kind: GpuProcessKind::Unknown,
+            util_pct,
+            mem_bytes: None,
+            engines: Vec::new(),
+        })
+        .collect();
+    sort_gpu_processes(&mut out);
+    (out, next_cache)
+}
+
 #[cfg(target_os = "macos")]
 impl GpuCollector {
-    fn sample_macos(&mut self) -> Vec<GpuLiveSnapshot> {
+    fn sample_macos(&mut self, include_processes: bool) -> Vec<GpuLiveSnapshot> {
         let apple_clock_mhz = self.gpu_clock.as_mut().and_then(|s| s.sample_gpu_mhz());
-        crate::macos_ffi::detect_gpu_usage()
+        let now = std::time::Instant::now();
+        let mut active_ids = std::collections::HashSet::new();
+        let out = crate::macos_ffi::detect_gpu_usage_live(include_processes)
             .into_iter()
-            .map(|entry| {
+            .map(|live_entry| {
+                let entry = live_entry.usage;
                 let mem_util_pct =
                     compute_vram_util_pct(entry.vram_used_bytes, entry.vram_total_bytes);
                 let name = entry.name.unwrap_or_else(|| "GPU".to_string());
@@ -1348,6 +2075,20 @@ impl GpuCollector {
                     apple_clock_mhz
                 } else {
                     None
+                };
+                let processes = if include_processes && live_entry.registry_id != 0 {
+                    active_ids.insert(live_entry.registry_id);
+                    let prev = self
+                        .prev_mac_clients
+                        .get(&live_entry.registry_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (procs, next) =
+                        compute_macos_gpu_process_deltas(&prev, &live_entry.clients, now);
+                    self.prev_mac_clients.insert(live_entry.registry_id, next);
+                    procs
+                } else {
+                    Vec::new()
                 };
                 GpuLiveSnapshot {
                     name,
@@ -1360,10 +2101,16 @@ impl GpuCollector {
                     vram_total_bytes: entry.vram_total_bytes,
                     clock_mhz,
                     engines: build_macos_gpu_engines(entry.renderer_util_pct, entry.tiler_util_pct),
+                    processes,
                     ..GpuLiveSnapshot::default()
                 }
             })
-            .collect()
+            .collect();
+        if include_processes {
+            self.prev_mac_clients
+                .retain(|id, _| active_ids.contains(id));
+        }
+        out
     }
 }
 
@@ -1412,6 +2159,7 @@ mod tests {
         assert_eq!(snap.power_watts, None);
         assert_eq!(snap.mem_bus_util_pct, None);
         assert!(snap.engines.is_empty());
+        assert!(snap.processes.is_empty());
     }
 
     #[test]
@@ -1448,7 +2196,7 @@ drm-engine-capacity-video:\t2
 
         let mut prev = HashMap::new();
         prev.insert(
-            "100:7".to_string(),
+            (100, "7".to_string()),
             DrmClientEngines {
                 engines: HashMap::from([
                     ("render".to_string(), 0),
@@ -1461,7 +2209,7 @@ drm-engine-capacity-video:\t2
         );
         let mut curr = HashMap::new();
         curr.insert(
-            "100:7".to_string(),
+            (100, "7".to_string()),
             DrmClientEngines {
                 engines: HashMap::from([
                     ("render".to_string(), 250_000_000),  // 25% over 1s
@@ -1474,7 +2222,7 @@ drm-engine-capacity-video:\t2
         );
         // Brand-new client must be ignored to avoid startup spikes.
         curr.insert(
-            "999:1".to_string(),
+            (999, "1".to_string()),
             DrmClientEngines {
                 engines: HashMap::from([("render".to_string(), 9_000_000_000)]),
                 ..Default::default()
@@ -1618,6 +2366,13 @@ drm-engine-capacity-video:\t2
                     util_pct: 5.0,
                 },
             ],
+            processes: vec![GpuProcessSnapshot {
+                pid: 4242,
+                kind: GpuProcessKind::Graphics,
+                util_pct: Some(12.0),
+                mem_bytes: Some(512 * 1024 * 1024),
+                engines: Vec::new(),
+            }],
         };
         let nvml = GpuLiveSnapshot {
             name: "NVIDIA GeForce RTX 4080".to_string(),
@@ -1646,7 +2401,17 @@ drm-engine-capacity-video:\t2
                     util_pct: 33.0,
                 },
             ],
+            processes: vec![GpuProcessSnapshot {
+                pid: 9999,
+                kind: GpuProcessKind::Compute,
+                util_pct: Some(50.0),
+                mem_bytes: None,
+                engines: Vec::new(),
+            }],
         };
+        let mut d3d_empty_procs = d3d.clone();
+        d3d_empty_procs.processes.clear();
+        let nvml_clone = nvml.clone();
         merge_windows_nvml_into_d3dkmt(&mut d3d, nvml);
         assert_eq!(d3d.name, "NVIDIA GeForce RTX 4080");
         assert_eq!(d3d.util_pct, Some(20));
@@ -1663,6 +2428,13 @@ drm-engine-capacity-video:\t2
         assert_eq!(d3d.engines[1].name, "Compute");
         assert_eq!(d3d.engines[2].name, "Decode");
         assert_eq!(d3d.engines[2].util_pct, 33.0);
+        // D3DKMT per-process list takes precedence when non-empty.
+        assert_eq!(d3d.processes.len(), 1);
+        assert_eq!(d3d.processes[0].pid, 4242);
+        // When D3DKMT list is empty (e.g. TCC mode), fall back to NVML processes.
+        merge_windows_nvml_into_d3dkmt(&mut d3d_empty_procs, nvml_clone);
+        assert_eq!(d3d_empty_procs.processes.len(), 1);
+        assert_eq!(d3d_empty_procs.processes[0].pid, 9999);
     }
 
     #[test]
@@ -1694,9 +2466,9 @@ drm-engine-video-enhance:\t0 ns
         );
 
         let clients = HashMap::from([
-            ("100:13".to_string(), parsed.data),
+            ((100, "13".to_string()), parsed.data),
             (
-                "200:14".to_string(),
+                (200, "14".to_string()),
                 DrmClientEngines {
                     mem_resident: HashMap::from([("system0".to_string(), 100_000)]),
                     mem_shared: HashMap::from([("system0".to_string(), 60_000)]),
@@ -1711,7 +2483,7 @@ drm-engine-video-enhance:\t0 ns
 
         // Discrete local VRAM takes precedence over system memory when non-zero.
         let discrete = HashMap::from([(
-            "300:1".to_string(),
+            (300, "1".to_string()),
             DrmClientEngines {
                 mem_resident: HashMap::from([
                     ("local0".to_string(), 512 * 1024 * 1024),
@@ -1814,5 +2586,266 @@ drm-engine-video-enhance:\t0 ns
             ]),
             Some(48)
         );
+    }
+
+    #[test]
+    fn drm_fdinfo_legacy_memory_dedupe_and_per_process_deltas() {
+        let amd_legacy = "\
+drm-driver:\tamdgpu
+drm-client-id:\t99
+drm-pdev:\t0000:c4:00.0
+drm-memory-vram:\t100 MiB
+drm-memory-gtt:\t16 MiB
+drm-memory-cpu:\t8 MiB
+drm-engine-gfx:\t500 ms
+";
+        let parsed = parse_drm_fdinfo_gpu_engines(amd_legacy).expect("legacy amdgpu");
+        assert_eq!(
+            parsed.data.mem_legacy.get("vram"),
+            Some(&(100 * 1024 * 1024))
+        );
+        assert_eq!(parsed.data.mem_legacy.get("gtt"), Some(&(16 * 1024 * 1024)));
+        assert!(!parsed.data.mem_legacy.contains_key("cpu"));
+
+        // Inherited client-id 99 across parent 100 and forked child 250 collapses to PID 100.
+        let mut child = parsed.data.clone();
+        child.engines.insert("gfx".to_string(), 750_000_000);
+        let raw = HashMap::from([
+            ((250, "99".to_string()), child),
+            ((100, "99".to_string()), parsed.data),
+            (
+                (300, "pid:300".to_string()),
+                DrmClientEngines {
+                    engines: HashMap::from([("compute".to_string(), 200_000_000)]),
+                    mem_resident: HashMap::from([("system0".to_string(), 32 * 1024 * 1024)]),
+                    ..Default::default()
+                },
+            ),
+            (
+                (301, "pid:301".to_string()),
+                DrmClientEngines {
+                    engines: HashMap::from([("compute".to_string(), 100_000_000)]),
+                    mem_resident: HashMap::from([("system0".to_string(), 16 * 1024 * 1024)]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let deduped = dedupe_drm_clients(&raw);
+        assert_eq!(deduped.len(), 3);
+        assert!(deduped.contains_key(&(100, "99".to_string())));
+        assert!(!deduped.contains_key(&(250, "99".to_string())));
+        assert_eq!(
+            deduped
+                .get(&(100, "99".to_string()))
+                .unwrap()
+                .engines
+                .get("gfx"),
+            Some(&750_000_000)
+        );
+        // Tick 1 (no baseline) reports util_pct: None while preserving VRAM and kind.
+        let tick1 = compute_drm_process_snapshots(None, &deduped, 0.0);
+        assert_eq!(tick1.len(), 3);
+        let p100 = tick1.iter().find(|p| p.pid == 100).unwrap();
+        assert_eq!(p100.kind, GpuProcessKind::Graphics);
+        assert_eq!(p100.util_pct, None);
+        assert_eq!(p100.mem_bytes, Some(100 * 1024 * 1024));
+        let p300 = tick1.iter().find(|p| p.pid == 300).unwrap();
+        assert_eq!(p300.kind, GpuProcessKind::Compute);
+        assert_eq!(p300.mem_bytes, Some(32 * 1024 * 1024));
+
+        // Tick 2: PID 100 opens second client 101 and advances GFX by 250ms over 1.0s => 25%.
+        let mut curr = deduped.clone();
+        curr.get_mut(&(100, "99".to_string()))
+            .unwrap()
+            .engines
+            .insert("gfx".to_string(), 1_000_000_000);
+        curr.insert(
+            (100, "101".to_string()),
+            DrmClientEngines {
+                engines: HashMap::from([("compute".to_string(), 50_000_000)]),
+                mem_legacy: HashMap::from([("vram".to_string(), 20 * 1024 * 1024)]),
+                ..Default::default()
+            },
+        );
+        // PID 300 stays idle (0%), PID 301 advances by 400ms => 40%.
+        curr.get_mut(&(301, "pid:301".to_string()))
+            .unwrap()
+            .engines
+            .insert("compute".to_string(), 500_000_000);
+        let tick2 = compute_drm_process_snapshots(Some(&deduped), &curr, 1.0);
+        assert_eq!(tick2[0].pid, 301);
+        assert_eq!(tick2[0].util_pct, Some(40.0));
+        assert_eq!(tick2[1].pid, 100);
+        assert_eq!(tick2[1].kind, GpuProcessKind::GraphicsAndCompute);
+        assert_eq!(tick2[1].util_pct, Some(25.0));
+        assert_eq!(tick2[1].mem_bytes, Some(120 * 1024 * 1024));
+        assert_eq!(tick2[2].pid, 300);
+        assert_eq!(tick2[2].util_pct, Some(0.0));
+    }
+
+    #[test]
+    fn merge_nvml_gpu_processes_dedupes_filters_bug110_and_handles_idle() {
+        use crate::gpu_usage::{NvmlProcessUtilizationSample, NVML_VALUE_NOT_AVAILABLE};
+
+        let gfx = [(100, 128 * 1024 * 1024), (200, NVML_VALUE_NOT_AVAILABLE)];
+        let compute = [
+            (100, 256 * 1024 * 1024), // same PID -> GraphicsAndCompute, max mem 256 MiB
+            (300, 64 * 1024 * 1024),
+        ];
+        let samples = [
+            // Stale timestamp (<= last_seen_ts = 1000) ignored.
+            NvmlProcessUtilizationSample {
+                pid: 100,
+                timestamp: 900,
+                sm_util: 99,
+                mem_util: 0,
+                enc_util: 0,
+                dec_util: 0,
+            },
+            // Bogus >100% sample ignored (nvtop bug #110).
+            NvmlProcessUtilizationSample {
+                pid: 100,
+                timestamp: 1500,
+                sm_util: 140,
+                mem_util: 0,
+                enc_util: 0,
+                dec_util: 0,
+            },
+            // Unknown PID ignored.
+            NvmlProcessUtilizationSample {
+                pid: 999,
+                timestamp: 2000,
+                sm_util: 50,
+                mem_util: 0,
+                enc_util: 0,
+                dec_util: 0,
+            },
+            // Valid sample for PID 100 (GFX 30%, Decode 45%).
+            NvmlProcessUtilizationSample {
+                pid: 100,
+                timestamp: 1800,
+                sm_util: 30,
+                mem_util: 10,
+                enc_util: 0,
+                dec_util: 45,
+            },
+            // Valid sample for PID 300 (Compute 70%).
+            NvmlProcessUtilizationSample {
+                pid: 300,
+                timestamp: 1700,
+                sm_util: 70,
+                mem_util: 20,
+                enc_util: 0,
+                dec_util: 0,
+            },
+        ];
+        let mut last_ts = 1000;
+        let out = merge_nvml_gpu_processes(&gfx, &compute, Some(&samples), &mut last_ts);
+        assert_eq!(last_ts, 1800);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].pid, 300);
+        assert_eq!(out[0].kind, GpuProcessKind::Compute);
+        assert_eq!(out[0].util_pct, Some(70.0));
+        assert_eq!(out[0].engines[0].name, "Compute");
+        assert_eq!(out[1].pid, 100);
+        assert_eq!(out[1].kind, GpuProcessKind::GraphicsAndCompute);
+        assert_eq!(out[1].util_pct, Some(45.0));
+        assert_eq!(out[1].mem_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(out[1].engines.len(), 2);
+        // PID 200 had no sample -> 0.0%, and WDDM sentinel mem_bytes -> None.
+        assert_eq!(out[2].pid, 200);
+        assert_eq!(out[2].util_pct, Some(0.0));
+        assert_eq!(out[2].mem_bytes, None);
+
+        // When utilization API is unsupported (`samples = None`), leave `util_pct` as `None`.
+        let mut ts2 = 0;
+        let no_util = merge_nvml_gpu_processes(&[(200, 1024)], &[], None, &mut ts2);
+        assert_eq!(no_util[0].util_pct, None);
+        assert_eq!(no_util[0].mem_bytes, Some(1024));
+
+        // When `NVML_ERROR_NOT_FOUND` yields `Some(&[])`, active PIDs report 0.0% idle.
+        let idle = merge_nvml_gpu_processes(&[(200, 1024)], &[], Some(&[]), &mut ts2);
+        assert_eq!(idle[0].util_pct, Some(0.0));
+    }
+
+    #[test]
+    fn macos_gpu_process_parsing_and_delta_handling() {
+        assert_eq!(
+            parse_macos_user_client_creator("pid 482, WindowServer"),
+            Some(482)
+        );
+        assert_eq!(parse_macos_user_client_creator("pid 0, kernel"), None);
+        assert_eq!(parse_macos_user_client_creator("pid -1, bad"), None);
+        assert_eq!(parse_macos_user_client_creator("WindowServer"), None);
+        assert!(is_macos_accel_client_class("AGXDeviceUserClient"));
+        assert!(is_macos_accel_client_class(
+            "AMDRadeonX6000_AMDAccelContext"
+        ));
+        assert!(!is_macos_accel_client_class("IOUserClient"));
+
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let tick1_samples = [
+            MacGpuClientSample {
+                registry_entry_id: 1,
+                pid: 482,
+                gpu_time_ns: Some(500_000_000),
+                queue_count: 2,
+            },
+            MacGpuClientSample {
+                registry_entry_id: 2,
+                pid: 482,
+                gpu_time_ns: Some(100_000_000),
+                queue_count: 1,
+            },
+            MacGpuClientSample {
+                registry_entry_id: 3,
+                pid: 900,
+                gpu_time_ns: Some(1_000_000_000),
+                queue_count: 1,
+            },
+        ];
+        let (p1, cache1) = compute_macos_gpu_process_deltas(&HashMap::new(), &tick1_samples, t0);
+        assert_eq!(p1.len(), 2);
+        assert!(p1.iter().all(|p| p.util_pct.is_none()));
+
+        // Tick 2: PID 482 gains 350ms + 250ms = 60% over 1s; PID 900 changes queue_count -> None.
+        let tick2_samples = [
+            MacGpuClientSample {
+                registry_entry_id: 1,
+                pid: 482,
+                gpu_time_ns: Some(850_000_000),
+                queue_count: 2,
+            },
+            MacGpuClientSample {
+                registry_entry_id: 2,
+                pid: 482,
+                gpu_time_ns: Some(350_000_000),
+                queue_count: 1,
+            },
+            MacGpuClientSample {
+                registry_entry_id: 3,
+                pid: 900,
+                gpu_time_ns: Some(5_000_000_000),
+                queue_count: 2,
+            },
+        ];
+        let (p2, cache2) = compute_macos_gpu_process_deltas(&cache1, &tick2_samples, t1);
+        assert_eq!(p2[0].pid, 482);
+        let u = p2[0].util_pct.expect("pid 482 util");
+        assert!((u - 60.0).abs() < 0.01, "expected ~60%, got {u}");
+        assert_eq!(p2[1].pid, 900);
+        assert_eq!(p2[1].util_pct, None);
+
+        // Counter reset on PID 482 re-baselines cleanly to `None`.
+        let t2 = t1 + std::time::Duration::from_secs(1);
+        let tick3_samples = [MacGpuClientSample {
+            registry_entry_id: 1,
+            pid: 482,
+            gpu_time_ns: Some(10_000_000),
+            queue_count: 2,
+        }];
+        let (p3, _) = compute_macos_gpu_process_deltas(&cache2, &tick3_samples, t2);
+        assert_eq!(p3[0].util_pct, None);
     }
 }

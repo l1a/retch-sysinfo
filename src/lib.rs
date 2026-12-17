@@ -78,10 +78,10 @@ pub use gpu_api::{detect_gpu_apis, GpuApis};
 pub use live::{
     inspect_process, send_process_signal, BatteryLiveSnapshot, CoreKind, CoreSnapshot, CpuSnapshot,
     CpuTopology, CpuUsage, DiskIoSnapshot, FanReading, FilesystemSnapshot, GpuEngineKind,
-    GpuEngineSnapshot, GpuLiveSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot,
-    MemorySnapshot, NetIoSnapshot, NpuLiveSnapshot, PowerReading, ProcessDetail, ProcessSignal,
-    ProcessSnapshot, ProcessState, SensorCategory, SensorsSnapshot, SignalError, StaticHardware,
-    TempReading, ZramSnapshot,
+    GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind, GpuProcessSnapshot, LiveCollector,
+    LiveMask, LiveOptions, LiveSnapshot, MemorySnapshot, NetIoSnapshot, NpuLiveSnapshot,
+    PowerReading, ProcessDetail, ProcessSignal, ProcessSnapshot, ProcessState, SensorCategory,
+    SensorsSnapshot, SignalError, StaticHardware, TempReading, ZramSnapshot,
 };
 pub use media::{detect_media, detect_media_info, MediaInfo};
 pub use network::NetworkInterface;
