@@ -161,6 +161,12 @@ pub struct ProcessDetail {
     pub oom_score_adj: Option<i32>,
     /// Linux cgroup path (v2 preferred, v1 fallback).
     pub cgroup: Option<String>,
+    /// Systemd unit name derived from the Linux cgroup path (for example `"sshd.service"` or `"app-firefox-1234.scope"`), when available.
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
+    /// Container or sandbox identifier derived from the Linux cgroup path (for example `"podman:a1b2c3d4e5f6"`, `"docker:a1b2c3d4e5f6"`, or `"flatpak:org.mozilla.firefox"`), when available.
+    #[serde(default)]
+    pub container: Option<String>,
     /// Kernel wait channel symbol when sleeping (Linux `/proc/<pid>/wchan`, omitted when `"0"` or empty).
     pub wchan: Option<String>,
     /// Linux seccomp filter mode (`"disabled"`, `"strict"`, or `"filter"`).
@@ -1543,6 +1549,168 @@ pub(crate) fn parse_linux_cgroup(content: &str) -> Option<String> {
     v1_non_root.or(v1_root)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn short_hex_id(s: &str) -> Option<String> {
+    if s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s[..12].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_systemd_unit_segment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 2] as char).to_digit(16),
+                (bytes[i + 3] as char).to_digit(16),
+            ) {
+                let val = ((hi << 4) | lo) as u8;
+                if (0x20..=0x7E).contains(&val) {
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Derives `(systemd_unit, container)` metadata from a Linux cgroup path without reading process environments.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_cgroup_meta(cgroup: &str) -> (Option<String>, Option<String>) {
+    let segs: Vec<&str> = cgroup.split('/').filter(|s| !s.is_empty()).collect();
+
+    let systemd_unit = segs
+        .iter()
+        .rev()
+        .find(|s| {
+            [".service", ".scope", ".mount", ".socket", ".timer", ".swap"]
+                .iter()
+                .any(|ext| s.ends_with(ext))
+        })
+        .or_else(|| segs.iter().rev().find(|s| s.ends_with(".slice")))
+        .map(|s| (*s).to_string());
+
+    let mut container = None;
+    for (i, &seg) in segs.iter().enumerate().rev() {
+        if let Some(rest) = seg
+            .strip_prefix("app-flatpak-")
+            .and_then(|s| s.strip_suffix(".scope"))
+        {
+            let app = match rest.rsplit_once('-') {
+                Some((base, suffix))
+                    if !base.is_empty()
+                        && !suffix.is_empty()
+                        && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    base
+                }
+                _ => rest,
+            };
+            let decoded = unescape_systemd_unit_segment(app);
+            if !decoded.is_empty() {
+                container = Some(format!("flatpak:{decoded}"));
+                break;
+            }
+        }
+        if let Some(rest) = seg
+            .strip_prefix("libpod-")
+            .and_then(|s| s.strip_suffix(".scope"))
+        {
+            if !rest.starts_with("conmon-") && !rest.starts_with("pause-") {
+                if let Some(id) = short_hex_id(rest) {
+                    container = Some(format!("podman:{id}"));
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = seg
+            .strip_prefix("docker-")
+            .and_then(|s| s.strip_suffix(".scope"))
+        {
+            if let Some(id) = short_hex_id(rest) {
+                container = Some(format!("docker:{id}"));
+                break;
+            }
+        }
+        if let Some(rest) = seg
+            .strip_prefix("cri-containerd-")
+            .and_then(|s| s.strip_suffix(".scope"))
+        {
+            if let Some(id) = short_hex_id(rest) {
+                container = Some(format!("containerd:{id}"));
+                break;
+            }
+        }
+        if let Some(rest) = seg
+            .strip_prefix("crio-")
+            .and_then(|s| s.strip_suffix(".scope"))
+        {
+            if !rest.starts_with("conmon-") {
+                if let Some(id) = short_hex_id(rest) {
+                    container = Some(format!("crio:{id}"));
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = seg
+            .strip_prefix("systemd-nspawn@")
+            .and_then(|s| s.strip_suffix(".service"))
+        {
+            let decoded = unescape_systemd_unit_segment(rest);
+            if !decoded.is_empty() {
+                container = Some(format!("nspawn:{decoded}"));
+                break;
+            }
+        }
+        if let Some(name) = seg.strip_prefix("lxc.payload.") {
+            if !name.is_empty() {
+                container = Some(format!("lxc:{name}"));
+                break;
+            }
+        }
+        if seg.starts_with("snap.") && (seg.ends_with(".scope") || seg.ends_with(".service")) {
+            if let Some((pkg, _)) = seg.strip_prefix("snap.").and_then(|s| s.split_once('.')) {
+                if !pkg.is_empty() {
+                    container = Some(format!("snap:{pkg}"));
+                    break;
+                }
+            }
+        }
+        if i > 0 {
+            let parent = segs[i - 1];
+            if parent == "docker" {
+                if let Some(id) = short_hex_id(seg) {
+                    container = Some(format!("docker:{id}"));
+                    break;
+                }
+            }
+            if parent == "lxc" && !seg.starts_with("lxc.monitor") && !seg.is_empty() {
+                container = Some(format!("lxc:{seg}"));
+                break;
+            }
+            if segs[..i].iter().any(|anc| anc.starts_with("kubepods")) && seg.len() == 64 {
+                if let Some(id) = short_hex_id(seg) {
+                    container = Some(format!("k8s:{id}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    (systemd_unit, container)
+}
+
 /// Strips a trailing `" (deleted)"` marker from a Linux `/proc/<pid>/exe` symlink target.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_linux_exe_link(raw: &str) -> (String, bool) {
@@ -2177,6 +2345,10 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
     let cgroup = std::fs::read_to_string(format!("{proc_dir}/cgroup"))
         .ok()
         .and_then(|c| parse_linux_cgroup(&c));
+    let (systemd_unit, container) = cgroup
+        .as_deref()
+        .map(parse_linux_cgroup_meta)
+        .unwrap_or((None, None));
     let wchan = std::fs::read_to_string(format!("{proc_dir}/wchan"))
         .ok()
         .and_then(|c| parse_linux_wchan(&c));
@@ -2306,6 +2478,8 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         oom_score,
         oom_score_adj,
         cgroup,
+        systemd_unit,
+        container,
         wchan,
         seccomp: status.seccomp,
         tracer_pid: status.tracer_pid,
@@ -3071,6 +3245,99 @@ Max open files            524288               unlimited            files
 
         assert_eq!(count_linux_environ(b"HOME=/home/a\0PATH=/bin\0\0"), 2);
         assert_eq!(count_linux_environ(b"\0\0"), 0);
+    }
+
+    #[test]
+    fn parse_linux_cgroup_meta_extracts_units_and_containers() {
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-antigravity-8232.scope"
+            ),
+            (Some("app-antigravity-8232.scope".to_string()), None)
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta("/system.slice/sshd.service"),
+            (Some("sshd.service".to_string()), None)
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope"
+            ),
+            (
+                Some("app-flatpak-org.mozilla.firefox-12345.scope".to_string()),
+                Some("flatpak:org.mozilla.firefox".to_string())
+            )
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                r"/user.slice/user-1000.slice/app-flatpak-com.foo\x2dbar.App-99.scope"
+            )
+            .1,
+            Some("flatpak:com.foo-bar.App".to_string())
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-a1b2c3d4e5f678901234567890abcdef.scope/container"
+            ),
+            (
+                Some("libpod-a1b2c3d4e5f678901234567890abcdef.scope".to_string()),
+                Some("podman:a1b2c3d4e5f6".to_string())
+            )
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-conmon-a1b2c3d4e5f678901234567890abcdef.scope"
+            )
+            .1,
+            None
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta("/system.slice/docker-0123456789abcdef0123456789abcdef.scope")
+                .1,
+            Some("docker:0123456789ab".to_string())
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta("/docker/0123456789abcdef0123456789abcdef"),
+            (None, Some("docker:0123456789ab".to_string()))
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/kubepods.slice/kubepods-burstable.slice/cri-containerd-fedcba9876543210fedcba9876543210.scope"
+            )
+            .1,
+            Some("containerd:fedcba987654".to_string())
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/kubepods/burstable/pod1234/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+            .1,
+            Some("k8s:0123456789ab".to_string())
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta("/machine.slice/systemd-nspawn@devbox.service/payload"),
+            (
+                Some("systemd-nspawn@devbox.service".to_string()),
+                Some("nspawn:devbox".to_string())
+            )
+        );
+        assert_eq!(
+            parse_linux_cgroup_meta("/lxc.payload.web01/system.slice/nginx.service"),
+            (
+                Some("nginx.service".to_string()),
+                Some("lxc:web01".to_string())
+            )
+        );
+        assert_eq!(parse_linux_cgroup_meta("/lxc.monitor.web01"), (None, None));
+        assert_eq!(
+            parse_linux_cgroup_meta(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/snap.firefox.firefox-1234.scope"
+            )
+            .1,
+            Some("snap:firefox".to_string())
+        );
+        assert_eq!(parse_linux_cgroup_meta("/"), (None, None));
+        assert_eq!(parse_linux_cgroup_meta("/custom/non-systemd"), (None, None));
     }
 
     #[test]

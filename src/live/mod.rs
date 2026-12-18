@@ -19,6 +19,7 @@ mod gpu;
 mod io;
 mod memory;
 mod npu;
+mod pressure;
 pub(crate) mod process;
 mod sensors;
 
@@ -40,6 +41,7 @@ pub use gpu::{
 pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
 pub use npu::NpuLiveSnapshot;
+pub use pressure::{PressureSnapshot, PsiAverages, PsiResource};
 pub use process::{
     inspect_process, inspect_process_env, send_process_signal, ProcessDetail, ProcessEnvVar,
     ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, SignalError, SocketProtocol,
@@ -81,8 +83,10 @@ impl LiveMask {
     pub const NPU: Self = Self(1 << 9);
     /// Per-process GPU utilization, memory, and engine breakdowns.
     pub const GPU_PROCESSES: Self = Self(1 << 10);
+    /// Linux Pressure Stall Information (PSI) for CPU, memory, and I/O.
+    pub const PRESSURE: Self = Self(1 << 11);
     /// All supported live telemetry subsystems.
-    pub const ALL: Self = Self(0x07FF);
+    pub const ALL: Self = Self(0x0FFF);
 
     /// Returns an empty [`LiveMask`].
     pub const fn empty() -> Self {
@@ -261,6 +265,9 @@ pub struct LiveSnapshot {
     pub battery: Option<BatteryLiveSnapshot>,
     /// Process snapshots sorted by CPU desc when [`LiveMask::PROCESSES`] was requested.
     pub processes: Option<Vec<ProcessSnapshot>>,
+    /// Linux Pressure Stall Information (PSI) snapshot when [`LiveMask::PRESSURE`] was requested.
+    #[serde(default)]
+    pub pressure: Option<PressureSnapshot>,
 }
 
 /// Stateful, zero-sleep telemetry collector intended to be ticked by a monitor loop.
@@ -362,6 +369,11 @@ impl LiveCollector {
             processes: mask
                 .contains(LiveMask::PROCESSES)
                 .then(|| self.process.sample()),
+            pressure: if mask.contains(LiveMask::PRESSURE) {
+                pressure::sample_pressure_live()
+            } else {
+                None
+            },
         }
     }
 }
@@ -384,6 +396,9 @@ mod tests {
         assert_default::<ProcessDetail>();
         assert_default::<ProcessEnvVar>();
         assert_default::<ProcessSocket>();
+        assert_default::<PressureSnapshot>();
+        assert_default::<PsiAverages>();
+        assert_default::<PsiResource>();
         assert_default::<SocketProtocol>();
         assert_default::<SocketState>();
         assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
@@ -415,6 +430,9 @@ mod tests {
         assert_serialize::<ProcessDetail>();
         assert_serialize::<ProcessEnvVar>();
         assert_serialize::<ProcessSocket>();
+        assert_serialize::<PressureSnapshot>();
+        assert_serialize::<PsiAverages>();
+        assert_serialize::<PsiResource>();
         assert_serialize::<SocketProtocol>();
         assert_serialize::<SocketState>();
     }
@@ -429,6 +447,8 @@ mod tests {
         assert_eq!(LiveMask::empty(), LiveMask::EMPTY);
         assert!(LiveMask::ALL.contains(LiveMask::GPU_PROCESSES));
         assert!(!LiveMask::GPU.contains(LiveMask::GPU_PROCESSES));
+        assert!(LiveMask::ALL.contains(LiveMask::PRESSURE));
+        assert!(!LiveMask::CPU.contains(LiveMask::PRESSURE));
         let both = LiveMask::GPU | LiveMask::GPU_PROCESSES;
         assert!(both.contains(LiveMask::GPU));
         assert!(both.contains(LiveMask::GPU_PROCESSES));
