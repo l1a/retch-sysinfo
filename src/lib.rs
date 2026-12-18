@@ -80,9 +80,10 @@ pub use live::{
     CoreSnapshot, CpuSnapshot, CpuTopology, CpuUsage, DiskIoSnapshot, FanReading,
     FilesystemSnapshot, GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind,
     GpuProcessSnapshot, LiveCollector, LiveMask, LiveOptions, LiveSnapshot, MemorySnapshot,
-    NetIoSnapshot, NpuLiveSnapshot, PowerReading, ProcessDetail, ProcessEnvVar, ProcessSignal,
-    ProcessSnapshot, ProcessSocket, ProcessState, SensorCategory, SensorsSnapshot, SignalError,
-    SocketProtocol, SocketState, StaticHardware, TempReading, ZramSnapshot,
+    NetIoSnapshot, NpuLiveSnapshot, PowerReading, PressureSnapshot, ProcessDetail, ProcessEnvVar,
+    ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, PsiAverages, PsiResource,
+    SensorCategory, SensorsSnapshot, SignalError, SocketProtocol, SocketState, StaticHardware,
+    TempReading, ZramSnapshot,
 };
 pub use media::{detect_media, detect_media_info, MediaInfo};
 pub use network::NetworkInterface;
