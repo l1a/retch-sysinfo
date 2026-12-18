@@ -37,9 +37,10 @@ build.rs              ← macOS framework link directives
 
 ---
 
-## Current State (v0.3.10)
+## Current State (v0.3.11)
 
-- Next release `0.3.10` (bumped from `v0.3.9`, `a4ccbd6`) adds opt-in, PID-reuse-safe process environment inspection (`inspect_process_env` / `ProcessEnvVar`, kept separate from `ProcessDetail` and `LiveSnapshot` so secrets never enter headless JSON or polling) and cross-platform per-process network socket telemetry (`ProcessDetail.sockets: Vec<ProcessSocket>`, `ProcessDetail.unix_sockets: Option<u32>`, `SocketProtocol`, `SocketState`).
+- Next release `0.3.11` (bumped from `v0.3.10`, `c0cdfbf`) switches NVML memory queries to `nvmlDeviceGetMemoryInfo_v2` (with unversioned v1 fallback so GSP firmware `reserved` VRAM is excluded from `used`, matching `nvidia-smi`) and keeps per-process NVML `GFX`/`Compute` engine rows stable at `0.0%` on idle ticks when `nvmlDeviceGetProcessUtilization` returns `NVML_ERROR_NOT_FOUND` or no newer sample.
+- Prior release `0.3.10` (`c0cdfbf`) added opt-in, PID-reuse-safe process environment inspection (`inspect_process_env` / `ProcessEnvVar`, kept separate from `ProcessDetail` and `LiveSnapshot` so secrets never enter headless JSON or polling) and cross-platform per-process network socket telemetry (`ProcessDetail.sockets: Vec<ProcessSocket>`, `ProcessDetail.unix_sockets: Option<u32>`, `SocketProtocol`, `SocketState`).
 - **Public API surface (`0.x`):** 8 curated public modules (`battery`, `fetch`, `gpu`, `gpu_api`, `live`, `media`, `network`, `weather`) with root re-exports (`CollectOptions::new()` + builders, `SystemInfo: Default`, `NetworkInterface::new()` + `Default`, serde-enabled `WeatherUnit` with `c`/`f` aliases and `as_str()`, serde-enabled `BatteryState` with `Default` + `NotCharging`, and `GpuInfo`), `#[non_exhaustive]` on public structs/enums, 4 `#[doc(hidden)] pub` compatibility modules (`audio`, `camera`, `display`, `gamepad`), and internal OS probe modules scoped `pub(crate)` with target-OS + `test` `#[cfg]` guards.
 - **Cargo features (`default = ["packages", "live"]`):**
   - `packages`: gates optional bundled `rusqlite` RPM SQLite counting so pure-Rust live-telemetry consumers can build with `default-features = false, features = ["live"]`.
@@ -88,4 +89,5 @@ build.rs              ← macOS framework link directives
 - **UTF-8 URL encoding:** Iterate `s.bytes()`, never `c as u32`.
 - **Terminal sanitization:** Plain HTTP weather replies (`wttr.in`) are untrusted input -> reject replies with control bytes while preserving combining marks (`U+FE0F`).
 - **GPU APIs:** Vulkan < 1.2 silently ignores `pNext`; `vkEnumerateInstanceVersion` returns loader version, not device `apiVersion`; skip Mesa `llvmpipe` software device.
+- **NVML memory v1 vs v2:** On GSP-enabled NVIDIA GPUs, `nvmlDeviceGetMemoryInfo` (v1) folds firmware `reserved` VRAM into `used`, inflating idle VRAM usage; prefer `nvmlDeviceGetMemoryInfo_v2` (`version = sizeof(nvmlMemory_v2_t) | (2 << 24)`) with v1 fallback so `used` matches `nvidia-smi`.
 - **Open items:** Confirm `intel_vpu` `npu_memory_utilization` sysfs units on real Intel NPU hardware; macOS Bluetooth power state on macOS 26+ (omitted rather than reporting false `Off`); Intel Mac internal NVMe label verification.

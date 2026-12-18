@@ -944,7 +944,21 @@ fn merge_nvml_gpu_processes(
                 engs.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
                 (Some(sm.max(enc).max(dec) as f32), engs)
             }
-            None if util_supported => (Some(0.0), Vec::new()),
+            None if util_supported => {
+                let (ekind, ename) = if entry.has_compute && !entry.has_gfx {
+                    (GpuEngineKind::Compute, "Compute")
+                } else {
+                    (GpuEngineKind::Graphics, "GFX")
+                };
+                (
+                    Some(0.0),
+                    vec![GpuEngineSnapshot {
+                        name: ename.to_string(),
+                        kind: ekind,
+                        util_pct: 0.0,
+                    }],
+                )
+            }
             None => (None, Vec::new()),
         };
         out.push(GpuProcessSnapshot {
@@ -1377,14 +1391,8 @@ impl ExtendedNvml {
                 (None, None)
             };
 
-        let mut mem = crate::gpu_usage::NvmlMemory::default();
-        // SAFETY: `dev` is a valid NVML device handle and `mem` matches `nvmlMemory_t` (`v1`).
         let (vram_used_bytes, vram_total_bytes) =
-            if unsafe { (self.session.get_mem)(dev, &mut mem) } == 0 {
-                (Some(mem.used), (mem.total > 0).then_some(mem.total))
-            } else {
-                (None, None)
-            };
+            crate::gpu_usage::nvml::query_memory(&self.session, dev);
 
         let temp_c = self.get_temp.and_then(|f| {
             let mut raw = 0u32;
@@ -2752,20 +2760,48 @@ drm-engine-gfx:\t500 ms
         assert_eq!(out[1].util_pct, Some(45.0));
         assert_eq!(out[1].mem_bytes, Some(256 * 1024 * 1024));
         assert_eq!(out[1].engines.len(), 2);
-        // PID 200 had no sample -> 0.0%, and WDDM sentinel mem_bytes -> None.
+        // PID 200 had no sample -> 0.0% with stable GFX engine row, and WDDM sentinel mem_bytes -> None.
         assert_eq!(out[2].pid, 200);
         assert_eq!(out[2].util_pct, Some(0.0));
         assert_eq!(out[2].mem_bytes, None);
+        assert_eq!(
+            out[2].engines,
+            vec![GpuEngineSnapshot {
+                name: "GFX".to_string(),
+                kind: GpuEngineKind::Graphics,
+                util_pct: 0.0,
+            }]
+        );
 
-        // When utilization API is unsupported (`samples = None`), leave `util_pct` as `None`.
+        // When utilization API is unsupported (`samples = None`), leave `util_pct` as `None` and `engines` empty.
         let mut ts2 = 0;
         let no_util = merge_nvml_gpu_processes(&[(200, 1024)], &[], None, &mut ts2);
         assert_eq!(no_util[0].util_pct, None);
         assert_eq!(no_util[0].mem_bytes, Some(1024));
+        assert!(no_util[0].engines.is_empty());
 
-        // When `NVML_ERROR_NOT_FOUND` yields `Some(&[])`, active PIDs report 0.0% idle.
-        let idle = merge_nvml_gpu_processes(&[(200, 1024)], &[], Some(&[]), &mut ts2);
-        assert_eq!(idle[0].util_pct, Some(0.0));
+        // When `NVML_ERROR_NOT_FOUND` yields `Some(&[])`, active PIDs report 0.0% idle with stable engines.
+        let idle = merge_nvml_gpu_processes(&[(200, 1024)], &[(300, 2048)], Some(&[]), &mut ts2);
+        let idle_gfx = idle.iter().find(|p| p.pid == 200).unwrap();
+        assert_eq!(idle_gfx.util_pct, Some(0.0));
+        assert_eq!(
+            idle_gfx.engines,
+            vec![GpuEngineSnapshot {
+                name: "GFX".to_string(),
+                kind: GpuEngineKind::Graphics,
+                util_pct: 0.0,
+            }]
+        );
+        let idle_comp = idle.iter().find(|p| p.pid == 300).unwrap();
+        assert_eq!(idle_comp.util_pct, Some(0.0));
+        assert_eq!(
+            idle_comp.engines,
+            vec![GpuEngineSnapshot {
+                name: "Compute".to_string(),
+                kind: GpuEngineKind::Compute,
+                util_pct: 0.0,
+            }]
+        );
     }
 
     #[test]
