@@ -79,6 +79,22 @@ pub(crate) struct NvmlMemory {
     pub used: u64,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NvmlMemoryV2 {
+    pub version: u32,
+    pub total: u64,
+    pub reserved: u64,
+    pub free: u64,
+    pub used: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[allow(dead_code)]
+pub(crate) const NVML_MEMORY_V2: u32 = (std::mem::size_of::<NvmlMemoryV2>() as u32) | (2 << 24);
+
 #[cfg(any(target_os = "windows", test))]
 #[allow(dead_code)]
 #[repr(C)]
@@ -308,6 +324,8 @@ pub(crate) mod nvml {
         unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
     pub(crate) type FnGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_int;
     pub(crate) type FnGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int;
+    pub(crate) type FnGetMemV2 =
+        unsafe extern "C" fn(*mut c_void, *mut super::NvmlMemoryV2) -> c_int;
     pub(crate) type FnGetName = unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int;
 
     pub(crate) struct NvmlSession {
@@ -316,7 +334,8 @@ pub(crate) mod nvml {
         pub(crate) _shutdown: NvmlShutdownGuard,
         pub(crate) lib: DlGuard,
         pub(crate) get_util: FnGetUtil,
-        pub(crate) get_mem: FnGetMem,
+        pub(crate) get_mem_v2: Option<FnGetMemV2>,
+        pub(crate) get_mem: Option<FnGetMem>,
         pub(crate) get_name: Option<FnGetName>,
     }
 
@@ -326,7 +345,11 @@ pub(crate) mod nvml {
         let p_init = dl::sym(lib.0, c"nvmlInit_v2")?;
         let p_shutdown = dl::sym(lib.0, c"nvmlShutdown")?;
         let p_util = dl::sym(lib.0, c"nvmlDeviceGetUtilizationRates")?;
-        let p_mem = dl::sym(lib.0, c"nvmlDeviceGetMemoryInfo")?;
+        let p_mem_v2 = dl::sym(lib.0, c"nvmlDeviceGetMemoryInfo_v2");
+        let p_mem = dl::sym(lib.0, c"nvmlDeviceGetMemoryInfo");
+        if p_mem_v2.is_none() && p_mem.is_none() {
+            return None;
+        }
 
         // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
         let init_fn: FnInit = unsafe { std::mem::transmute(p_init) };
@@ -334,8 +357,14 @@ pub(crate) mod nvml {
         let shutdown_fn: FnShutdown = unsafe { std::mem::transmute(p_shutdown) };
         // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
         let get_util: FnGetUtil = unsafe { std::mem::transmute(p_util) };
-        // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
-        let get_mem: FnGetMem = unsafe { std::mem::transmute(p_mem) };
+        let get_mem_v2 = p_mem_v2.map(|p| {
+            // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
+            unsafe { std::mem::transmute(p) }
+        });
+        let get_mem = p_mem.map(|p| {
+            // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
+            unsafe { std::mem::transmute(p) }
+        });
         let get_name = dl::sym(lib.0, c"nvmlDeviceGetName").map(|p| {
             // SAFETY: NVML C ABI signature resolved from the loaded NVML shared library.
             unsafe { std::mem::transmute(p) }
@@ -350,9 +379,37 @@ pub(crate) mod nvml {
             _shutdown: NvmlShutdownGuard(shutdown_fn),
             lib,
             get_util,
+            get_mem_v2,
             get_mem,
             get_name,
         })
+    }
+
+    /// Queries GPU memory via `nvmlDeviceGetMemoryInfo_v2` (excluding GSP-reserved memory from
+    /// `used`, matching `nvidia-smi`), falling back to unversioned `nvmlDeviceGetMemoryInfo`.
+    pub(crate) fn query_memory(
+        session: &NvmlSession,
+        dev: *mut c_void,
+    ) -> (Option<u64>, Option<u64>) {
+        if let Some(get_mem_v2) = session.get_mem_v2 {
+            let mut mem = super::NvmlMemoryV2 {
+                version: super::NVML_MEMORY_V2,
+                ..super::NvmlMemoryV2::default()
+            };
+            // SAFETY: `dev` is a valid NVML device handle and `mem` matches `nvmlMemory_v2_t`
+            // with `version` initialized to `NVML_MEMORY_V2`.
+            if unsafe { get_mem_v2(dev, &mut mem) } == 0 {
+                return (Some(mem.used), (mem.total > 0).then_some(mem.total));
+            }
+        }
+        if let Some(get_mem) = session.get_mem {
+            let mut mem = NvmlMemory::default();
+            // SAFETY: `dev` is a valid NVML device handle and `mem` matches `nvmlMemory_t` (`v1`).
+            if unsafe { get_mem(dev, &mut mem) } == 0 {
+                return (Some(mem.used), (mem.total > 0).then_some(mem.total));
+            }
+        }
+        (None, None)
     }
 
     #[cfg(target_os = "windows")]
@@ -374,14 +431,7 @@ pub(crate) mod nvml {
         } else {
             None
         };
-        let mut mem = NvmlMemory::default();
-        // SAFETY: `dev` is a valid NVML device handle and `mem` matches `nvmlMemory_t` (`v1`).
-        let (vram_used_bytes, vram_total_bytes) =
-            if unsafe { (session.get_mem)(dev, &mut mem) } == 0 {
-                (Some(mem.used), (mem.total > 0).then_some(mem.total))
-            } else {
-                (None, None)
-            };
+        let (vram_used_bytes, vram_total_bytes) = query_memory(session, dev);
         if util_pct.is_none() && vram_used_bytes.is_none() {
             return None;
         }
@@ -692,6 +742,14 @@ mod tests {
         assert_eq!(offset_of!(NvmlMemory, total), 0);
         assert_eq!(offset_of!(NvmlMemory, free), 8);
         assert_eq!(offset_of!(NvmlMemory, used), 16);
+
+        assert_eq!(size_of::<NvmlMemoryV2>(), 40);
+        assert_eq!(offset_of!(NvmlMemoryV2, version), 0);
+        assert_eq!(offset_of!(NvmlMemoryV2, total), 8);
+        assert_eq!(offset_of!(NvmlMemoryV2, reserved), 16);
+        assert_eq!(offset_of!(NvmlMemoryV2, free), 24);
+        assert_eq!(offset_of!(NvmlMemoryV2, used), 32);
+        assert_eq!(NVML_MEMORY_V2, 0x0200_0028);
 
         assert_eq!(size_of::<NvmlPciInfo>(), 68);
         assert_eq!(offset_of!(NvmlPciInfo, domain), 16);
