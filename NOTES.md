@@ -37,9 +37,10 @@ build.rs              ← macOS framework link directives
 
 ---
 
-## Current State (v0.3.11)
+## Current State (v0.3.12)
 
-- Next release `0.3.11` (bumped from `v0.3.10`, `c0cdfbf`) switches NVML memory queries to `nvmlDeviceGetMemoryInfo_v2` (with unversioned v1 fallback so GSP firmware `reserved` VRAM is excluded from `used`, matching `nvidia-smi`) and keeps per-process NVML `GFX`/`Compute` engine rows stable at `0.0%` on idle ticks when `nvmlDeviceGetProcessUtilization` returns `NVML_ERROR_NOT_FOUND` or no newer sample.
+- Next release `0.3.12` bumps `anthropics/claude-code-action` to `1.0.298` (`bbf0250c`) and updates `Cargo.lock` dependencies (`cc 1.15.0`).
+- Prior release `0.3.11` (`1f45b40`, released & published to crates.io) switched NVML memory queries to `nvmlDeviceGetMemoryInfo_v2` (with unversioned v1 fallback so GSP firmware `reserved` VRAM is excluded from `used`, matching `nvidia-smi`) and keeps per-process NVML `GFX`/`Compute` engine rows stable at `0.0%` on idle ticks when `nvmlDeviceGetProcessUtilization` returns `NVML_ERROR_NOT_FOUND` or no newer sample.
 - Prior release `0.3.10` (`c0cdfbf`) added opt-in, PID-reuse-safe process environment inspection (`inspect_process_env` / `ProcessEnvVar`, kept separate from `ProcessDetail` and `LiveSnapshot` so secrets never enter headless JSON or polling) and cross-platform per-process network socket telemetry (`ProcessDetail.sockets: Vec<ProcessSocket>`, `ProcessDetail.unix_sockets: Option<u32>`, `SocketProtocol`, `SocketState`).
 - **Public API surface (`0.x`):** 8 curated public modules (`battery`, `fetch`, `gpu`, `gpu_api`, `live`, `media`, `network`, `weather`) with root re-exports (`CollectOptions::new()` + builders, `SystemInfo: Default`, `NetworkInterface::new()` + `Default`, serde-enabled `WeatherUnit` with `c`/`f` aliases and `as_str()`, serde-enabled `BatteryState` with `Default` + `NotCharging`, and `GpuInfo`), `#[non_exhaustive]` on public structs/enums, 4 `#[doc(hidden)] pub` compatibility modules (`audio`, `camera`, `display`, `gamepad`), and internal OS probe modules scoped `pub(crate)` with target-OS + `test` `#[cfg]` guards.
 - **Cargo features (`default = ["packages", "live"]`):**
