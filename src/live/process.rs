@@ -1829,6 +1829,7 @@ pub(crate) fn sort_and_dedup_sockets(sockets: &mut Vec<ProcessSocket>) {
 /// Aggregates named Unix domain sockets by `(state, path, peer_path)` and sorts deterministically.
 ///
 /// Unnamed sockets (`path.is_none() && peer_path.is_none()`) and zero-count entries are dropped.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn aggregate_unix_sockets(entries: Vec<ProcessUnixSocket>) -> Vec<ProcessUnixSocket> {
     let mut grouped: std::collections::HashMap<(SocketState, Option<String>, Option<String>), u32> =
         std::collections::HashMap::new();
@@ -2058,6 +2059,7 @@ pub(crate) fn parse_linux_unix_diag_chunk(
     const NLMSG_NOOP: u16 = 1;
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
+    const NLM_F_DUMP_INTR: u16 = 0x0010;
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const UNIX_DIAG_MSG_LEN: usize = 16;
     const UNIX_DIAG_NAME: u16 = 0;
@@ -2068,13 +2070,32 @@ pub(crate) fn parse_linux_unix_diag_chunk(
         let nlmsg_len =
             u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+        let nlmsg_flags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
         if nlmsg_len < NLMSG_HDRLEN || buf.len() - off < nlmsg_len {
+            return NetlinkChunkStatus::Error;
+        }
+        if (nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
             return NetlinkChunkStatus::Error;
         }
         let msg_end = off + nlmsg_len;
         match nlmsg_type {
             NLMSG_NOOP => {}
-            NLMSG_DONE => return NetlinkChunkStatus::Done,
+            NLMSG_DONE => {
+                if nlmsg_len >= NLMSG_HDRLEN + 4 {
+                    let status = i32::from_ne_bytes([
+                        buf[off + 16],
+                        buf[off + 17],
+                        buf[off + 18],
+                        buf[off + 19],
+                    ]);
+                    if status != 0 {
+                        return NetlinkChunkStatus::Error;
+                    }
+                } else if nlmsg_len > NLMSG_HDRLEN {
+                    return NetlinkChunkStatus::Error;
+                }
+                return NetlinkChunkStatus::Done;
+            }
             NLMSG_ERROR => {
                 if nlmsg_len < NLMSG_HDRLEN + 4 {
                     return NetlinkChunkStatus::Error;
@@ -4503,11 +4524,37 @@ Num       RefCount Protocol Flags    Type St Inode Path
             ]
         );
 
-        // Negative NLMSG_ERROR and truncated headers report Error.
+        // Negative NLMSG_ERROR, failing/truncated NLMSG_DONE, NLM_F_DUMP_INTR, and truncated
+        // headers report Error so callers fall back to /proc/<pid>/net/unix.
         let mut err_chunk = Vec::new();
         push_nlmsg(&mut err_chunk, 2, &(-libc_like_eperm()).to_ne_bytes());
         assert_eq!(
             parse_linux_unix_diag_chunk(&err_chunk, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        let mut done_ok_chunk = Vec::new();
+        push_nlmsg(&mut done_ok_chunk, 3, &0i32.to_ne_bytes());
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&done_ok_chunk, &mut Vec::new()),
+            NetlinkChunkStatus::Done
+        );
+        let mut done_err_chunk = Vec::new();
+        push_nlmsg(&mut done_err_chunk, 3, &(-libc_like_eperm()).to_ne_bytes());
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&done_err_chunk, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        let mut done_trunc_chunk = Vec::new();
+        push_nlmsg(&mut done_trunc_chunk, 3, &[0u8; 2]);
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&done_trunc_chunk, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        let mut dump_intr_chunk = Vec::new();
+        push_nlmsg(&mut dump_intr_chunk, 3, &[]);
+        dump_intr_chunk[6..8].copy_from_slice(&0x0010u16.to_ne_bytes());
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&dump_intr_chunk, &mut Vec::new()),
             NetlinkChunkStatus::Error
         );
         let trunc = [40u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
