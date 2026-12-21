@@ -378,6 +378,98 @@ impl LiveCollector {
     }
 }
 
+/// Reads an open pseudo-file into `buf` using fixed `chunk_size` reads (minimum 512 bytes),
+/// avoiding `std::fs::read_to_string`'s `statx` and 32-byte doubling ramp on `st_size == 0` files.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_open_to_vec<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    chunk_size: usize,
+) -> std::io::Result<usize> {
+    let chunk = chunk_size.max(512);
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        if buf.len() < total + chunk {
+            buf.resize(total + chunk, 0);
+        }
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => {
+                buf.truncate(total);
+                return Ok(total);
+            }
+            Ok(n) => {
+                total += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.truncate(total);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Opens a Linux pseudo-file and reads its bytes into reusable `buf` with `chunk_size` reads.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_pseudo_file_bytes(
+    path: impl AsRef<std::path::Path>,
+    buf: &mut Vec<u8>,
+    chunk_size: usize,
+) -> std::io::Result<usize> {
+    let mut file = std::fs::File::open(path)?;
+    read_open_to_vec(&mut file, buf, chunk_size)
+}
+
+/// Reads a single-record procfs file (`/proc/<pid>/stat`, `/proc/<pid>/io`, `/proc/uptime`,
+/// `/proc/pressure/*`) in one `read(2)` when its length is strictly below `initial_cap`
+/// (minimum 512 bytes), falling back to looping on the same open descriptor if full.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_single_record_from_open<R: std::io::Read>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    initial_cap: usize,
+) -> std::io::Result<usize> {
+    let cap = initial_cap.max(512);
+    if buf.len() < cap {
+        buf.resize(cap, 0);
+    }
+    let first = loop {
+        match reader.read(&mut buf[..cap]) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.clear();
+                return Err(e);
+            }
+        }
+    };
+    if first < cap {
+        buf.truncate(first);
+        return Ok(first);
+    }
+    let mut total = first;
+    loop {
+        if buf.len() < total + cap {
+            buf.resize(total + cap, 0);
+        }
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => {
+                buf.truncate(total);
+                return Ok(total);
+            }
+            Ok(n) => {
+                total += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                buf.truncate(total);
+                return Err(e);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +656,96 @@ mod tests {
     fn live_collector_is_send_on_macos() {
         fn assert_send<T: Send>() {}
         assert_send::<LiveCollector>();
+    }
+
+    struct MockReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+        eintr_once: bool,
+        reads: usize,
+    }
+
+    impl std::io::Read for MockReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.eintr_once {
+                self.eintr_once = false;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = remaining.min(out.len()).min(self.max_chunk);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_open_to_vec_reads_multi_chunk_handles_eintr_and_reuses_buf() {
+        let mut buf = b"stale-previous-contents".to_vec();
+        let payload = vec![b'x'; 1200];
+        let mut reader = MockReader {
+            data: payload.clone(),
+            pos: 0,
+            max_chunk: 512,
+            eintr_once: true,
+            reads: 0,
+        };
+        let n = read_open_to_vec(&mut reader, &mut buf, 16).unwrap();
+        assert_eq!(n, 1200);
+        assert_eq!(buf, payload);
+
+        let mut short_reader = MockReader {
+            data: b"ok".to_vec(),
+            pos: 0,
+            max_chunk: 512,
+            eintr_once: false,
+            reads: 0,
+        };
+        let n2 = read_open_to_vec(&mut short_reader, &mut buf, 512).unwrap();
+        assert_eq!(n2, 2);
+        assert_eq!(buf, b"ok");
+    }
+
+    #[test]
+    fn read_single_record_from_open_single_shot_and_overflow() {
+        let mut buf = Vec::new();
+        let mut short_reader = MockReader {
+            data: b"123 (test) S 1\n".to_vec(),
+            pos: 0,
+            max_chunk: 1024,
+            eintr_once: false,
+            reads: 0,
+        };
+        let n = read_single_record_from_open(&mut short_reader, &mut buf, 512).unwrap();
+        assert_eq!(n, 15);
+        assert_eq!(short_reader.reads, 1);
+        assert_eq!(&buf[..n], b"123 (test) S 1\n");
+
+        let mut eintr_reader = MockReader {
+            data: b"hello".to_vec(),
+            pos: 0,
+            max_chunk: 1024,
+            eintr_once: true,
+            reads: 0,
+        };
+        let n_eintr = read_single_record_from_open(&mut eintr_reader, &mut buf, 512).unwrap();
+        assert_eq!(n_eintr, 5);
+        assert_eq!(eintr_reader.reads, 2);
+        assert_eq!(&buf[..n_eintr], b"hello");
+
+        let payload = vec![b'a'; 1200];
+        let mut overflow_reader = MockReader {
+            data: payload.clone(),
+            pos: 0,
+            max_chunk: 1024,
+            eintr_once: false,
+            reads: 0,
+        };
+        let n_over = read_single_record_from_open(&mut overflow_reader, &mut buf, 512).unwrap();
+        assert_eq!(n_over, 1200);
+        assert_eq!(buf, payload);
+        assert!(overflow_reader.reads >= 3);
     }
 }

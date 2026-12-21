@@ -564,15 +564,44 @@ fn detect_macos_core_kinds(logical: usize) -> (Option<usize>, Option<usize>, Vec
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_core_freqs(core_ids: &[usize]) -> Vec<Option<u64>> {
+fn read_sysfs_u64_small(path: &str, buf: &mut [u8; 64]) -> Option<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = loop {
+        match file.read(buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    };
+    std::str::from_utf8(&buf[..n])
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_core_freqs(core_ids: &[usize], scratch_buf: &mut Vec<u8>) -> Vec<Option<u64>> {
+    use std::fmt::Write;
     let mut freqs = Vec::with_capacity(core_ids.len());
+    let mut path_buf = String::with_capacity(64);
+    let mut num_buf = [0u8; 64];
     let mut missing_any = false;
     for &id in core_ids {
-        let base = format!("/sys/devices/system/cpu/cpu{id}/cpufreq");
-        let khz = std::fs::read_to_string(format!("{base}/scaling_cur_freq"))
-            .or_else(|_| std::fs::read_to_string(format!("{base}/cpuinfo_cur_freq")))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        path_buf.clear();
+        let _ = write!(
+            path_buf,
+            "/sys/devices/system/cpu/cpu{id}/cpufreq/scaling_cur_freq"
+        );
+        let khz = read_sysfs_u64_small(path_buf.as_str(), &mut num_buf).or_else(|| {
+            path_buf.clear();
+            let _ = write!(
+                path_buf,
+                "/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_cur_freq"
+            );
+            read_sysfs_u64_small(path_buf.as_str(), &mut num_buf)
+        });
         if let Some(khz) = khz {
             freqs.push(Some(khz / 1000));
         } else {
@@ -581,14 +610,15 @@ fn read_linux_core_freqs(core_ids: &[usize]) -> Vec<Option<u64>> {
         }
     }
 
-    if missing_any {
-        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-            let fallback = parse_proc_cpuinfo_mhz(&cpuinfo);
-            for (slot, &id) in freqs.iter_mut().zip(core_ids.iter()) {
-                if slot.is_none() {
-                    if let Ok(pos) = fallback.binary_search_by_key(&id, |(cid, _)| *cid) {
-                        *slot = Some(fallback[pos].1);
-                    }
+    if missing_any
+        && crate::live::read_pseudo_file_bytes("/proc/cpuinfo", scratch_buf, 8192).is_ok()
+    {
+        let cpuinfo = String::from_utf8_lossy(scratch_buf);
+        let fallback = parse_proc_cpuinfo_mhz(&cpuinfo);
+        for (slot, &id) in freqs.iter_mut().zip(core_ids.iter()) {
+            if slot.is_none() {
+                if let Ok(pos) = fallback.binary_search_by_key(&id, |(cid, _)| *cid) {
+                    *slot = Some(fallback[pos].1);
                 }
             }
         }
@@ -677,7 +707,7 @@ pub(crate) struct CpuCollector {
     #[cfg(target_os = "linux")]
     prev_stat: Option<(ProcStat, std::time::Instant)>,
     #[cfg(target_os = "linux")]
-    stat_buf: String,
+    stat_buf: Vec<u8>,
     #[cfg(target_os = "macos")]
     prev_mach: Option<Vec<[u32; 4]>>,
     #[cfg(target_os = "macos")]
@@ -703,7 +733,7 @@ impl CpuCollector {
             #[cfg(target_os = "linux")]
             prev_stat: None,
             #[cfg(target_os = "linux")]
-            stat_buf: String::with_capacity(4096),
+            stat_buf: Vec::with_capacity(8192),
             #[cfg(target_os = "macos")]
             prev_mach: None,
             #[cfg(target_os = "macos")]
@@ -738,19 +768,16 @@ impl CpuCollector {
 
     #[cfg(target_os = "linux")]
     fn sample_linux(&mut self) -> CpuSnapshot {
-        use std::io::Read;
-
         let now = std::time::Instant::now();
-        self.stat_buf.clear();
-        if let Ok(mut file) = std::fs::File::open("/proc/stat") {
-            let _ = file.read_to_string(&mut self.stat_buf);
+        if crate::live::read_pseudo_file_bytes("/proc/stat", &mut self.stat_buf, 8192).is_err() {
+            return CpuSnapshot::default();
         }
-        let Some(curr) = parse_proc_stat(&self.stat_buf) else {
+        let Some(curr) = parse_proc_stat(&String::from_utf8_lossy(&self.stat_buf)) else {
             return CpuSnapshot::default();
         };
 
         let core_ids: Vec<usize> = curr.cores.iter().map(|(id, _)| *id).collect();
-        let freqs = read_linux_core_freqs(&core_ids);
+        let freqs = read_linux_core_freqs(&core_ids, &mut self.stat_buf);
         let avg_freq_mhz = average_u64(freqs.iter().copied().flatten());
 
         let (total, cores, context_switches_per_sec, interrupts_per_sec) =

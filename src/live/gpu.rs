@@ -1035,61 +1035,189 @@ fn build_macos_gpu_engines(
 #[cfg(target_os = "linux")]
 type DrmFdinfoMap = HashMap<String, HashMap<DrmClientKey, DrmClientEngines>>;
 
-#[cfg(target_os = "linux")]
-fn scan_linux_drm_fdinfo() -> DrmFdinfoMap {
-    use std::fs;
-    let mut by_device: DrmFdinfoMap = HashMap::new();
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return by_device;
+#[cfg(any(target_os = "linux", test))]
+const DRM_FULL_SCAN_INTERVAL_PROCS: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(any(target_os = "linux", test))]
+const DRM_FULL_SCAN_INTERVAL_BG: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_full_scan_drm_fdinfo(
+    last_full_scan: Option<std::time::Instant>,
+    last_scan_included_procs: bool,
+    include_processes: bool,
+    now: std::time::Instant,
+) -> bool {
+    let Some(prev) = last_full_scan else {
+        return true;
     };
-    for proc_entry in proc_entries.flatten() {
-        let pid_name = proc_entry.file_name();
-        let Some(pid_str) = pid_name.to_str() else {
-            continue;
-        };
-        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 {
-            continue;
-        }
-        let Ok(fds) = fs::read_dir(proc_entry.path().join("fd")) else {
-            continue;
-        };
-        for fd_entry in fds.flatten() {
-            let Ok(target) = fs::read_link(fd_entry.path()) else {
-                continue;
-            };
-            if !target.to_string_lossy().starts_with("/dev/dri/") {
-                continue;
-            }
-            let fdinfo_path = proc_entry.path().join("fdinfo").join(fd_entry.file_name());
-            let Ok(content) = fs::read_to_string(fdinfo_path) else {
-                continue;
-            };
-            let Some(parsed) = parse_drm_fdinfo_gpu_engines(&content) else {
-                continue;
-            };
-            let Some(dev_key) = parsed.pdev else {
-                continue;
-            };
-            let cid = parsed.client_id.unwrap_or_else(|| format!("pid:{pid}"));
-            let client_key = (pid, cid);
-            by_device
-                .entry(dev_key)
-                .or_default()
-                .entry(client_key)
-                .and_modify(|existing| existing.merge_max_from(&parsed.data))
-                .or_insert(parsed.data);
+    if include_processes && !last_scan_included_procs {
+        return true;
+    }
+    let interval = if include_processes {
+        DRM_FULL_SCAN_INTERVAL_PROCS
+    } else {
+        DRM_FULL_SCAN_INTERVAL_BG
+    };
+    now.saturating_duration_since(prev) >= interval
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_drm_dri_target(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"/dev/dri/")
+}
+
+#[cfg(target_os = "linux")]
+fn is_drm_fd_link(pid: u32, fd: u32, cpath_buf: &mut Vec<u8>) -> bool {
+    use std::io::Write;
+    cpath_buf.clear();
+    let _ = write!(cpath_buf, "/proc/{pid}/fd/{fd}\0");
+    let mut link_buf = [0u8; 32];
+    // SAFETY: `cpath_buf` is NUL-terminated ASCII with no interior NULs and `link_buf` is a
+    // writable 32-byte buffer.
+    let n = unsafe {
+        libc::readlink(
+            cpath_buf.as_ptr().cast(),
+            link_buf.as_mut_ptr().cast(),
+            link_buf.len(),
+        )
+    };
+    n >= 9 && is_drm_dri_target(&link_buf[..n as usize])
+}
+
+#[cfg(target_os = "linux")]
+struct DrmFdinfoScanner {
+    cached_fds: Vec<(u32, u32)>,
+    last_full_scan: Option<std::time::Instant>,
+    last_scan_included_procs: bool,
+    path_buf: String,
+    cpath_buf: Vec<u8>,
+    scratch_buf: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl DrmFdinfoScanner {
+    fn new() -> Self {
+        Self {
+            cached_fds: Vec::new(),
+            last_full_scan: None,
+            last_scan_included_procs: false,
+            path_buf: String::with_capacity(64),
+            cpath_buf: Vec::with_capacity(64),
+            scratch_buf: Vec::with_capacity(4096),
         }
     }
-    by_device
-        .into_iter()
-        .map(|(dev, raw)| (dev, dedupe_drm_clients(&raw)))
-        .collect()
+
+    fn scan(&mut self, include_processes: bool, now: std::time::Instant) -> DrmFdinfoMap {
+        use std::fmt::Write;
+        let mut by_device: DrmFdinfoMap = HashMap::new();
+        if should_full_scan_drm_fdinfo(
+            self.last_full_scan,
+            self.last_scan_included_procs,
+            include_processes,
+            now,
+        ) {
+            let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+                return by_device;
+            };
+            let mut new_cached_fds = Vec::new();
+            for proc_entry in proc_entries.flatten() {
+                let pid_name = proc_entry.file_name();
+                let Some(pid_str) = pid_name.to_str() else {
+                    continue;
+                };
+                if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                self.path_buf.clear();
+                let _ = write!(self.path_buf, "/proc/{pid}/fd");
+                let Ok(fds) = std::fs::read_dir(self.path_buf.as_str()) else {
+                    continue;
+                };
+                for fd_entry in fds.flatten() {
+                    let fd_name = fd_entry.file_name();
+                    let Some(fd_str) = fd_name.to_str() else {
+                        continue;
+                    };
+                    let Ok(fd) = fd_str.parse::<u32>() else {
+                        continue;
+                    };
+                    if !is_drm_fd_link(pid, fd, &mut self.cpath_buf) {
+                        continue;
+                    }
+                    self.path_buf.clear();
+                    let _ = write!(self.path_buf, "/proc/{pid}/fdinfo/{fd}");
+                    if crate::live::read_pseudo_file_bytes(
+                        self.path_buf.as_str(),
+                        &mut self.scratch_buf,
+                        4096,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    let content = String::from_utf8_lossy(&self.scratch_buf);
+                    let Some(parsed) = parse_drm_fdinfo_gpu_engines(&content) else {
+                        continue;
+                    };
+                    let Some(dev_key) = parsed.pdev else {
+                        continue;
+                    };
+                    new_cached_fds.push((pid, fd));
+                    let cid = parsed.client_id.unwrap_or_else(|| format!("pid:{pid}"));
+                    by_device
+                        .entry(dev_key)
+                        .or_default()
+                        .entry((pid, cid))
+                        .and_modify(|existing| existing.merge_max_from(&parsed.data))
+                        .or_insert(parsed.data);
+                }
+            }
+            self.cached_fds = new_cached_fds;
+            self.last_full_scan = Some(now);
+            self.last_scan_included_procs = include_processes;
+        } else {
+            let Self {
+                cached_fds,
+                path_buf,
+                scratch_buf,
+                ..
+            } = self;
+            cached_fds.retain(|&(pid, fd)| {
+                path_buf.clear();
+                let _ = write!(path_buf, "/proc/{pid}/fdinfo/{fd}");
+                if crate::live::read_pseudo_file_bytes(path_buf.as_str(), scratch_buf, 4096)
+                    .is_err()
+                {
+                    return false;
+                }
+                let content = String::from_utf8_lossy(scratch_buf);
+                let Some(parsed) = parse_drm_fdinfo_gpu_engines(&content) else {
+                    return false;
+                };
+                let Some(dev_key) = parsed.pdev else {
+                    return false;
+                };
+                let cid = parsed.client_id.unwrap_or_else(|| format!("pid:{pid}"));
+                by_device
+                    .entry(dev_key)
+                    .or_default()
+                    .entry((pid, cid))
+                    .and_modify(|existing| existing.merge_max_from(&parsed.data))
+                    .or_insert(parsed.data);
+                true
+            });
+        }
+        by_device
+            .into_iter()
+            .map(|(dev, raw)| (dev, dedupe_drm_clients(&raw)))
+            .collect()
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1495,6 +1623,8 @@ pub(crate) struct GpuCollector {
     device_cache: HashMap<std::path::PathBuf, (Option<String>, String)>,
     #[cfg(target_os = "linux")]
     prev_fdinfo: HashMap<String, (std::time::Instant, HashMap<DrmClientKey, DrmClientEngines>)>,
+    #[cfg(target_os = "linux")]
+    drm_scanner: DrmFdinfoScanner,
     #[cfg(target_os = "windows")]
     d3dkmt: Option<crate::win_d3dkmt::D3dkmtGpuSampler>,
     #[cfg(target_os = "windows")]
@@ -1518,6 +1648,8 @@ impl GpuCollector {
             device_cache: HashMap::new(),
             #[cfg(target_os = "linux")]
             prev_fdinfo: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            drm_scanner: DrmFdinfoScanner::new(),
             #[cfg(target_os = "windows")]
             d3dkmt: None,
             #[cfg(target_os = "windows")]
@@ -1650,15 +1782,15 @@ impl GpuCollector {
 
         if !active_non_nvidia.is_empty() {
             let now = std::time::Instant::now();
-            let curr_fdinfo = scan_linux_drm_fdinfo();
+            let mut curr_fdinfo = self.drm_scanner.scan(include_processes, now);
             for (card_name, name, vendor, card_path, dev_path, slot) in active_non_nvidia {
                 let (fdinfo_engines, fdinfo_mem_bytes, fdinfo_processes) =
-                    if let Some(curr_clients) = curr_fdinfo.get(&slot) {
+                    if let Some(curr_clients) = curr_fdinfo.remove(&slot) {
                         let prev_entry = self.prev_fdinfo.get(&slot);
                         let (engines, elapsed) = if let Some((prev_at, prev_clients)) = prev_entry {
                             let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
                             (
-                                compute_drm_engine_deltas(prev_clients, curr_clients, elapsed),
+                                compute_drm_engine_deltas(prev_clients, &curr_clients, elapsed),
                                 elapsed,
                             )
                         } else {
@@ -1667,15 +1799,14 @@ impl GpuCollector {
                         let processes = if include_processes {
                             compute_drm_process_snapshots(
                                 prev_entry.map(|(_, c)| c),
-                                curr_clients,
+                                &curr_clients,
                                 elapsed,
                             )
                         } else {
                             Vec::new()
                         };
-                        let mem = compute_drm_memory_used_bytes(curr_clients);
-                        self.prev_fdinfo
-                            .insert(slot.clone(), (now, curr_clients.clone()));
+                        let mem = compute_drm_memory_used_bytes(&curr_clients);
+                        self.prev_fdinfo.insert(slot, (now, curr_clients));
                         (engines, mem, processes)
                     } else {
                         (Vec::new(), None, Vec::new())
@@ -2883,5 +3014,72 @@ drm-engine-gfx:\t500 ms
         }];
         let (p3, _) = compute_macos_gpu_process_deltas(&cache2, &tick3_samples, t2);
         assert_eq!(p3[0].util_pct, None);
+    }
+
+    #[test]
+    fn drm_fdinfo_full_scan_cadence_and_transitions() {
+        let t0 = std::time::Instant::now();
+        // Tick 1 always scans.
+        assert!(should_full_scan_drm_fdinfo(None, false, false, t0));
+        assert!(should_full_scan_drm_fdinfo(None, false, true, t0));
+
+        // Background cadence: 5s.
+        assert!(!should_full_scan_drm_fdinfo(
+            Some(t0),
+            false,
+            false,
+            t0 + std::time::Duration::from_secs(4)
+        ));
+        assert!(should_full_scan_drm_fdinfo(
+            Some(t0),
+            false,
+            false,
+            t0 + std::time::Duration::from_secs(5)
+        ));
+
+        // Process cadence: 3s.
+        assert!(!should_full_scan_drm_fdinfo(
+            Some(t0),
+            true,
+            true,
+            t0 + std::time::Duration::from_secs(2)
+        ));
+        assert!(should_full_scan_drm_fdinfo(
+            Some(t0),
+            true,
+            true,
+            t0 + std::time::Duration::from_secs(3)
+        ));
+
+        // Background -> process view triggers immediate discovery scan.
+        assert!(should_full_scan_drm_fdinfo(
+            Some(t0),
+            false,
+            true,
+            t0 + std::time::Duration::from_millis(500)
+        ));
+
+        // Process -> background -> process within 3s stays on the cached fast path.
+        assert!(!should_full_scan_drm_fdinfo(
+            Some(t0),
+            true,
+            false,
+            t0 + std::time::Duration::from_secs(1)
+        ));
+        assert!(!should_full_scan_drm_fdinfo(
+            Some(t0),
+            true,
+            true,
+            t0 + std::time::Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn is_drm_dri_target_matches_dri_prefix_only() {
+        assert!(is_drm_dri_target(b"/dev/dri/renderD128"));
+        assert!(is_drm_dri_target(b"/dev/dri/card1"));
+        assert!(!is_drm_dri_target(b"/dev/dri"));
+        assert!(!is_drm_dri_target(b"/dev/null"));
+        assert!(!is_drm_dri_target(b"pipe:[12345]"));
     }
 }

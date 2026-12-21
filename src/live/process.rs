@@ -2571,6 +2571,23 @@ fn compute_macos_proc_disk_rates(
     }
 }
 
+/// Returns whether Linux `/proc/<pid>/io` is expected to be readable without triggering `EACCES`.
+///
+/// Non-dumpable processes owned by the current user still expose `/proc/<pid>` with the user's
+/// UID while `/proc/<pid>/stat` is owned by root (`task_dump_owner`), so callers should pass
+/// `dir_uid` from `/proc/<pid>` and a lazy `stat_uid` from `fstat` on the open `stat` file.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_read_linux_proc_io(
+    my_euid: u32,
+    dir_uid: Option<u32>,
+    stat_uid: impl FnOnce() -> Option<u32>,
+) -> bool {
+    if my_euid == 0 {
+        return true;
+    }
+    dir_uid == Some(my_euid) && stat_uid() == Some(my_euid)
+}
+
 /// Stateful cross-platform collector for live per-process telemetry.
 pub(crate) struct ProcessCollector {
     prev_at: Option<Instant>,
@@ -2586,6 +2603,14 @@ pub(crate) struct ProcessCollector {
     page_size: u64,
     #[cfg(target_os = "linux")]
     mem_total_bytes: u64,
+    #[cfg(target_os = "linux")]
+    path_buf: String,
+    #[cfg(target_os = "linux")]
+    stat_buf: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    io_buf: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    cmdline_buf: Vec<u8>,
     #[cfg(target_os = "macos")]
     prev_samples: std::collections::HashMap<(u32, u64), ProcBaseline>,
     #[cfg(target_os = "macos")]
@@ -2622,6 +2647,10 @@ impl ProcessCollector {
                 clk_tck,
                 page_size,
                 mem_total_bytes,
+                path_buf: String::with_capacity(64),
+                stat_buf: Vec::with_capacity(1024),
+                io_buf: Vec::with_capacity(1024),
+                cmdline_buf: Vec::with_capacity(4096),
             }
         }
         #[cfg(target_os = "macos")]
@@ -2667,7 +2696,7 @@ impl ProcessCollector {
 
     #[cfg(target_os = "linux")]
     fn sample_linux(&mut self) -> Vec<ProcessSnapshot> {
-        use std::io::Read;
+        use std::fmt::Write;
         use std::os::unix::fs::MetadataExt;
 
         let now = Instant::now();
@@ -2675,9 +2704,17 @@ impl ProcessCollector {
             .prev_at
             .map(|p| now.saturating_duration_since(p).as_secs_f64())
             .unwrap_or(0.0);
-        let boot_uptime = std::fs::read_to_string("/proc/uptime")
+        let boot_uptime = std::fs::File::open("/proc/uptime")
             .ok()
-            .and_then(|s| s.split_ascii_whitespace().next()?.parse::<f64>().ok())
+            .and_then(|mut f| {
+                let n = crate::live::read_single_record_from_open(&mut f, &mut self.io_buf, 512)
+                    .ok()?;
+                String::from_utf8_lossy(&self.io_buf[..n])
+                    .split_ascii_whitespace()
+                    .next()?
+                    .parse::<f64>()
+                    .ok()
+            })
             .unwrap_or(0.0) as u64;
 
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -2685,10 +2722,12 @@ impl ProcessCollector {
             return Vec::new();
         };
 
-        let mut out = Vec::new();
-        let mut next_samples = std::collections::HashMap::new();
-        let mut live_keys = std::collections::HashSet::new();
-        let mut stat_buf = [0u8; 1024];
+        // SAFETY: `geteuid(2)` is always safe and infallible.
+        let my_euid = unsafe { libc::geteuid() };
+        let cap = self.prev_samples.len();
+        let mut out = Vec::with_capacity(cap);
+        let mut next_samples = std::collections::HashMap::with_capacity(cap);
+        let mut live_keys = std::collections::HashSet::with_capacity(cap);
 
         for entry in entries.flatten() {
             let fname = entry.file_name();
@@ -2698,29 +2737,30 @@ impl ProcessCollector {
             let Ok(pid) = name_s.parse::<u32>() else {
                 continue;
             };
-            let proc_dir = entry.path();
-            let stat_text = match std::fs::File::open(proc_dir.join("stat")) {
-                Ok(mut f) => match f.read(&mut stat_buf) {
-                    Ok(n) if n > 0 && n < stat_buf.len() => {
-                        String::from_utf8_lossy(&stat_buf[..n]).into_owned()
-                    }
-                    Ok(n) if n == stat_buf.len() => {
-                        match std::fs::read_to_string(proc_dir.join("stat")) {
-                            Ok(s) => s,
-                            Err(_) => continue,
-                        }
-                    }
-                    _ => continue,
-                },
-                Err(_) => continue,
+            self.path_buf.clear();
+            let _ = write!(self.path_buf, "/proc/{pid}/stat");
+            let Ok(mut stat_file) = std::fs::File::open(self.path_buf.as_str()) else {
+                continue;
             };
-            let Some(parsed) = parse_linux_proc_stat(&stat_text) else {
+            let Ok(stat_len) =
+                crate::live::read_single_record_from_open(&mut stat_file, &mut self.stat_buf, 1024)
+            else {
+                continue;
+            };
+            if stat_len == 0 {
+                continue;
+            }
+            let Some(parsed) =
+                parse_linux_proc_stat(&String::from_utf8_lossy(&self.stat_buf[..stat_len]))
+            else {
                 continue;
             };
 
             let key = (pid, parsed.starttime_ticks);
             live_keys.insert(key);
-            let uid = std::fs::metadata(&proc_dir).ok().map(|m| m.uid());
+            // Keep `/proc/<pid>` directory ownership for display UID; non-dumpable user processes
+            // expose root-owned `/proc/<pid>/stat` under Linux `task_dump_owner`.
+            let uid = entry.metadata().ok().map(|m| m.uid());
             let user = match uid {
                 Some(u) => self
                     .user_cache
@@ -2729,20 +2769,43 @@ impl ProcessCollector {
                     .clone(),
                 None => String::new(),
             };
-            let cmdline = self
-                .cmdline_cache
-                .entry(key)
-                .or_insert_with(|| {
-                    std::fs::read(proc_dir.join("cmdline"))
-                        .ok()
-                        .map(|raw| format_linux_cmdline(&raw))
-                        .unwrap_or_default()
-                })
-                .clone();
-
-            let io_now = std::fs::read_to_string(proc_dir.join("io"))
+            let cmdline = if let Some(cached) = self.cmdline_cache.get(&key) {
+                cached.clone()
+            } else {
+                self.path_buf.clear();
+                let _ = write!(self.path_buf, "/proc/{pid}/cmdline");
+                let fresh = crate::live::read_pseudo_file_bytes(
+                    self.path_buf.as_str(),
+                    &mut self.cmdline_buf,
+                    4096,
+                )
                 .ok()
-                .and_then(|s| parse_linux_proc_io(&s));
+                .map(|n| format_linux_cmdline(&self.cmdline_buf[..n]))
+                .unwrap_or_default();
+                self.cmdline_cache.insert(key, fresh.clone());
+                fresh
+            };
+
+            let can_read_io = should_read_linux_proc_io(my_euid, uid, || {
+                stat_file.metadata().ok().map(|m| m.uid())
+            });
+            let io_now = if can_read_io {
+                self.path_buf.clear();
+                let _ = write!(self.path_buf, "/proc/{pid}/io");
+                std::fs::File::open(self.path_buf.as_str())
+                    .ok()
+                    .and_then(|mut f| {
+                        let n = crate::live::read_single_record_from_open(
+                            &mut f,
+                            &mut self.io_buf,
+                            1024,
+                        )
+                        .ok()?;
+                        parse_linux_proc_io(&String::from_utf8_lossy(&self.io_buf[..n]))
+                    })
+            } else {
+                None
+            };
             let prev = self.prev_samples.get(&key).copied();
             let (cpu_pct, disk_read_bytes_per_sec, disk_write_bytes_per_sec) =
                 compute_proc_rates(prev, parsed.cpu_ticks, io_now, elapsed_secs, self.clk_tck);
@@ -3888,5 +3951,31 @@ Num       RefCount Protocol Flags    Type St Inode Path
             std::mem::offset_of!(win_proc::MibUdp6RowOwnerPid, dw_owning_pid),
             24
         );
+    }
+
+    #[test]
+    fn should_read_linux_proc_io_gates_by_euid_and_dumpable_stat_uid() {
+        // Root always reads without inspecting stat UID.
+        assert!(should_read_linux_proc_io(0, None, || {
+            panic!("stat_uid closure must not run for root")
+        }));
+        assert!(should_read_linux_proc_io(0, Some(1000), || {
+            panic!("stat_uid closure must not run for root")
+        }));
+
+        // Other-user and unknown dir UIDs short-circuit before calling stat_uid.
+        assert!(!should_read_linux_proc_io(1000, None, || {
+            panic!("stat_uid closure must not run when dir_uid is None")
+        }));
+        assert!(!should_read_linux_proc_io(1000, Some(0), || {
+            panic!("stat_uid closure must not run for another user")
+        }));
+
+        // Non-dumpable process owned by euid has root-owned /proc/<pid>/stat -> skip io.
+        assert!(!should_read_linux_proc_io(1000, Some(1000), || Some(0)));
+        assert!(!should_read_linux_proc_io(1000, Some(1000), || None));
+
+        // Dumpable process owned by euid passes both checks.
+        assert!(should_read_linux_proc_io(1000, Some(1000), || Some(1000)));
     }
 }
