@@ -44,8 +44,8 @@ pub use npu::NpuLiveSnapshot;
 pub use pressure::{PressureSnapshot, PsiAverages, PsiResource};
 pub use process::{
     inspect_process, inspect_process_env, send_process_signal, ProcessDetail, ProcessEnvVar,
-    ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, SignalError, SocketProtocol,
-    SocketState,
+    ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, ProcessUnixSocket, SignalError,
+    SocketProtocol, SocketState,
 };
 pub use sensors::{
     BatteryLiveSnapshot, FanReading, PowerReading, SensorCategory, SensorsSnapshot, TempReading,
