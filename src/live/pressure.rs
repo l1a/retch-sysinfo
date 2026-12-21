@@ -113,15 +113,15 @@ pub(crate) fn parse_linux_psi_file(content: &str) -> Option<PsiResource> {
 pub(crate) fn sample_pressure_live() -> Option<PressureSnapshot> {
     #[cfg(target_os = "linux")]
     {
-        let cpu = std::fs::read_to_string("/proc/pressure/cpu")
-            .ok()
-            .and_then(|c| parse_linux_psi_file(&c));
-        let memory = std::fs::read_to_string("/proc/pressure/memory")
-            .ok()
-            .and_then(|c| parse_linux_psi_file(&c));
-        let io = std::fs::read_to_string("/proc/pressure/io")
-            .ok()
-            .and_then(|c| parse_linux_psi_file(&c));
+        let mut buf = Vec::with_capacity(512);
+        let mut read_psi = |path: &str| {
+            let mut file = std::fs::File::open(path).ok()?;
+            let n = crate::live::read_single_record_from_open(&mut file, &mut buf, 512).ok()?;
+            parse_linux_psi_file(&String::from_utf8_lossy(&buf[..n]))
+        };
+        let cpu = read_psi("/proc/pressure/cpu");
+        let memory = read_psi("/proc/pressure/memory");
+        let io = read_psi("/proc/pressure/io");
         if cpu.is_none() && memory.is_none() && io.is_none() {
             None
         } else {

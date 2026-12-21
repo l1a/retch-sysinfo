@@ -278,6 +278,8 @@ pub(crate) struct IoCollector {
     include_loopback: bool,
     prev_disk: Option<(Vec<DiskRaw>, std::time::Instant)>,
     prev_net: Option<(Vec<NetRaw>, std::time::Instant)>,
+    #[cfg(target_os = "linux")]
+    scratch_buf: Vec<u8>,
     #[cfg(not(target_os = "linux"))]
     disks: Option<sysinfo::Disks>,
     #[cfg(target_os = "macos")]
@@ -291,6 +293,8 @@ impl IoCollector {
             include_loopback,
             prev_disk: None,
             prev_net: None,
+            #[cfg(target_os = "linux")]
+            scratch_buf: Vec::with_capacity(8192),
             #[cfg(not(target_os = "linux"))]
             disks: sysinfo::Disks::new_with_refreshed_list_specifics(
                 sysinfo::DiskRefreshKind::nothing().with_storage(),
@@ -303,6 +307,9 @@ impl IoCollector {
 
     pub(crate) fn sample_disk_io(&mut self) -> Vec<DiskIoSnapshot> {
         let now = std::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        let curr = sample_disk_raw(&mut self.scratch_buf);
+        #[cfg(not(target_os = "linux"))]
         let curr = sample_disk_raw();
         let snaps = match self.prev_disk {
             Some((ref prev, prev_at)) => {
@@ -333,7 +340,7 @@ impl IoCollector {
     pub(crate) fn sample_filesystems(&mut self) -> Vec<FilesystemSnapshot> {
         let logical = crate::disk::detect_logical_disks(self.include_fuse);
         #[cfg(target_os = "linux")]
-        let mount_devices = read_linux_mount_devices();
+        let mount_devices = read_linux_mount_devices(&mut self.scratch_buf);
         #[cfg(not(target_os = "linux"))]
         let mount_devices = {
             let mut map = std::collections::HashMap::new();
@@ -377,7 +384,9 @@ impl IoCollector {
     fn active_interface(&mut self, _now: std::time::Instant) -> Option<String> {
         #[cfg(target_os = "linux")]
         {
-            let content = std::fs::read_to_string("/proc/net/route").ok()?;
+            crate::live::read_pseudo_file_bytes("/proc/net/route", &mut self.scratch_buf, 4096)
+                .ok()?;
+            let content = String::from_utf8_lossy(&self.scratch_buf);
             crate::network::parse_proc_net_route(&content)
         }
         #[cfg(target_os = "macos")]
@@ -404,14 +413,17 @@ impl IoCollector {
     }
 }
 
-fn sample_disk_raw() -> Vec<DiskRaw> {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(content) = std::fs::read_to_string("/proc/diskstats") else {
-            return Vec::new();
-        };
-        parse_diskstats_extended(&content, crate::io::is_physical_disk)
+#[cfg(target_os = "linux")]
+fn sample_disk_raw(scratch_buf: &mut Vec<u8>) -> Vec<DiskRaw> {
+    if crate::live::read_pseudo_file_bytes("/proc/diskstats", scratch_buf, 8192).is_err() {
+        return Vec::new();
     }
+    let content = String::from_utf8_lossy(scratch_buf);
+    parse_diskstats_extended(&content, crate::io::is_physical_disk)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_disk_raw() -> Vec<DiskRaw> {
     #[cfg(target_os = "macos")]
     {
         crate::macos_ffi::get_block_storage_io_detailed()
@@ -511,11 +523,14 @@ fn sample_net_raw(include_loopback: bool) -> Vec<NetRaw> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_mount_devices() -> std::collections::HashMap<String, String> {
+fn read_linux_mount_devices(
+    scratch_buf: &mut Vec<u8>,
+) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+    if crate::live::read_pseudo_file_bytes("/proc/mounts", scratch_buf, 8192).is_err() {
         return map;
-    };
+    }
+    let mounts = String::from_utf8_lossy(scratch_buf);
     for line in mounts.lines() {
         let mut parts = line.splitn(4, ' ');
         if let (Some(dev), Some(mp)) = (parts.next(), parts.next()) {
