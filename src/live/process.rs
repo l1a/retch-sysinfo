@@ -181,6 +181,9 @@ pub struct ProcessDetail {
     /// Count of open Unix domain sockets owned by the process, when reported.
     #[serde(default)]
     pub unix_sockets: Option<u32>,
+    /// Deduplicated named Unix domain socket endpoints owned by the process.
+    #[serde(default)]
+    pub unix_socket_entries: Vec<ProcessUnixSocket>,
 }
 
 /// Single key/value environment variable returned on demand by [`inspect_process_env`].
@@ -264,6 +267,28 @@ pub struct ProcessSocket {
     pub remote_port: Option<u16>,
     /// Normalized socket state.
     pub state: SocketState,
+}
+
+/// Deduplicated named Unix domain socket endpoint owned by an inspected process.
+///
+/// Identical `(state, path, peer_path)` sockets within the process are collapsed into a
+/// single entry with [`count`](Self::count) recording the number of distinct socket
+/// inodes/handles (for example, multiple accepted server connections or multiple client
+/// connections to the same daemon). Unnamed sockets (such as anonymous `socketpair()` IPC
+/// channels) are excluded here and remain counted in [`ProcessDetail::unix_sockets`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProcessUnixSocket {
+    /// Bound local filesystem path (for example `"/run/user/1000/wayland-0"`) or Linux
+    /// abstract socket name (`"@/tmp/.X11-unix/X0"`), when bound locally.
+    pub path: Option<String>,
+    /// Connected peer filesystem path or Linux abstract socket name, when resolved
+    /// (via Linux `NETLINK_SOCK_DIAG` `UNIX_DIAG_PEER` or macOS `unsi_caddr`).
+    pub peer_path: Option<String>,
+    /// Normalized socket state (`Listen`, `Established`, `Bound`, `Close`, or `Other`).
+    pub state: SocketState,
+    /// Number of distinct process socket inodes or handles collapsed into this entry (`>= 1`).
+    pub count: u32,
 }
 
 impl Default for ProcessSocket {
@@ -1801,6 +1826,40 @@ pub(crate) fn sort_and_dedup_sockets(sockets: &mut Vec<ProcessSocket>) {
     sockets.dedup();
 }
 
+/// Aggregates named Unix domain sockets by `(state, path, peer_path)` and sorts deterministically.
+///
+/// Unnamed sockets (`path.is_none() && peer_path.is_none()`) and zero-count entries are dropped.
+pub(crate) fn aggregate_unix_sockets(entries: Vec<ProcessUnixSocket>) -> Vec<ProcessUnixSocket> {
+    let mut grouped: std::collections::HashMap<(SocketState, Option<String>, Option<String>), u32> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        if entry.count == 0 || (entry.path.is_none() && entry.peer_path.is_none()) {
+            continue;
+        }
+        let key = (entry.state, entry.path, entry.peer_path);
+        let slot = grouped.entry(key).or_insert(0);
+        *slot = slot.saturating_add(entry.count);
+    }
+    let mut out: Vec<ProcessUnixSocket> = grouped
+        .into_iter()
+        .map(|((state, path, peer_path), count)| ProcessUnixSocket {
+            path,
+            peer_path,
+            state,
+            count,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        socket_state_rank(a.state)
+            .cmp(&socket_state_rank(b.state))
+            .then_with(|| a.state.cmp(&b.state))
+            .then_with(|| a.path.is_none().cmp(&b.path.is_none()))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.peer_path.cmp(&b.peer_path))
+    });
+    out
+}
+
 /// Normalizes remote endpoints so listeners and unconnected sockets omit `0.0.0.0:0` / `[::]:0`.
 fn normalize_remote(
     state: SocketState,
@@ -1926,28 +1985,522 @@ pub(crate) fn parse_linux_proc_net(
     out
 }
 
+/// Decodes a Linux `UNIX_DIAG_NAME` payload (filesystem path or abstract `@...` name).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decode_linux_unix_name(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw[0] == 0 {
+        let rest = &raw[1..];
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(rest.len() + 1);
+        bytes.push(b'@');
+        for &b in rest {
+            bytes.push(if b == 0 { b'@' } else { b });
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        let end = raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        if end == 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn map_linux_unix_diag_state(state: u8, has_path: bool, has_peer: bool) -> SocketState {
+    match state {
+        1 => SocketState::Established,
+        10 => SocketState::Listen,
+        7 => {
+            if has_peer {
+                SocketState::Established
+            } else if has_path {
+                SocketState::Bound
+            } else {
+                SocketState::Close
+            }
+        }
+        _ => SocketState::Other,
+    }
+}
+
+/// Decoded `SOCK_DIAG_BY_FAMILY` (`AF_UNIX`) record returned by Linux `NETLINK_SOCK_DIAG`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinuxUnixDiagRecord {
+    pub inode: u32,
+    pub state: u8,
+    pub name: Option<String>,
+    pub peer_inode: Option<u32>,
+}
+
+/// Status returned after parsing a single `recv()` chunk from Linux `NETLINK_SOCK_DIAG`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NetlinkChunkStatus {
+    Continue,
+    Done,
+    Error,
+}
+
+/// Parses one `NETLINK_SOCK_DIAG` (`AF_UNIX`) response chunk into [`LinuxUnixDiagRecord`] entries.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_unix_diag_chunk(
+    buf: &[u8],
+    out: &mut Vec<LinuxUnixDiagRecord>,
+) -> NetlinkChunkStatus {
+    const NLMSG_HDRLEN: usize = 16;
+    const NLMSG_NOOP: u16 = 1;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const UNIX_DIAG_MSG_LEN: usize = 16;
+    const UNIX_DIAG_NAME: u16 = 0;
+    const UNIX_DIAG_PEER: u16 = 2;
+
+    let mut off = 0usize;
+    while off.saturating_add(NLMSG_HDRLEN) <= buf.len() {
+        let nlmsg_len =
+            u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+        if nlmsg_len < NLMSG_HDRLEN || buf.len() - off < nlmsg_len {
+            return NetlinkChunkStatus::Error;
+        }
+        let msg_end = off + nlmsg_len;
+        match nlmsg_type {
+            NLMSG_NOOP => {}
+            NLMSG_DONE => return NetlinkChunkStatus::Done,
+            NLMSG_ERROR => {
+                if nlmsg_len < NLMSG_HDRLEN + 4 {
+                    return NetlinkChunkStatus::Error;
+                }
+                let err = i32::from_ne_bytes([
+                    buf[off + 16],
+                    buf[off + 17],
+                    buf[off + 18],
+                    buf[off + 19],
+                ]);
+                if err != 0 {
+                    return NetlinkChunkStatus::Error;
+                }
+            }
+            SOCK_DIAG_BY_FAMILY => {
+                if nlmsg_len < NLMSG_HDRLEN + UNIX_DIAG_MSG_LEN {
+                    return NetlinkChunkStatus::Error;
+                }
+                let state = buf[off + 18];
+                let inode = u32::from_ne_bytes([
+                    buf[off + 20],
+                    buf[off + 21],
+                    buf[off + 22],
+                    buf[off + 23],
+                ]);
+                let mut name = None;
+                let mut peer_inode = None;
+                let mut aoff = off + NLMSG_HDRLEN + UNIX_DIAG_MSG_LEN;
+                while aoff.saturating_add(4) <= msg_end {
+                    let nla_len = u16::from_ne_bytes([buf[aoff], buf[aoff + 1]]) as usize;
+                    let nla_type = u16::from_ne_bytes([buf[aoff + 2], buf[aoff + 3]]) & 0x3FFF;
+                    if nla_len < 4 || msg_end - aoff < nla_len {
+                        break;
+                    }
+                    let payload = &buf[aoff + 4..aoff + nla_len];
+                    match nla_type {
+                        UNIX_DIAG_NAME => name = decode_linux_unix_name(payload),
+                        UNIX_DIAG_PEER if payload.len() >= 4 => {
+                            let p = u32::from_ne_bytes([
+                                payload[0], payload[1], payload[2], payload[3],
+                            ]);
+                            if p != 0 {
+                                peer_inode = Some(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let aligned = (nla_len.saturating_add(3)) & !3;
+                    if aligned == 0 || aligned > msg_end - aoff {
+                        break;
+                    }
+                    aoff += aligned;
+                }
+                out.push(LinuxUnixDiagRecord {
+                    inode,
+                    state,
+                    name,
+                    peer_inode,
+                });
+            }
+            _ => {}
+        }
+        let aligned = (nlmsg_len.saturating_add(3)) & !3;
+        if aligned == 0 || aligned > buf.len() - off {
+            break;
+        }
+        off += aligned;
+    }
+    NetlinkChunkStatus::Continue
+}
+
+/// Resolves process-owned Unix sockets and connected peer names from `NETLINK_SOCK_DIAG` records.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_linux_unix_diag(
+    records: &[LinuxUnixDiagRecord],
+    inodes: &std::collections::HashSet<u64>,
+) -> (u32, Vec<ProcessUnixSocket>) {
+    if inodes.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut name_by_ino: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+    for rec in records {
+        if let Some(name) = rec.name.as_deref() {
+            name_by_ino.entry(rec.inode).or_insert(name);
+        }
+    }
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for rec in records {
+        if !inodes.contains(&u64::from(rec.inode)) || !seen.insert(rec.inode) {
+            continue;
+        }
+        let path = rec.name.clone();
+        let peer_path = rec
+            .peer_inode
+            .and_then(|p| name_by_ino.get(&p).map(|s| (*s).to_string()));
+        if path.is_some() || peer_path.is_some() {
+            let state = map_linux_unix_diag_state(rec.state, path.is_some(), peer_path.is_some());
+            entries.push(ProcessUnixSocket {
+                path,
+                peer_path,
+                state,
+                count: 1,
+            });
+        }
+    }
+    (seen.len() as u32, aggregate_unix_sockets(entries))
+}
+
+/// Parses Linux `/proc/{pid}/net/unix`, returning `(unique_inode_count, named_entries)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_net_unix(
+    content: &str,
+    inodes: &std::collections::HashSet<u64>,
+) -> (u32, Vec<ProcessUnixSocket>) {
+    fn next_ascii_col<'a>(rest: &mut &'a str) -> Option<&'a str> {
+        let s = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if s.is_empty() {
+            *rest = s;
+            return None;
+        }
+        let end = s.find(|c: char| c.is_ascii_whitespace()).unwrap_or(s.len());
+        let col = &s[..end];
+        *rest = &s[end..];
+        Some(col)
+    }
+
+    if inodes.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut rest = line;
+        let Some(_num) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(_ref_count) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(_protocol) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(flags) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(_sock_type) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(st) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Some(inode_str) = next_ascii_col(&mut rest) else {
+            continue;
+        };
+        let Ok(inode) = inode_str.parse::<u64>() else {
+            continue;
+        };
+        if !inodes.contains(&inode) || !seen.insert(inode) {
+            continue;
+        }
+        let path_raw = rest.trim();
+        let path = (!path_raw.is_empty()).then(|| path_raw.to_string());
+        let state = if u32::from_str_radix(flags, 16).unwrap_or(0) & 0x0001_0000 != 0 {
+            SocketState::Listen
+        } else {
+            match st {
+                "03" => SocketState::Established,
+                "04" => SocketState::Closing,
+                "01" => {
+                    if path.is_some() {
+                        SocketState::Bound
+                    } else {
+                        SocketState::Close
+                    }
+                }
+                _ => SocketState::Other,
+            }
+        };
+        if path.is_some() {
+            entries.push(ProcessUnixSocket {
+                path,
+                peer_path: None,
+                state,
+                count: 1,
+            });
+        }
+    }
+    (seen.len() as u32, aggregate_unix_sockets(entries))
+}
+
 /// Counts unique Unix domain socket inodes in `/proc/{pid}/net/unix` matching `inodes`.
 #[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
 pub(crate) fn count_linux_unix_sockets(
     content: &str,
     inodes: &std::collections::HashSet<u64>,
 ) -> u32 {
-    if inodes.is_empty() {
-        return 0;
+    parse_linux_proc_net_unix(content, inodes).0
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct UnixDiagReq {
+    sdiag_family: u8,
+    sdiag_protocol: u8,
+    pad: u16,
+    udiag_states: u32,
+    udiag_ino: u32,
+    udiag_show: u32,
+    udiag_cookie: [u32; 2],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[allow(dead_code)]
+struct UnixDiagMsg {
+    udiag_family: u8,
+    udiag_type: u8,
+    udiag_state: u8,
+    pad: u8,
+    udiag_ino: u32,
+    udiag_cookie: [u32; 2],
+}
+
+#[cfg(target_os = "linux")]
+fn is_same_linux_netns(proc_dir: &str) -> bool {
+    match (
+        std::fs::read_link(format!("{proc_dir}/ns/net")),
+        std::fs::read_link("/proc/self/ns/net"),
+    ) {
+        (Ok(target), Ok(self_ns)) => target == self_ns,
+        _ => false,
     }
-    let mut matched = std::collections::HashSet::new();
-    for line in content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_ascii_whitespace().collect();
-        if cols.len() < 7 {
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_unix_sockets_netlink(
+    inodes: &std::collections::HashSet<u64>,
+) -> Option<(u32, Vec<ProcessUnixSocket>)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const UDIAG_SHOW_NAME: u32 = 0x0000_0001;
+    const UDIAG_SHOW_PEER: u32 = 0x0000_0004;
+    const MAX_RECV_CHUNKS: usize = 1024;
+    const MAX_RECORDS: usize = 131_072;
+
+    if !inodes.iter().all(|&ino| ino <= u64::from(u32::MAX)) {
+        return None;
+    }
+
+    // SAFETY: `socket` opens a new unprivileged netlink diag descriptor with `SOCK_CLOEXEC`.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_SOCK_DIAG,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `raw_fd` is a newly created valid file descriptor with unique ownership.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 250_000,
+    };
+    // SAFETY: `tv` points to an initialized `libc::timeval` matching the passed option length.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let diag_req = UnixDiagReq {
+        sdiag_family: libc::AF_UNIX as u8,
+        sdiag_protocol: 0,
+        pad: 0,
+        udiag_states: u32::MAX,
+        udiag_ino: 0,
+        udiag_show: UDIAG_SHOW_NAME | UDIAG_SHOW_PEER,
+        udiag_cookie: [0, 0],
+    };
+    let mut req = [0u8; 40];
+    let nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    req[0..4].copy_from_slice(&40u32.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&nlmsg_flags.to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    req[16] = diag_req.sdiag_family;
+    req[17] = diag_req.sdiag_protocol;
+    req[18..20].copy_from_slice(&diag_req.pad.to_ne_bytes());
+    req[20..24].copy_from_slice(&diag_req.udiag_states.to_ne_bytes());
+    req[24..28].copy_from_slice(&diag_req.udiag_ino.to_ne_bytes());
+    req[28..32].copy_from_slice(&diag_req.udiag_show.to_ne_bytes());
+    req[32..36].copy_from_slice(&diag_req.udiag_cookie[0].to_ne_bytes());
+    req[36..40].copy_from_slice(&diag_req.udiag_cookie[1].to_ne_bytes());
+
+    let sent = loop {
+        // SAFETY: `req` is a readable 40-byte buffer for the duration of `send`.
+        let n = unsafe {
+            libc::send(
+                sock.as_raw_fd(),
+                req.as_ptr().cast::<libc::c_void>(),
+                req.len(),
+                0,
+            )
+        };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        if let Ok(inode) = cols[6].parse::<u64>() {
-            if inodes.contains(&inode) {
-                matched.insert(inode);
+        break n;
+    };
+    if sent != req.len() as isize {
+        return None;
+    }
+
+    let mut buf = vec![0u8; 65_536];
+    let mut records = Vec::new();
+    let mut done = false;
+    for _ in 0..MAX_RECV_CHUNKS {
+        let got = loop {
+            // SAFETY: `buf` is a writable `buf.len()`-byte buffer for the duration of `recv`.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
             }
+            break n;
+        };
+        if got <= 0 {
+            return None;
+        }
+        match parse_linux_unix_diag_chunk(&buf[..got as usize], &mut records) {
+            NetlinkChunkStatus::Continue => {
+                if records.len() > MAX_RECORDS {
+                    return None;
+                }
+            }
+            NetlinkChunkStatus::Done => {
+                if records.len() > MAX_RECORDS {
+                    return None;
+                }
+                done = true;
+                break;
+            }
+            NetlinkChunkStatus::Error => return None,
         }
     }
-    matched.len() as u32
+    done.then(|| resolve_linux_unix_diag(&records, inodes))
+}
+
+/// Decodes a macOS `sockaddr_un` byte buffer (`sun_len`, `sun_family`, `sun_path`) into a path.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn decode_macos_sockaddr_un_path(raw: &[u8]) -> Option<String> {
+    if raw.len() < 3 || raw[1] != 1 {
+        return None;
+    }
+    let sun_len = raw[0] as usize;
+    let max_end = if sun_len > 2 {
+        sun_len.min(raw.len())
+    } else {
+        raw.len()
+    };
+    let tail = &raw[2..max_end];
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+/// Decodes raw XNU `un_sockinfo` and socket flags into a [`ProcessUnixSocket`], if named.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn decode_macos_unix_socket_fields(
+    soi_options: i16,
+    soi_state: i16,
+    unsi_conn_so: u64,
+    unsi_conn_pcb: u64,
+    unsi_addr: &[u8],
+    unsi_caddr: &[u8],
+) -> Option<ProcessUnixSocket> {
+    const SO_ACCEPTCONN_MAC: i16 = 0x0002;
+    const SS_ISCONNECTED_MAC: i16 = 0x0002;
+
+    let path = decode_macos_sockaddr_un_path(unsi_addr);
+    let peer_path = decode_macos_sockaddr_un_path(unsi_caddr);
+    if path.is_none() && peer_path.is_none() {
+        return None;
+    }
+    let state = if (soi_options & SO_ACCEPTCONN_MAC) != 0 {
+        SocketState::Listen
+    } else if (soi_state & SS_ISCONNECTED_MAC) != 0
+        || unsi_conn_so != 0
+        || unsi_conn_pcb != 0
+        || peer_path.is_some()
+    {
+        SocketState::Established
+    } else if path.is_some() {
+        SocketState::Bound
+    } else {
+        SocketState::Close
+    };
+    Some(ProcessUnixSocket {
+        path,
+        peer_path,
+        state,
+        count: 1,
+    })
 }
 
 /// Maps XNU `TSI_S_*` TCP socket states to [`SocketState`].
@@ -2390,8 +2943,8 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
             }
             count
         });
-    let (sockets, unix_sockets) = if socket_inodes.is_empty() {
-        (Vec::new(), open_fds.map(|_| 0))
+    let (sockets, unix_sockets, unix_socket_entries) = if socket_inodes.is_empty() {
+        (Vec::new(), open_fds.map(|_| 0), Vec::new())
     } else {
         let read_net = |name: &str| {
             std::fs::read_to_string(format!("{proc_dir}/net/{name}"))
@@ -2410,8 +2963,17 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
             }
         }
         sort_and_dedup_sockets(&mut socks);
-        let unix_count = read_net("unix").map(|c| count_linux_unix_sockets(&c, &socket_inodes));
-        (socks, unix_count)
+        let unix_res = if is_same_linux_netns(&proc_dir) {
+            query_linux_unix_sockets_netlink(&socket_inodes)
+        } else {
+            None
+        }
+        .or_else(|| read_net("unix").map(|c| parse_linux_proc_net_unix(&c, &socket_inodes)));
+        let (unix_count, unix_entries) = match unix_res {
+            Some((count, entries)) => (Some(count), entries),
+            None => (None, Vec::new()),
+        };
+        (socks, unix_count, unix_entries)
     };
     let env_count = std::fs::read(format!("{proc_dir}/environ"))
         .ok()
@@ -2486,6 +3048,7 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         env_count,
         sockets,
         unix_sockets,
+        unix_socket_entries,
     })
 }
 
@@ -2538,6 +3101,7 @@ fn inspect_process_macos(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         env_count: raw.env_count,
         sockets: raw.sockets,
         unix_sockets: raw.unix_sockets,
+        unix_socket_entries: raw.unix_socket_entries,
         ..Default::default()
     })
 }
@@ -3814,6 +4378,260 @@ Num       RefCount Protocol Flags    Type St Inode Path
         assert_eq!(legacy.start_id, 10);
         assert!(legacy.sockets.is_empty());
         assert_eq!(legacy.unix_sockets, None);
+        assert!(legacy.unix_socket_entries.is_empty());
+    }
+
+    #[test]
+    fn linux_unix_diag_parser_and_peer_resolution_work() {
+        fn push_nlmsg(out: &mut Vec<u8>, nlmsg_type: u16, payload: &[u8]) {
+            let nlmsg_len = 16 + payload.len();
+            let aligned = (nlmsg_len + 3) & !3;
+            out.extend_from_slice(&(nlmsg_len as u32).to_ne_bytes());
+            out.extend_from_slice(&nlmsg_type.to_ne_bytes());
+            out.extend_from_slice(&0u16.to_ne_bytes());
+            out.extend_from_slice(&1u32.to_ne_bytes());
+            out.extend_from_slice(&0u32.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len() + (aligned - nlmsg_len), 0);
+        }
+        fn push_nla(out: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
+            let nla_len = 4 + payload.len();
+            let aligned = (nla_len + 3) & !3;
+            out.extend_from_slice(&(nla_len as u16).to_ne_bytes());
+            out.extend_from_slice(&nla_type.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len() + (aligned - nla_len), 0);
+        }
+        fn unix_diag_payload(
+            inode: u32,
+            state: u8,
+            name: Option<&[u8]>,
+            peer: Option<u32>,
+        ) -> Vec<u8> {
+            let mut p = vec![
+                1, // AF_UNIX
+                1, // SOCK_STREAM
+                state, 0, // pad
+            ];
+            p.extend_from_slice(&inode.to_ne_bytes());
+            p.extend_from_slice(&[0u8; 8]); // cookie
+            if let Some(n) = name {
+                push_nla(&mut p, 0, n); // UNIX_DIAG_NAME
+            }
+            if let Some(peer_ino) = peer {
+                push_nla(&mut p, 2, &peer_ino.to_ne_bytes()); // UNIX_DIAG_PEER
+            }
+            p
+        }
+
+        let mut chunk = Vec::new();
+        // Zero-errno NLMSG_ERROR is an ACK and should continue parsing.
+        push_nlmsg(&mut chunk, 2, &0i32.to_ne_bytes());
+        // Server listener (abstract socket with NLA alignment padding).
+        push_nlmsg(
+            &mut chunk,
+            20,
+            &unix_diag_payload(10, 10, Some(b"\x00/tmp/.X11-unix/X0"), None),
+        );
+        // Two accepted server sockets sharing the same filesystem path.
+        push_nlmsg(
+            &mut chunk,
+            20,
+            &unix_diag_payload(11, 1, Some(b"/run/user/1000/bus\0"), Some(200)),
+        );
+        push_nlmsg(
+            &mut chunk,
+            20,
+            &unix_diag_payload(12, 1, Some(b"/run/user/1000/bus\0"), Some(201)),
+        );
+        // Client socket (no local name) connected to a peer owned by another process (inode 99).
+        push_nlmsg(&mut chunk, 20, &unix_diag_payload(13, 1, None, Some(99)));
+        push_nlmsg(
+            &mut chunk,
+            20,
+            &unix_diag_payload(99, 1, Some(b"/run/user/1000/wayland-0\0"), Some(13)),
+        );
+        // Bound unconnected DGRAM socket.
+        push_nlmsg(
+            &mut chunk,
+            20,
+            &unix_diag_payload(14, 7, Some(b"/tmp/dgram.sock\0"), None),
+        );
+        // Unnamed socketpair (peer also unnamed).
+        push_nlmsg(&mut chunk, 20, &unix_diag_payload(15, 1, None, Some(16)));
+        push_nlmsg(&mut chunk, 20, &unix_diag_payload(16, 1, None, Some(15)));
+        push_nlmsg(&mut chunk, 3, &[]); // NLMSG_DONE
+
+        let mut records = Vec::new();
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&chunk, &mut records),
+            NetlinkChunkStatus::Done
+        );
+        assert_eq!(records.len(), 8);
+
+        let inodes: std::collections::HashSet<u64> =
+            [10, 11, 12, 13, 14, 15, 16].into_iter().collect();
+        let (total, entries) = resolve_linux_unix_diag(&records, &inodes);
+        assert_eq!(total, 7);
+        assert_eq!(
+            entries,
+            vec![
+                ProcessUnixSocket {
+                    path: Some("@/tmp/.X11-unix/X0".to_string()),
+                    peer_path: None,
+                    state: SocketState::Listen,
+                    count: 1,
+                },
+                ProcessUnixSocket {
+                    path: Some("/run/user/1000/bus".to_string()),
+                    peer_path: None,
+                    state: SocketState::Established,
+                    count: 2,
+                },
+                ProcessUnixSocket {
+                    path: None,
+                    peer_path: Some("/run/user/1000/wayland-0".to_string()),
+                    state: SocketState::Established,
+                    count: 1,
+                },
+                ProcessUnixSocket {
+                    path: Some("/tmp/dgram.sock".to_string()),
+                    peer_path: None,
+                    state: SocketState::Bound,
+                    count: 1,
+                },
+            ]
+        );
+
+        // Negative NLMSG_ERROR and truncated headers report Error.
+        let mut err_chunk = Vec::new();
+        push_nlmsg(&mut err_chunk, 2, &(-libc_like_eperm()).to_ne_bytes());
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&err_chunk, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        let trunc = [40u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_linux_unix_diag_chunk(&trunc, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        assert_eq!(decode_linux_unix_name(b""), None);
+        assert_eq!(decode_linux_unix_name(b"\x00"), None);
+        assert_eq!(
+            decode_linux_unix_name(b"\x00foo\x00bar").as_deref(),
+            Some("@foo@bar")
+        );
+
+        fn libc_like_eperm() -> i32 {
+            1
+        }
+    }
+
+    #[test]
+    fn linux_proc_net_unix_parser_handles_flags_spaces_and_unnamed() {
+        let unix_table = "\
+Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000001: 00000002 00000000 00010000 0001 01 100 /tmp/my app/test.sock
+0000000000000002: 00000003 00000000 00000000 0001 03 101 @/tmp/.X11-unix/X0
+0000000000000003: 00000003 00000000 00000000 0001 03 101 @/tmp/.X11-unix/X0
+0000000000000004: 00000003 00000000 00000000 0001 03 102 @/tmp/.X11-unix/X0
+0000000000000005: 00000002 00000000 00000000 0002 01 103 /run/dgram.sock
+0000000000000006: 00000003 00000000 00000000 0001 03 104
+0000000000000007: 00000002 00000000 00010000 0001 01 999 /run/other.sock
+";
+        let inodes: std::collections::HashSet<u64> =
+            [100, 101, 102, 103, 104].into_iter().collect();
+        let (count, entries) = parse_linux_proc_net_unix(unix_table, &inodes);
+        assert_eq!(count, 5);
+        assert_eq!(
+            entries,
+            vec![
+                ProcessUnixSocket {
+                    path: Some("/tmp/my app/test.sock".to_string()),
+                    peer_path: None,
+                    state: SocketState::Listen,
+                    count: 1,
+                },
+                ProcessUnixSocket {
+                    path: Some("@/tmp/.X11-unix/X0".to_string()),
+                    peer_path: None,
+                    state: SocketState::Established,
+                    count: 2,
+                },
+                ProcessUnixSocket {
+                    path: Some("/run/dgram.sock".to_string()),
+                    peer_path: None,
+                    state: SocketState::Bound,
+                    count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_unix_socket_decoder_handles_listen_client_and_unnamed() {
+        fn make_sockaddr_un(path: &str) -> [u8; 255] {
+            let mut buf = [0u8; 255];
+            let b = path.as_bytes();
+            let n = b.len().min(buf.len() - 3);
+            buf[0] = (n + 2) as u8;
+            buf[1] = 1; // AF_UNIX on macOS
+            buf[2..2 + n].copy_from_slice(&b[..n]);
+            buf
+        }
+
+        let empty = [0u8; 255];
+        let srv_addr = make_sockaddr_un("/tmp/app.sock");
+        let cli_addr = make_sockaddr_un("/tmp/cli.sock");
+
+        let listen = decode_macos_unix_socket_fields(0x0002, 0, 0, 0, &srv_addr, &empty)
+            .expect("listen unix socket");
+        assert_eq!(listen.state, SocketState::Listen);
+        assert_eq!(listen.path.as_deref(), Some("/tmp/app.sock"));
+        assert_eq!(listen.peer_path, None);
+
+        let accepted = decode_macos_unix_socket_fields(0, 0x0002, 42, 99, &srv_addr, &empty)
+            .expect("accepted server unix socket");
+        assert_eq!(accepted.state, SocketState::Established);
+        assert_eq!(accepted.path.as_deref(), Some("/tmp/app.sock"));
+        assert_eq!(accepted.peer_path, None);
+
+        let client = decode_macos_unix_socket_fields(0, 0x0002, 43, 100, &empty, &srv_addr)
+            .expect("client unix socket");
+        assert_eq!(client.state, SocketState::Established);
+        assert_eq!(client.path, None);
+        assert_eq!(client.peer_path.as_deref(), Some("/tmp/app.sock"));
+
+        let dual = decode_macos_unix_socket_fields(0, 0x0002, 44, 101, &cli_addr, &srv_addr)
+            .expect("dual-named unix socket");
+        assert_eq!(dual.state, SocketState::Established);
+        assert_eq!(dual.path.as_deref(), Some("/tmp/cli.sock"));
+        assert_eq!(dual.peer_path.as_deref(), Some("/tmp/app.sock"));
+
+        let bound = decode_macos_unix_socket_fields(0, 0, 0, 0, &cli_addr, &empty)
+            .expect("bound dgram unix socket");
+        assert_eq!(bound.state, SocketState::Bound);
+        assert_eq!(bound.path.as_deref(), Some("/tmp/cli.sock"));
+
+        assert_eq!(
+            decode_macos_unix_socket_fields(0, 0x0002, 45, 102, &empty, &empty),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unix_diag_ffi_struct_layouts_match_uapi() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<UnixDiagReq>(), 24);
+        assert_eq!(offset_of!(UnixDiagReq, udiag_states), 4);
+        assert_eq!(offset_of!(UnixDiagReq, udiag_ino), 8);
+        assert_eq!(offset_of!(UnixDiagReq, udiag_show), 12);
+        assert_eq!(offset_of!(UnixDiagReq, udiag_cookie), 16);
+        assert_eq!(size_of::<UnixDiagMsg>(), 16);
+        assert_eq!(offset_of!(UnixDiagMsg, udiag_state), 2);
+        assert_eq!(offset_of!(UnixDiagMsg, udiag_ino), 4);
+        assert_eq!(offset_of!(UnixDiagMsg, udiag_cookie), 8);
     }
 
     #[test]
@@ -3890,6 +4708,89 @@ Num       RefCount Protocol Flags    Type St Inode Path
             }),
             "expected bound UDP socket on port {udp_port}, got: {:?}",
             detail.sockets
+        );
+        drop(client);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_process_detects_live_unix_sockets() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sock_path = std::env::temp_dir().join(format!(
+            "retch-sysinfo-unix-{}-{nanos}.sock",
+            std::process::id()
+        ));
+        let _guard = RemoveOnDrop(sock_path.clone());
+        let listener = UnixListener::bind(&sock_path).expect("bind unix listener");
+        let client = UnixStream::connect(&sock_path).expect("connect unix stream");
+        let (_server, _peer) = listener.accept().expect("accept unix stream");
+        let (_pair_a, _pair_b) = UnixStream::pair().expect("create unnamed unix pair");
+
+        let mut collector = crate::live::LiveCollector::new();
+        let snap = collector.sample_masked(crate::live::LiveMask::PROCESSES);
+        let procs = snap.processes.expect("processes requested");
+        let own_pid = std::process::id();
+        let own = procs
+            .iter()
+            .find(|p| p.pid == own_pid)
+            .expect("current test process present");
+        let detail = inspect_process(own_pid, Some(own.start_id)).expect("inspect self");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+
+        let total = detail.unix_sockets.expect("unix socket count present");
+        assert!(total >= 5, "expected >= 5 unix sockets, got {total}");
+        assert!(
+            detail.unix_socket_entries.iter().any(|e| {
+                e.state == SocketState::Listen
+                    && e.path.as_deref() == Some(sock_str.as_str())
+                    && e.count >= 1
+            }),
+            "expected listening unix socket {sock_str}, got: {:?}",
+            detail.unix_socket_entries
+        );
+        assert!(
+            detail.unix_socket_entries.iter().any(|e| {
+                e.state == SocketState::Established
+                    && e.path.as_deref() == Some(sock_str.as_str())
+                    && e.count >= 1
+            }),
+            "expected accepted server unix socket {sock_str}, got: {:?}",
+            detail.unix_socket_entries
+        );
+        assert!(
+            detail.unix_socket_entries.iter().any(|e| {
+                e.state == SocketState::Established
+                    && e.path.is_none()
+                    && e.peer_path.as_deref() == Some(sock_str.as_str())
+                    && e.count >= 1
+            }),
+            "expected client unix socket connected to {sock_str}, got: {:?}",
+            detail.unix_socket_entries
+        );
+        assert!(
+            detail
+                .unix_socket_entries
+                .iter()
+                .all(|e| e.path.is_some() || e.peer_path.is_some()),
+            "unnamed sockets must be excluded from unix_socket_entries: {:?}",
+            detail.unix_socket_entries
+        );
+        let named_count: u32 = detail.unix_socket_entries.iter().map(|e| e.count).sum();
+        assert!(
+            total > named_count,
+            "expected unnamed sockets to keep total ({total}) > named_count ({named_count})"
         );
         drop(client);
     }
