@@ -836,7 +836,7 @@ impl CpuCollector {
                             .binary_search_by_key(id, |(pid, _)| *pid)
                             .ok()
                             .map(|pos| diff_cpu_jiffies(prev.cores[pos].1, *cj))
-                            .unwrap_or_default();
+                            .unwrap_or_else(zero_linux_cpu_usage);
                         CoreSnapshot {
                             id: *id,
                             kind: self.core_kind(*id),

@@ -230,6 +230,7 @@ pub(crate) struct MacosVmBreakdown {
 /// Converts macOS `vm_statistics64` page counts into byte-granular disjoint VM categories.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn compute_macos_vm_breakdown(
+    total_bytes: u64,
     page_size: u64,
     counts: MacosVmCounts,
 ) -> Option<MacosVmBreakdown> {
@@ -243,20 +244,18 @@ pub(crate) fn compute_macos_vm_breakdown(
     let used_bytes = app_pages
         .saturating_add(counts.wired)
         .saturating_add(counts.compressor)
-        .saturating_mul(page_size);
+        .saturating_mul(page_size)
+        .min(total_bytes);
+    let available_bytes = total_bytes.saturating_sub(used_bytes);
     let cached_bytes = counts
         .external
         .saturating_add(counts.purgeable)
         .saturating_mul(page_size);
-    let available_bytes = counts
-        .active
-        .saturating_add(counts.inactive)
-        .saturating_add(counts.free)
-        .saturating_mul(page_size);
     let free_bytes = counts
         .free
         .saturating_sub(counts.speculative)
-        .saturating_mul(page_size);
+        .saturating_mul(page_size)
+        .min(total_bytes);
     Some(MacosVmBreakdown {
         used_bytes,
         available_bytes,
@@ -272,7 +271,7 @@ pub(crate) fn compute_macos_vm_breakdown(
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn read_macos_vm_breakdown() -> Option<MacosVmBreakdown> {
+fn read_macos_vm_breakdown(total_bytes: u64) -> Option<MacosVmBreakdown> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size <= 0 {
@@ -320,7 +319,7 @@ fn read_macos_vm_breakdown() -> Option<MacosVmBreakdown> {
         external: u64::from(stat.external_page_count),
         internal: u64::from(stat.internal_page_count),
     };
-    compute_macos_vm_breakdown(page_size as u64, counts)
+    compute_macos_vm_breakdown(total_bytes, page_size as u64, counts)
 }
 
 /// Stateful memory collector reusing `sysinfo::System` on non-Linux hosts and a scratch buffer on Linux.
@@ -369,12 +368,12 @@ impl MemoryCollector {
             let swap_used_bytes = sys.used_swap();
             #[cfg(target_os = "macos")]
             {
-                if let Some(vm) = read_macos_vm_breakdown() {
+                if let Some(vm) = read_macos_vm_breakdown(total_bytes) {
                     MemorySnapshot {
                         total_bytes,
-                        used_bytes: vm.used_bytes.min(total_bytes),
-                        available_bytes: vm.available_bytes.min(total_bytes),
-                        free_bytes: vm.free_bytes.min(total_bytes),
+                        used_bytes: vm.used_bytes,
+                        available_bytes: vm.available_bytes,
+                        free_bytes: vm.free_bytes,
                         cached_bytes: Some(vm.cached_bytes),
                         app_bytes: Some(vm.app_bytes),
                         wired_bytes: Some(vm.wired_bytes),
@@ -386,11 +385,12 @@ impl MemoryCollector {
                         ..MemorySnapshot::default()
                     }
                 } else {
+                    let used_bytes = sys.used_memory().min(total_bytes);
                     MemorySnapshot {
                         total_bytes,
-                        used_bytes: sys.used_memory(),
-                        available_bytes: sys.available_memory(),
-                        free_bytes: sys.free_memory(),
+                        used_bytes,
+                        available_bytes: total_bytes.saturating_sub(used_bytes),
+                        free_bytes: sys.free_memory().min(total_bytes),
                         swap_total_bytes,
                         swap_used_bytes,
                         ..MemorySnapshot::default()
@@ -501,6 +501,7 @@ SReclaimable:     50 kB
                     .min(mem.total_bytes),
                 mem.used_bytes
             );
+            assert_eq!(mem.used_bytes + mem.available_bytes, mem.total_bytes);
         }
         #[cfg(target_os = "linux")]
         {
@@ -526,7 +527,9 @@ SReclaimable:     50 kB
             external: 494_653,
             internal: 441_368,
         };
-        let vm = compute_macos_vm_breakdown(16_384, counts).expect("macOS VM breakdown");
+        let total_bytes = 18u64 * 1024 * 1024 * 1024;
+        let vm =
+            compute_macos_vm_breakdown(total_bytes, 16_384, counts).expect("macOS VM breakdown");
         let app_pages = 441_368u64 - 38_225;
         assert_eq!(vm.app_bytes, app_pages * 16_384);
         assert_eq!(vm.wired_bytes, 95_218 * 16_384);
@@ -535,14 +538,17 @@ SReclaimable:     50 kB
             vm.used_bytes,
             vm.app_bytes + vm.wired_bytes + vm.compressed_bytes
         );
+        assert_eq!(vm.available_bytes, total_bytes - vm.used_bytes);
+        assert_eq!(vm.used_bytes + vm.available_bytes, total_bytes);
         assert_eq!(vm.cached_bytes, (494_653 + 38_225) * 16_384);
-        assert_eq!(vm.available_bytes, (466_552 + 463_505 + 6_125) * 16_384);
         assert_eq!(vm.free_bytes, (6_125 - 5_964) * 16_384);
         assert_eq!(vm.active_bytes, 466_552 * 16_384);
         assert_eq!(vm.inactive_bytes, 463_505 * 16_384);
 
         // Guard purgeable > internal and speculative > free via saturating_sub.
+        let clamped_total = 1024 * 4_096;
         let clamped = compute_macos_vm_breakdown(
+            clamped_total,
             4_096,
             MacosVmCounts {
                 free: 10,
@@ -560,9 +566,10 @@ SReclaimable:     50 kB
         assert_eq!(clamped.app_bytes, 0);
         assert_eq!(clamped.free_bytes, 0);
         assert_eq!(clamped.used_bytes, (5 + 4) * 4_096);
+        assert_eq!(clamped.available_bytes, clamped_total - clamped.used_bytes);
         assert_eq!(clamped.cached_bytes, (12 + 100) * 4_096);
 
-        assert_eq!(compute_macos_vm_breakdown(0, counts), None);
+        assert_eq!(compute_macos_vm_breakdown(total_bytes, 0, counts), None);
     }
 
     #[test]
