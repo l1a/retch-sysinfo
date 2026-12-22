@@ -40,20 +40,27 @@ pub struct CpuTopology {
 pub struct CpuUsage {
     /// Total busy CPU percentage (excluding idle and iowait).
     pub total_pct: f32,
-    /// Un-niced user-space execution percentage.
-    pub user_pct: f32,
-    /// Niced user-space execution percentage.
-    pub nice_pct: f32,
-    /// Kernel-space execution percentage.
-    pub system_pct: f32,
-    /// Percentage waiting for outstanding I/O operations.
-    pub iowait_pct: f32,
-    /// Hardware interrupt servicing percentage.
-    pub irq_pct: f32,
-    /// Software interrupt servicing percentage.
-    pub softirq_pct: f32,
-    /// Time stolen by a hypervisor for other virtual CPUs.
-    pub steal_pct: f32,
+    /// Un-niced user-space execution percentage, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_pct: Option<f32>,
+    /// Niced user-space execution percentage, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nice_pct: Option<f32>,
+    /// Kernel-space execution percentage, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_pct: Option<f32>,
+    /// Percentage waiting for outstanding I/O operations, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iowait_pct: Option<f32>,
+    /// Hardware interrupt servicing percentage, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub irq_pct: Option<f32>,
+    /// Software interrupt servicing percentage, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub softirq_pct: Option<f32>,
+    /// Time stolen by a hypervisor for other virtual CPUs, when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steal_pct: Option<f32>,
     /// Idle CPU percentage.
     pub idle_pct: f32,
 }
@@ -179,10 +186,42 @@ pub(crate) fn parse_proc_stat(content: &str) -> Option<ProcStat> {
     Some(out)
 }
 
+/// Returns a zeroed [`CpuUsage`] preserving all 7 Linux `/proc/stat` breakdown keys.
+#[cfg(any(target_os = "linux", test))]
+fn zero_linux_cpu_usage() -> CpuUsage {
+    CpuUsage {
+        total_pct: 0.0,
+        user_pct: Some(0.0),
+        nice_pct: Some(0.0),
+        system_pct: Some(0.0),
+        iowait_pct: Some(0.0),
+        irq_pct: Some(0.0),
+        softirq_pct: Some(0.0),
+        steal_pct: Some(0.0),
+        idle_pct: 0.0,
+    }
+}
+
+/// Returns a zeroed [`CpuUsage`] preserving the 3 supported Mach breakdown keys.
+#[cfg(any(target_os = "macos", test))]
+fn zero_macos_cpu_usage() -> CpuUsage {
+    CpuUsage {
+        total_pct: 0.0,
+        user_pct: Some(0.0),
+        nice_pct: Some(0.0),
+        system_pct: Some(0.0),
+        iowait_pct: None,
+        irq_pct: None,
+        softirq_pct: None,
+        steal_pct: None,
+        idle_pct: 0.0,
+    }
+}
+
 /// Computes percentage CPU utilization between two `/proc/stat` counter samples.
 ///
 /// Counter decreases clamp to zero via `saturating_sub`, and zero elapsed deltas yield
-/// [`CpuUsage::default`].
+/// zeroed Linux breakdown counters (`Some(0.0)` for all 7 fields).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn diff_cpu_jiffies(prev: CpuJiffies, curr: CpuJiffies) -> CpuUsage {
     let user = curr.user.saturating_sub(prev.user);
@@ -203,20 +242,20 @@ pub(crate) fn diff_cpu_jiffies(prev: CpuJiffies, curr: CpuJiffies) -> CpuUsage {
         .saturating_add(softirq)
         .saturating_add(steal);
     if total == 0 {
-        return CpuUsage::default();
+        return zero_linux_cpu_usage();
     }
 
     let pct = |v: u64| ((v as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
     let busy = total.saturating_sub(idle.saturating_add(iowait));
     CpuUsage {
         total_pct: pct(busy),
-        user_pct: pct(user),
-        nice_pct: pct(nice),
-        system_pct: pct(system),
-        iowait_pct: pct(iowait),
-        irq_pct: pct(irq),
-        softirq_pct: pct(softirq),
-        steal_pct: pct(steal),
+        user_pct: Some(pct(user)),
+        nice_pct: Some(pct(nice)),
+        system_pct: Some(pct(system)),
+        iowait_pct: Some(pct(iowait)),
+        irq_pct: Some(pct(irq)),
+        softirq_pct: Some(pct(softirq)),
+        steal_pct: Some(pct(steal)),
         idle_pct: pct(idle),
     }
 }
@@ -312,23 +351,26 @@ pub(crate) fn diff_mach_cpu_ticks(
     let ticks_to_usage = |u: u64, s: u64, i: u64, n: u64| -> CpuUsage {
         let total = u.saturating_add(s).saturating_add(i).saturating_add(n);
         if total == 0 {
-            return CpuUsage::default();
+            return zero_macos_cpu_usage();
         }
         let pct = |v: u64| ((v as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
         let busy = u.saturating_add(s).saturating_add(n);
         CpuUsage {
             total_pct: pct(busy),
-            user_pct: pct(u),
-            nice_pct: pct(n),
-            system_pct: pct(s),
+            user_pct: Some(pct(u)),
+            nice_pct: Some(pct(n)),
+            system_pct: Some(pct(s)),
+            iowait_pct: None,
+            irq_pct: None,
+            softirq_pct: None,
+            steal_pct: None,
             idle_pct: pct(i),
-            ..CpuUsage::default()
         }
     };
 
     for (idx, c) in curr.iter().enumerate() {
         let Some(p) = prev.get(idx) else {
-            per_core.push(CpuUsage::default());
+            per_core.push(zero_macos_cpu_usage());
             continue;
         };
         let u = u64::from(c[0].wrapping_sub(p[0]));
@@ -794,7 +836,7 @@ impl CpuCollector {
                             .binary_search_by_key(id, |(pid, _)| *pid)
                             .ok()
                             .map(|pos| diff_cpu_jiffies(prev.cores[pos].1, *cj))
-                            .unwrap_or_default();
+                            .unwrap_or_else(zero_linux_cpu_usage);
                         CoreSnapshot {
                             id: *id,
                             kind: self.core_kind(*id),
@@ -823,11 +865,11 @@ impl CpuCollector {
                     .map(|((id, _), freq_mhz)| CoreSnapshot {
                         id: *id,
                         kind: self.core_kind(*id),
-                        usage: CpuUsage::default(),
+                        usage: zero_linux_cpu_usage(),
                         freq_mhz,
                     })
                     .collect();
-                (CpuUsage::default(), cores, None, None)
+                (zero_linux_cpu_usage(), cores, None, None)
             };
 
         let procs_running = curr.procs_running;
@@ -871,7 +913,10 @@ impl CpuCollector {
         let (total, usages) = if let Some(ref prev) = self.prev_mach {
             diff_mach_cpu_ticks(prev, &curr)
         } else {
-            (CpuUsage::default(), vec![CpuUsage::default(); curr.len()])
+            (
+                zero_macos_cpu_usage(),
+                vec![zero_macos_cpu_usage(); curr.len()],
+            )
         };
         let cores = usages
             .into_iter()
@@ -1014,19 +1059,19 @@ procs_blocked 1
         };
         let usage = diff_cpu_jiffies(prev, curr);
         assert!((usage.total_pct - 55.0).abs() < 0.01);
-        assert!((usage.user_pct - 30.0).abs() < 0.01);
-        assert!((usage.nice_pct - 5.0).abs() < 0.01);
-        assert!((usage.system_pct - 10.0).abs() < 0.01);
-        assert!((usage.iowait_pct - 5.0).abs() < 0.01);
-        assert!((usage.irq_pct - 2.0).abs() < 0.01);
-        assert!((usage.softirq_pct - 3.0).abs() < 0.01);
-        assert!((usage.steal_pct - 5.0).abs() < 0.01);
+        assert!((usage.user_pct.unwrap() - 30.0).abs() < 0.01);
+        assert!((usage.nice_pct.unwrap() - 5.0).abs() < 0.01);
+        assert!((usage.system_pct.unwrap() - 10.0).abs() < 0.01);
+        assert!((usage.iowait_pct.unwrap() - 5.0).abs() < 0.01);
+        assert!((usage.irq_pct.unwrap() - 2.0).abs() < 0.01);
+        assert!((usage.softirq_pct.unwrap() - 3.0).abs() < 0.01);
+        assert!((usage.steal_pct.unwrap() - 5.0).abs() < 0.01);
         assert!((usage.idle_pct - 40.0).abs() < 0.01);
 
-        // Zero delta returns all zeroes.
-        assert_eq!(diff_cpu_jiffies(curr, curr), CpuUsage::default());
+        // Zero delta returns zeroed Linux counters preserving key presence.
+        assert_eq!(diff_cpu_jiffies(curr, curr), zero_linux_cpu_usage());
         // Counter decrease clamps cleanly without panicking or wrapping.
-        assert_eq!(diff_cpu_jiffies(curr, prev), CpuUsage::default());
+        assert_eq!(diff_cpu_jiffies(curr, prev), zero_linux_cpu_usage());
     }
 
     #[test]
@@ -1071,10 +1116,21 @@ cpu MHz\t\t: 2100.123
         // Core 0 deltas: u=20, s=10, i=69, n=0 => total=99 (use clean numbers on core 1: u=20,s=10,i=60,n=10 => total=100)
         let (total, cores) = diff_mach_cpu_ticks(&prev, &curr);
         assert_eq!(cores.len(), 2);
-        assert!((cores[0].user_pct - (20.0 / 99.0 * 100.0)).abs() < 0.05);
+        assert!((cores[0].user_pct.unwrap() - (20.0 / 99.0 * 100.0)).abs() < 0.05);
+        assert!(cores[0].system_pct.is_some());
+        assert!(cores[0].nice_pct.is_some());
+        assert_eq!(cores[0].iowait_pct, None);
+        assert_eq!(cores[0].irq_pct, None);
+        assert_eq!(cores[0].softirq_pct, None);
+        assert_eq!(cores[0].steal_pct, None);
         assert!((cores[1].total_pct - 40.0).abs() < 0.05);
-        assert!((cores[1].nice_pct - 10.0).abs() < 0.05);
+        assert!((cores[1].nice_pct.unwrap() - 10.0).abs() < 0.05);
         assert!(total.total_pct > 30.0 && total.total_pct < 40.0);
+        assert_eq!(total.iowait_pct, None);
+        assert_eq!(total.irq_pct, None);
+        assert_eq!(total.softirq_pct, None);
+        assert_eq!(total.steal_pct, None);
+        assert_eq!(diff_mach_cpu_ticks(&curr, &curr).0, zero_macos_cpu_usage());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1092,6 +1148,64 @@ cpu MHz\t\t: 2100.123
         assert_eq!(s1.cores.len(), topo.logical_cores);
         assert_eq!(s2.cores.len(), topo.logical_cores);
         assert!((0.0..=100.0).contains(&s2.total.total_pct));
+        #[cfg(target_os = "macos")]
+        for sample in [&s1, &s2] {
+            assert!(sample.total.user_pct.is_some());
+            assert!(sample.total.nice_pct.is_some());
+            assert!(sample.total.system_pct.is_some());
+            assert_eq!(sample.total.iowait_pct, None);
+            assert_eq!(sample.total.irq_pct, None);
+            assert_eq!(sample.total.softirq_pct, None);
+            assert_eq!(sample.total.steal_pct, None);
+        }
+        #[cfg(target_os = "linux")]
+        for sample in [&s1, &s2] {
+            assert!(sample.total.user_pct.is_some());
+            assert!(sample.total.nice_pct.is_some());
+            assert!(sample.total.system_pct.is_some());
+            assert!(sample.total.iowait_pct.is_some());
+            assert!(sample.total.irq_pct.is_some());
+            assert!(sample.total.softirq_pct.is_some());
+            assert!(sample.total.steal_pct.is_some());
+        }
+    }
+
+    #[test]
+    fn cpu_usage_serialization_omits_none_fields() {
+        let linux_keys = crate::live::tests::serialized_struct_keys(&zero_linux_cpu_usage());
+        assert_eq!(
+            linux_keys,
+            vec![
+                "total_pct",
+                "user_pct",
+                "nice_pct",
+                "system_pct",
+                "iowait_pct",
+                "irq_pct",
+                "softirq_pct",
+                "steal_pct",
+                "idle_pct",
+            ]
+        );
+
+        let mac_keys = crate::live::tests::serialized_struct_keys(&zero_macos_cpu_usage());
+        assert_eq!(
+            mac_keys,
+            vec![
+                "total_pct",
+                "user_pct",
+                "nice_pct",
+                "system_pct",
+                "idle_pct"
+            ]
+        );
+
+        let minimal_keys = crate::live::tests::serialized_struct_keys(&CpuUsage {
+            total_pct: 42.0,
+            idle_pct: 58.0,
+            ..CpuUsage::default()
+        });
+        assert_eq!(minimal_keys, vec!["total_pct", "idle_pct"]);
     }
 
     #[test]
