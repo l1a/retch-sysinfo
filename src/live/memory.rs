@@ -33,17 +33,32 @@ pub struct MemorySnapshot {
     pub available_bytes: u64,
     /// Completely unused physical RAM in bytes.
     pub free_bytes: u64,
-    /// Page cache memory in bytes.
-    pub cached_bytes: u64,
-    /// Kernel buffer cache memory in bytes.
-    pub buffers_bytes: u64,
-    /// Reclaimable kernel slab memory in bytes.
-    pub slab_reclaimable_bytes: u64,
+    /// Page cache / cached files memory in bytes, when reported by the OS (Linux `Cached`, macOS `external + purgeable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_bytes: Option<u64>,
+    /// Kernel buffer cache memory in bytes, when reported by the OS (Linux `Buffers`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffers_bytes: Option<u64>,
+    /// Reclaimable kernel slab memory in bytes, when reported by the OS (Linux `SReclaimable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slab_reclaimable_bytes: Option<u64>,
+    /// Non-purgeable application memory in bytes, when reported by the OS (macOS `internal - purgeable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_bytes: Option<u64>,
+    /// Kernel-wired non-pageable physical memory in bytes, when reported by the OS (macOS `wire_count`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wired_bytes: Option<u64>,
+    /// Memory occupied by the OS VM compressor in bytes, when reported by the OS (macOS `compressor_page_count`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compressed_bytes: Option<u64>,
     /// Recently used memory (`Active`), when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_bytes: Option<u64>,
     /// Less recently used memory (`Inactive`), when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inactive_bytes: Option<u64>,
     /// Shared memory (`Shmem`), when reported by the OS.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_bytes: Option<u64>,
     /// Total configured swap space in bytes.
     pub swap_total_bytes: u64,
@@ -59,9 +74,9 @@ pub(crate) fn parse_proc_meminfo(content: &str) -> MemorySnapshot {
     let mut total_kib = 0u64;
     let mut free_kib = 0u64;
     let mut avail_kib: Option<u64> = None;
-    let mut buffers_kib = 0u64;
-    let mut cached_kib = 0u64;
-    let mut sreclaimable_kib = 0u64;
+    let mut buffers_kib: Option<u64> = None;
+    let mut cached_kib: Option<u64> = None;
+    let mut sreclaimable_kib: Option<u64> = None;
     let mut active_kib: Option<u64> = None;
     let mut inactive_kib: Option<u64> = None;
     let mut shmem_kib: Option<u64> = None;
@@ -83,9 +98,9 @@ pub(crate) fn parse_proc_meminfo(content: &str) -> MemorySnapshot {
             "MemTotal" => total_kib = val,
             "MemFree" => free_kib = val,
             "MemAvailable" => avail_kib = Some(val),
-            "Buffers" => buffers_kib = val,
-            "Cached" => cached_kib = val,
-            "SReclaimable" => sreclaimable_kib = val,
+            "Buffers" => buffers_kib = Some(val),
+            "Cached" => cached_kib = Some(val),
+            "SReclaimable" => sreclaimable_kib = Some(val),
             "Active" => active_kib = Some(val),
             "Inactive" => inactive_kib = Some(val),
             "Shmem" => shmem_kib = Some(val),
@@ -98,16 +113,16 @@ pub(crate) fn parse_proc_meminfo(content: &str) -> MemorySnapshot {
     let to_bytes = |kib: u64| kib.saturating_mul(1024);
     let total_bytes = to_bytes(total_kib);
     let free_bytes = to_bytes(free_kib);
-    let buffers_bytes = to_bytes(buffers_kib);
-    let cached_bytes = to_bytes(cached_kib);
-    let slab_reclaimable_bytes = to_bytes(sreclaimable_kib);
+    let buffers_bytes = buffers_kib.map(to_bytes);
+    let cached_bytes = cached_kib.map(to_bytes);
+    let slab_reclaimable_bytes = sreclaimable_kib.map(to_bytes);
     let available_bytes = avail_kib
         .map(to_bytes)
         .unwrap_or_else(|| {
             free_bytes
-                .saturating_add(buffers_bytes)
-                .saturating_add(cached_bytes)
-                .saturating_add(slab_reclaimable_bytes)
+                .saturating_add(buffers_bytes.unwrap_or(0))
+                .saturating_add(cached_bytes.unwrap_or(0))
+                .saturating_add(slab_reclaimable_bytes.unwrap_or(0))
         })
         .min(total_bytes);
     let used_bytes = total_bytes.saturating_sub(available_bytes);
@@ -122,6 +137,9 @@ pub(crate) fn parse_proc_meminfo(content: &str) -> MemorySnapshot {
         cached_bytes,
         buffers_bytes,
         slab_reclaimable_bytes,
+        app_bytes: None,
+        wired_bytes: None,
+        compressed_bytes: None,
         active_bytes: active_kib.map(to_bytes),
         inactive_bytes: inactive_kib.map(to_bytes),
         shared_bytes: shmem_kib.map(to_bytes),
@@ -179,31 +197,86 @@ fn read_linux_zram() -> Vec<ZramSnapshot> {
     out
 }
 
-/// Converts macOS `vm_statistics64` page counts into `(active_bytes, inactive_bytes, cached_bytes)`.
+/// Raw page counts copied out of macOS `vm_statistics64`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacosVmCounts {
+    pub free: u64,
+    pub active: u64,
+    pub inactive: u64,
+    pub wired: u64,
+    pub speculative: u64,
+    pub purgeable: u64,
+    pub compressor: u64,
+    pub external: u64,
+    pub internal: u64,
+}
+
+/// Activity-Monitor-style disjoint macOS VM breakdown in bytes.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacosVmBreakdown {
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub app_bytes: u64,
+    pub wired_bytes: u64,
+    pub compressed_bytes: u64,
+    pub cached_bytes: u64,
+    pub active_bytes: u64,
+    pub inactive_bytes: u64,
+}
+
+/// Converts macOS `vm_statistics64` page counts into byte-granular disjoint VM categories.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn compute_macos_vm_breakdown(
     page_size: u64,
-    active_pages: u64,
-    inactive_pages: u64,
-    external_pages: u64,
-) -> (Option<u64>, Option<u64>, u64) {
+    counts: MacosVmCounts,
+) -> Option<MacosVmBreakdown> {
     if page_size == 0 {
-        return (None, None, 0);
+        return None;
     }
-    (
-        Some(active_pages.saturating_mul(page_size)),
-        Some(inactive_pages.saturating_mul(page_size)),
-        external_pages.saturating_mul(page_size),
-    )
+    let app_pages = counts.internal.saturating_sub(counts.purgeable);
+    let app_bytes = app_pages.saturating_mul(page_size);
+    let wired_bytes = counts.wired.saturating_mul(page_size);
+    let compressed_bytes = counts.compressor.saturating_mul(page_size);
+    let used_bytes = app_pages
+        .saturating_add(counts.wired)
+        .saturating_add(counts.compressor)
+        .saturating_mul(page_size);
+    let cached_bytes = counts
+        .external
+        .saturating_add(counts.purgeable)
+        .saturating_mul(page_size);
+    let available_bytes = counts
+        .active
+        .saturating_add(counts.inactive)
+        .saturating_add(counts.free)
+        .saturating_mul(page_size);
+    let free_bytes = counts
+        .free
+        .saturating_sub(counts.speculative)
+        .saturating_mul(page_size);
+    Some(MacosVmBreakdown {
+        used_bytes,
+        available_bytes,
+        free_bytes,
+        app_bytes,
+        wired_bytes,
+        compressed_bytes,
+        cached_bytes,
+        active_bytes: counts.active.saturating_mul(page_size),
+        inactive_bytes: counts.inactive.saturating_mul(page_size),
+    })
 }
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
-fn read_macos_vm_breakdown() -> (Option<u64>, Option<u64>, u64) {
+fn read_macos_vm_breakdown() -> Option<MacosVmBreakdown> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory-safety preconditions.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size <= 0 {
-        return (None, None, 0);
+        return None;
     }
     extern "C" {
         fn mach_port_deallocate(
@@ -214,7 +287,7 @@ fn read_macos_vm_breakdown() -> (Option<u64>, Option<u64>, u64) {
     // SAFETY: `mach_host_self()` returns a send right that is deallocated below.
     let host = unsafe { libc::mach_host_self() };
     if host == 0 {
-        return (None, None, 0);
+        return None;
     }
     let mut count = libc::HOST_VM_INFO64_COUNT;
     // SAFETY: `vm_statistics64` is plain integer data valid when zero-initialized.
@@ -233,13 +306,21 @@ fn read_macos_vm_breakdown() -> (Option<u64>, Option<u64>, u64) {
         mach_port_deallocate(libc::mach_task_self(), host);
     }
     if kr != libc::KERN_SUCCESS {
-        return (None, None, 0);
+        return None;
     }
     // Copy fields out by value because `libc::vm_statistics64` is `#[repr(packed(8))]`.
-    let active = u64::from(stat.active_count);
-    let inactive = u64::from(stat.inactive_count);
-    let external = u64::from(stat.external_page_count);
-    compute_macos_vm_breakdown(page_size as u64, active, inactive, external)
+    let counts = MacosVmCounts {
+        free: u64::from(stat.free_count),
+        active: u64::from(stat.active_count),
+        inactive: u64::from(stat.inactive_count),
+        wired: u64::from(stat.wire_count),
+        speculative: u64::from(stat.speculative_count),
+        purgeable: u64::from(stat.purgeable_count),
+        compressor: u64::from(stat.compressor_page_count),
+        external: u64::from(stat.external_page_count),
+        internal: u64::from(stat.internal_page_count),
+    };
+    compute_macos_vm_breakdown(page_size as u64, counts)
 }
 
 /// Stateful memory collector reusing `sysinfo::System` on non-Linux hosts and a scratch buffer on Linux.
@@ -283,21 +364,50 @@ impl MemoryCollector {
                 return MemorySnapshot::default();
             };
             sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::everything());
+            let total_bytes = sys.total_memory();
+            let swap_total_bytes = sys.total_swap();
+            let swap_used_bytes = sys.used_swap();
             #[cfg(target_os = "macos")]
-            let (active_bytes, inactive_bytes, cached_bytes) = read_macos_vm_breakdown();
+            {
+                if let Some(vm) = read_macos_vm_breakdown() {
+                    MemorySnapshot {
+                        total_bytes,
+                        used_bytes: vm.used_bytes.min(total_bytes),
+                        available_bytes: vm.available_bytes.min(total_bytes),
+                        free_bytes: vm.free_bytes.min(total_bytes),
+                        cached_bytes: Some(vm.cached_bytes),
+                        app_bytes: Some(vm.app_bytes),
+                        wired_bytes: Some(vm.wired_bytes),
+                        compressed_bytes: Some(vm.compressed_bytes),
+                        active_bytes: Some(vm.active_bytes),
+                        inactive_bytes: Some(vm.inactive_bytes),
+                        swap_total_bytes,
+                        swap_used_bytes,
+                        ..MemorySnapshot::default()
+                    }
+                } else {
+                    MemorySnapshot {
+                        total_bytes,
+                        used_bytes: sys.used_memory(),
+                        available_bytes: sys.available_memory(),
+                        free_bytes: sys.free_memory(),
+                        swap_total_bytes,
+                        swap_used_bytes,
+                        ..MemorySnapshot::default()
+                    }
+                }
+            }
             #[cfg(not(target_os = "macos"))]
-            let (active_bytes, inactive_bytes, cached_bytes) = (None, None, 0);
-            MemorySnapshot {
-                total_bytes: sys.total_memory(),
-                used_bytes: sys.used_memory(),
-                available_bytes: sys.available_memory(),
-                free_bytes: sys.free_memory(),
-                cached_bytes,
-                active_bytes,
-                inactive_bytes,
-                swap_total_bytes: sys.total_swap(),
-                swap_used_bytes: sys.used_swap(),
-                ..MemorySnapshot::default()
+            {
+                MemorySnapshot {
+                    total_bytes,
+                    used_bytes: sys.used_memory(),
+                    available_bytes: sys.available_memory(),
+                    free_bytes: sys.free_memory(),
+                    swap_total_bytes,
+                    swap_used_bytes,
+                    ..MemorySnapshot::default()
+                }
             }
         }
     }
@@ -327,9 +437,12 @@ SReclaimable:    1200000 kB
         assert_eq!(mem.available_bytes, 20_000_000 * 1024);
         assert_eq!(mem.used_bytes, 12_768_000 * 1024);
         assert_eq!(mem.free_bytes, 8_000_000 * 1024);
-        assert_eq!(mem.buffers_bytes, 500_000 * 1024);
-        assert_eq!(mem.cached_bytes, 9_000_000 * 1024);
-        assert_eq!(mem.slab_reclaimable_bytes, 1_200_000 * 1024);
+        assert_eq!(mem.buffers_bytes, Some(500_000 * 1024));
+        assert_eq!(mem.cached_bytes, Some(9_000_000 * 1024));
+        assert_eq!(mem.slab_reclaimable_bytes, Some(1_200_000 * 1024));
+        assert_eq!(mem.app_bytes, None);
+        assert_eq!(mem.wired_bytes, None);
+        assert_eq!(mem.compressed_bytes, None);
         assert_eq!(mem.active_bytes, Some(11_000_000 * 1024));
         assert_eq!(mem.inactive_bytes, Some(6_000_000 * 1024));
         assert_eq!(mem.shared_bytes, Some(400_000 * 1024));
@@ -373,14 +486,157 @@ SReclaimable:     50 kB
         assert!(mem.total_bytes > 0);
         assert!(mem.used_bytes <= mem.total_bytes);
         assert!(mem.available_bytes <= mem.total_bytes);
+        #[cfg(target_os = "macos")]
+        {
+            let app = mem.app_bytes.expect("macOS app_bytes");
+            let wired = mem.wired_bytes.expect("macOS wired_bytes");
+            let comp = mem.compressed_bytes.expect("macOS compressed_bytes");
+            assert!(mem.cached_bytes.is_some());
+            assert_eq!(mem.buffers_bytes, None);
+            assert_eq!(mem.slab_reclaimable_bytes, None);
+            assert_eq!(mem.shared_bytes, None);
+            assert_eq!(
+                app.saturating_add(wired)
+                    .saturating_add(comp)
+                    .min(mem.total_bytes),
+                mem.used_bytes
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(mem.buffers_bytes.is_some());
+            assert!(mem.cached_bytes.is_some());
+            assert!(mem.slab_reclaimable_bytes.is_some());
+            assert_eq!(mem.app_bytes, None);
+            assert_eq!(mem.wired_bytes, None);
+            assert_eq!(mem.compressed_bytes, None);
+        }
     }
 
     #[test]
     fn compute_macos_vm_breakdown_scales_pages_and_guards_zero() {
+        let counts = MacosVmCounts {
+            free: 6_125,
+            active: 466_552,
+            inactive: 463_505,
+            wired: 95_218,
+            speculative: 5_964,
+            purgeable: 38_225,
+            compressor: 90_096,
+            external: 494_653,
+            internal: 441_368,
+        };
+        let vm = compute_macos_vm_breakdown(16_384, counts).expect("macOS VM breakdown");
+        let app_pages = 441_368u64 - 38_225;
+        assert_eq!(vm.app_bytes, app_pages * 16_384);
+        assert_eq!(vm.wired_bytes, 95_218 * 16_384);
+        assert_eq!(vm.compressed_bytes, 90_096 * 16_384);
         assert_eq!(
-            compute_macos_vm_breakdown(16_384, 100, 50, 25),
-            (Some(1_638_400), Some(819_200), 409_600)
+            vm.used_bytes,
+            vm.app_bytes + vm.wired_bytes + vm.compressed_bytes
         );
-        assert_eq!(compute_macos_vm_breakdown(0, 100, 50, 25), (None, None, 0));
+        assert_eq!(vm.cached_bytes, (494_653 + 38_225) * 16_384);
+        assert_eq!(vm.available_bytes, (466_552 + 463_505 + 6_125) * 16_384);
+        assert_eq!(vm.free_bytes, (6_125 - 5_964) * 16_384);
+        assert_eq!(vm.active_bytes, 466_552 * 16_384);
+        assert_eq!(vm.inactive_bytes, 463_505 * 16_384);
+
+        // Guard purgeable > internal and speculative > free via saturating_sub.
+        let clamped = compute_macos_vm_breakdown(
+            4_096,
+            MacosVmCounts {
+                free: 10,
+                active: 20,
+                inactive: 30,
+                wired: 5,
+                speculative: 50,
+                purgeable: 100,
+                compressor: 4,
+                external: 12,
+                internal: 40,
+            },
+        )
+        .expect("clamped breakdown");
+        assert_eq!(clamped.app_bytes, 0);
+        assert_eq!(clamped.free_bytes, 0);
+        assert_eq!(clamped.used_bytes, (5 + 4) * 4_096);
+        assert_eq!(clamped.cached_bytes, (12 + 100) * 4_096);
+
+        assert_eq!(compute_macos_vm_breakdown(0, counts), None);
+    }
+
+    #[test]
+    fn memory_snapshot_serialization_omits_none_fields() {
+        let linux = parse_proc_meminfo(
+            "MemTotal: 1000 kB\nMemFree: 200 kB\nMemAvailable: 600 kB\nBuffers: 50 kB\nCached: 250 kB\nSReclaimable: 40 kB\nActive: 300 kB\nInactive: 100 kB\nShmem: 20 kB\nSwapTotal: 500 kB\nSwapFree: 400 kB\n",
+        );
+        let linux_keys = crate::live::tests::serialized_struct_keys(&linux);
+        for present in [
+            "cached_bytes",
+            "buffers_bytes",
+            "slab_reclaimable_bytes",
+            "active_bytes",
+            "inactive_bytes",
+            "shared_bytes",
+        ] {
+            assert!(
+                linux_keys.contains(&present),
+                "missing {present} in {linux_keys:?}"
+            );
+        }
+        for absent in ["app_bytes", "wired_bytes", "compressed_bytes"] {
+            assert!(
+                !linux_keys.contains(&absent),
+                "unexpected {absent} in {linux_keys:?}"
+            );
+        }
+
+        let mac = MemorySnapshot {
+            total_bytes: 16,
+            used_bytes: 10,
+            available_bytes: 6,
+            free_bytes: 1,
+            cached_bytes: Some(4),
+            app_bytes: Some(5),
+            wired_bytes: Some(3),
+            compressed_bytes: Some(2),
+            active_bytes: Some(6),
+            inactive_bytes: Some(4),
+            ..MemorySnapshot::default()
+        };
+        let mac_keys = crate::live::tests::serialized_struct_keys(&mac);
+        for present in [
+            "cached_bytes",
+            "app_bytes",
+            "wired_bytes",
+            "compressed_bytes",
+            "active_bytes",
+            "inactive_bytes",
+        ] {
+            assert!(
+                mac_keys.contains(&present),
+                "missing {present} in {mac_keys:?}"
+            );
+        }
+        for absent in ["buffers_bytes", "slab_reclaimable_bytes", "shared_bytes"] {
+            assert!(
+                !mac_keys.contains(&absent),
+                "unexpected {absent} in {mac_keys:?}"
+            );
+        }
+
+        let minimal_keys = crate::live::tests::serialized_struct_keys(&MemorySnapshot::default());
+        assert_eq!(
+            minimal_keys,
+            vec![
+                "total_bytes",
+                "used_bytes",
+                "available_bytes",
+                "free_bytes",
+                "swap_total_bytes",
+                "swap_used_bytes",
+                "zram",
+            ]
+        );
     }
 }

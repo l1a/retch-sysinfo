@@ -21,7 +21,7 @@ Standalone repository: [`l1a/retch-sysinfo`](https://github.com/l1a/retch-sysinf
   - **Graphics APIs & Hardware Codecs**: Vulkan, OpenGL and OpenCL versions from the installed loaders, plus hardware video decode/encode capabilities (`codec`).
   - **I/O & Process Telemetry**: Disk and network throughput plus top processes (`top`) sampled over the collection window, Linux Pressure Stall Information (`LiveMask::PRESSURE`, `PressureSnapshot`, `PsiResource`, `PsiAverages`), cgroup-derived `systemd_unit`/`container` metadata on `ProcessDetail`, and local timestamp formatting (`datetime`).
   - **Displays**: Multi-monitor resolution, refresh rates, and model/vendor names parsed from raw EDID binaries.
-  - **Memory & Storage**: RAM capacity/usage, swap, physical DIMM speeds/types (SMBIOS/dmidecode), physical disks, NVMe/SATA/HDD identification, Btrfs subvolumes, and ZFS pools.
+  - **Memory & Storage**: RAM capacity/usage (including Linux `cached_bytes`/`buffers_bytes`/`slab_reclaimable_bytes` and macOS Activity-Monitor-style `app_bytes`/`wired_bytes`/`compressed_bytes`/`cached_bytes` `Option<u64>` VM breakdowns), swap, physical DIMM speeds/types (SMBIOS/dmidecode), physical disks, NVMe/SATA/HDD identification, Btrfs subvolumes, and ZFS pools.
   - **Network & Wi-Fi**: Active default-route interface, local IPs, DNS domain/search scopes, Wi-Fi SSID/BSSID/channel/band/rate.
   - **Peripherals & Environment**: Audio servers/devices, Bluetooth controller status & connected devices, Battery health/cycle counts/live electricals (Linux, macOS, Windows), Power adapters & profiles (`power`), unprivileged live sensors (Linux `hwmon`/RAPL, macOS `AppleSMC`, Windows `PerfLib v2` ACPI thermal zones / `StorageDeviceTemperatureProperty` / `D3DKMT` GPU temps & fan RPMs / `GUID_DEVICE_ENERGY_METER` RAPL rails), Webcams/cameras, Gamepads/controllers, Input devices (Keyboards, Mice, Touchpads), TPM versions, Virtualization/containers/sandboxes (`virtualization`), and OS security posture (`security`: Secure Boot, SELinux/AppArmor, root LUKS/dm-crypt, SIP/FileVault, HVCI/BitLocker).
   - **Media & Player**: Active media player name, playback status, and track metadata (artist, title, album).
@@ -35,14 +35,14 @@ Add `retch-sysinfo` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-retch-sysinfo = "0.3"
+retch-sysinfo = "0.4"
 ```
 
 To depend only on the numeric live-telemetry engine without bundled C SQLite (used for Linux RPM package counting):
 
 ```toml
 [dependencies]
-retch-sysinfo = { version = "0.3", default-features = false, features = ["live"] }
+retch-sysinfo = { version = "0.4", default-features = false, features = ["live"] }
 ```
 
 ### Live Telemetry Example
@@ -104,7 +104,7 @@ This example is compiled as a doctest, so it cannot quietly stop compiling again
 | [`fetch`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/fetch/) | Core orchestrator (`SystemInfo`, `CollectOptions`, `CollectState`, `TempUnit`) |
 | [`gpu`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu/) | GPU model detection and VRAM reporting (`GpuInfo`, `detect_gpus`) |
 | [`gpu_api`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/gpu_api/) | Vulkan, OpenGL, and OpenCL API versions via the platform loaders (`GpuApis`, `detect_gpu_apis`) |
-| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`, `GpuEngineKind`, `GpuEngineSnapshot`, `GpuProcessKind`, `GpuProcessSnapshot`, `NpuLiveSnapshot`, `PressureSnapshot`, `PsiAverages`, `PsiResource`, `ProcessDetail`, `ProcessEnvVar`, `ProcessSocket`, `ProcessUnixSocket`, `SocketProtocol`, `SocketState`, `inspect_process`, `inspect_process_env`) |
+| [`live`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/live/) | Numeric, stateful live-telemetry engine behind feature `live` (`StaticHardware`, `LiveCollector`, `LiveMask`, `LiveSnapshot`, OS-accurate `Option` breakdown fields omitted from JSON when unsupported, `MemorySnapshot`, `CpuUsage`, `GpuEngineKind`, `GpuEngineSnapshot`, `GpuProcessKind`, `GpuProcessSnapshot`, `NpuLiveSnapshot`, `PressureSnapshot`, `PsiAverages`, `PsiResource`, `ProcessDetail`, `ProcessEnvVar`, `ProcessSocket`, `ProcessUnixSocket`, `SocketProtocol`, `SocketState`, `inspect_process`, `inspect_process_env`) |
 | [`media`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/media/) | Active media player and playback track metadata (`MediaInfo`, `detect_media`, `detect_media_info`) |
 | [`network`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/network/) | Network interfaces, active IP/interface, DNS, domain, and Wi-Fi link status (`NetworkInterface`, `detect_*`) |
 | [`weather`](https://docs.rs/retch-sysinfo/latest/retch_sysinfo/weather/) | Weather temperature units (`WeatherUnit`) |

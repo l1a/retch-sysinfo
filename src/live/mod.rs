@@ -11,7 +11,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! retch-sysinfo = { version = "0.3", default-features = false, features = ["live"] }
+//! retch-sysinfo = { version = "0.4", default-features = false, features = ["live"] }
 //! ```
 
 mod cpu;
@@ -476,6 +476,188 @@ mod tests {
 
     fn assert_serialize<T: Serialize>() {}
     fn assert_default<T: Default>() {}
+
+    #[derive(Debug)]
+    struct KeySerErr(String);
+
+    impl std::fmt::Display for KeySerErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for KeySerErr {}
+
+    impl serde::ser::Error for KeySerErr {
+        fn custom<T: std::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct StructKeyCollector(Vec<&'static str>);
+
+    impl serde::ser::SerializeStruct for StructKeyCollector {
+        type Ok = Vec<&'static str>;
+        type Error = KeySerErr;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            _value: &T,
+        ) -> Result<(), Self::Error> {
+            self.0.push(key);
+            Ok(())
+        }
+
+        fn skip_field(&mut self, _key: &'static str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(self.0)
+        }
+    }
+
+    struct StructKeyRecorder;
+
+    impl serde::Serializer for StructKeyRecorder {
+        type Ok = Vec<&'static str>;
+        type Error = KeySerErr;
+        type SerializeSeq = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTuple = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeMap = serde::ser::Impossible<Self::Ok, Self::Error>;
+        type SerializeStruct = StructKeyCollector;
+        type SerializeStructVariant = serde::ser::Impossible<Self::Ok, Self::Error>;
+
+        fn serialize_struct(
+            self,
+            _name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            Ok(StructKeyCollector(Vec::with_capacity(len)))
+        }
+
+        fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            Err(KeySerErr("expected struct".into()))
+        }
+    }
+
+    pub(crate) fn serialized_struct_keys<T: Serialize>(value: &T) -> Vec<&'static str> {
+        value
+            .serialize(StructKeyRecorder)
+            .expect("top-level value must serialize as a struct")
+    }
 
     #[test]
     fn public_live_types_implement_default() {
