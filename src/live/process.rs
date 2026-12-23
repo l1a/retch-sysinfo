@@ -578,6 +578,22 @@ fn send_signal_macos(
     }
 }
 
+/// Win32 `PROCESSENTRY32W` returned by `Process32FirstW` / `Process32NextW`.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+pub(crate) struct ProcessEntry32W {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub th32_default_heap_id: usize,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u16; 260],
+}
+
 #[cfg(target_os = "windows")]
 mod win_proc {
     use super::{ProcessSignal, SignalError};
@@ -706,9 +722,44 @@ mod win_proc {
             ppsmem_counters: *mut ProcessMemoryCounters,
             cb: u32,
         ) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, lppe: *mut super::ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, lppe: *mut super::ProcessEntry32W) -> i32;
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    pub(super) fn query_process_thread_counts() -> std::collections::HashMap<u32, u32> {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+        let mut counts = std::collections::HashMap::new();
+        // SAFETY: taking a process snapshot requires no handle arguments.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return counts;
+        }
+        let handle = OwnedHandle(raw);
+        let mut entry = super::ProcessEntry32W {
+            dw_size: std::mem::size_of::<super::ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        // SAFETY: `handle` is a valid toolhelp snapshot and `entry.dw_size` matches `sizeof(PROCESSENTRY32W)`.
+        let mut ok = unsafe { Process32FirstW(handle.0, &mut entry) };
+        while ok != 0 {
+            counts.insert(entry.th32_process_id, entry.cnt_threads);
+            // SAFETY: `handle` and `entry` remain valid for the duration of enumeration.
+            ok = unsafe { Process32NextW(handle.0, &mut entry) };
+        }
+        counts
     }
 
     struct OwnedHandle(*mut c_void);
@@ -3559,6 +3610,8 @@ impl ProcessCollector {
         let total_mem = sys.total_memory();
         let mut out = Vec::with_capacity(sys.processes().len());
         #[cfg(target_os = "windows")]
+        let thread_counts = win_proc::query_process_thread_counts();
+        #[cfg(target_os = "windows")]
         let mut live_keys = std::collections::HashSet::with_capacity(sys.processes().len());
 
         for (&pid_obj, proc_) in sys.processes() {
@@ -3628,6 +3681,9 @@ impl ProcessCollector {
                 mem_pct,
                 disk_read_bytes_per_sec,
                 disk_write_bytes_per_sec,
+                #[cfg(target_os = "windows")]
+                threads: thread_counts.get(&pid).copied().unwrap_or(0),
+                #[cfg(not(target_os = "windows"))]
                 threads: 0,
                 nice: None,
                 uptime_secs: proc_.run_time(),
@@ -4925,5 +4981,68 @@ Num       RefCount Protocol Flags    Type St Inode Path
 
         // Dumpable process owned by euid passes both checks.
         assert!(should_read_linux_proc_io(1000, Some(1000), || Some(1000)));
+    }
+
+    #[test]
+    fn process_entry32w_layout_matches_win32_abi() {
+        let usz = std::mem::size_of::<usize>();
+        assert_eq!(
+            std::mem::size_of::<ProcessEntry32W>(),
+            if usz == 8 { 568 } else { 556 }
+        );
+        assert_eq!(std::mem::offset_of!(ProcessEntry32W, th32_process_id), 8);
+        assert_eq!(
+            std::mem::offset_of!(ProcessEntry32W, cnt_threads),
+            if usz == 8 { 28 } else { 20 }
+        );
+        assert_eq!(
+            std::mem::offset_of!(ProcessEntry32W, sz_exe_file),
+            if usz == 8 { 44 } else { 36 }
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_live_telemetry_populates_cpu_memory_and_threads() {
+        let my_pid = std::process::id();
+        let counts = win_proc::query_process_thread_counts();
+        let my_threads = counts
+            .get(&my_pid)
+            .copied()
+            .expect("current PID must appear in Toolhelp32 snapshot");
+        assert!(my_threads >= 1);
+
+        let mut collector = crate::live::LiveCollector::new();
+        let mask = crate::live::LiveMask::CPU
+            | crate::live::LiveMask::MEMORY
+            | crate::live::LiveMask::PROCESSES;
+        let s1 = collector.sample_masked(mask);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let s2 = collector.sample_masked(mask);
+
+        for snap in [&s1, &s2] {
+            let cpu = snap.cpu.as_ref().expect("cpu snapshot present");
+            assert!(cpu.total.user_pct.is_some());
+            assert!(cpu.total.system_pct.is_some());
+            assert!(cpu.total.irq_pct.is_some());
+            assert!(cpu.total.softirq_pct.is_some());
+            assert_eq!(cpu.total.nice_pct, None);
+            assert_eq!(cpu.total.iowait_pct, None);
+            assert_eq!(cpu.total.steal_pct, None);
+
+            let mem = snap.memory.as_ref().expect("memory snapshot present");
+            assert!(mem.cached_bytes.is_some());
+            assert!(mem.free_bytes <= mem.available_bytes);
+            assert_eq!(mem.app_bytes, None);
+            assert_eq!(mem.wired_bytes, None);
+            assert_eq!(mem.compressed_bytes, None);
+        }
+
+        let procs = s2.processes.as_ref().expect("process list present");
+        let me = procs
+            .iter()
+            .find(|p| p.pid == my_pid)
+            .expect("current PID present in LiveCollector snapshot");
+        assert!(me.threads >= 1);
     }
 }

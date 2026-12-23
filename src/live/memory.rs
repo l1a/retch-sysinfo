@@ -322,6 +322,150 @@ fn read_macos_vm_breakdown(total_bytes: u64) -> Option<MacosVmBreakdown> {
     compute_macos_vm_breakdown(total_bytes, page_size as u64, counts)
 }
 
+/// Win32 `PERFORMANCE_INFORMATION` populated by `K32GetPerformanceInfo`.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WinPerformanceInfo {
+    pub cb: u32,
+    pub commit_total: usize,
+    pub commit_limit: usize,
+    pub commit_peak: usize,
+    pub physical_total: usize,
+    pub physical_available: usize,
+    pub system_cache: usize,
+    pub kernel_total: usize,
+    pub kernel_paged: usize,
+    pub kernel_nonpaged: usize,
+    pub page_size: usize,
+    pub handle_count: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
+}
+
+/// NT `SYSTEM_MEMORY_LIST_INFORMATION` returned by `NtQuerySystemInformation(80)`.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WinMemoryListInfo {
+    pub zero_page_count: usize,
+    pub free_page_count: usize,
+    pub modified_page_count: usize,
+    pub modified_no_write_page_count: usize,
+    pub bad_page_count: usize,
+    pub page_count_by_priority: [usize; 8],
+    pub repurposed_pages_by_priority: [usize; 8],
+    pub modified_page_count_page_file: usize,
+}
+
+/// Disjoint Windows physical memory breakdown derived from performance and memory-list counters.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WinMemoryBreakdown {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub cached_bytes: Option<u64>,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+}
+
+/// Computes disjoint Windows memory totals without double-counting `SystemCache`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_windows_memory_breakdown(
+    perf: &WinPerformanceInfo,
+    mem_list: Option<&WinMemoryListInfo>,
+) -> Option<WinMemoryBreakdown> {
+    let page_size = perf.page_size as u64;
+    if page_size == 0 || perf.physical_total == 0 {
+        return None;
+    }
+    let phys_total = perf.physical_total as u64;
+    let phys_avail = perf.physical_available as u64;
+    let total_bytes = phys_total.saturating_mul(page_size);
+    let available_bytes = phys_avail.saturating_mul(page_size).min(total_bytes);
+    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    let swap_total_bytes = (perf.commit_limit as u64)
+        .saturating_sub(phys_total)
+        .saturating_mul(page_size);
+    let swap_used_bytes = (perf.commit_total as u64)
+        .saturating_sub(phys_total)
+        .saturating_mul(page_size)
+        .min(swap_total_bytes);
+
+    let (cached_bytes, free_bytes) = if let Some(list) = mem_list {
+        let standby_pages = list
+            .page_count_by_priority
+            .iter()
+            .fold(0u64, |acc, &p| acc.saturating_add(p as u64));
+        let free_pages = (list.zero_page_count as u64).saturating_add(list.free_page_count as u64);
+        let cached = standby_pages.saturating_mul(page_size).min(available_bytes);
+        let free = free_pages
+            .saturating_mul(page_size)
+            .min(available_bytes.saturating_sub(cached));
+        (Some(cached), free)
+    } else {
+        (None, available_bytes)
+    };
+
+    Some(WinMemoryBreakdown {
+        total_bytes,
+        used_bytes,
+        available_bytes,
+        free_bytes,
+        cached_bytes,
+        swap_total_bytes,
+        swap_used_bytes,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_memory_breakdown() -> Option<WinMemoryBreakdown> {
+    const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetPerformanceInfo(
+            p_performance_information: *mut WinPerformanceInfo,
+            cb: u32,
+        ) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut perf = WinPerformanceInfo {
+        cb: std::mem::size_of::<WinPerformanceInfo>() as u32,
+        ..WinPerformanceInfo::default()
+    };
+    // SAFETY: `perf` is a valid writable `WinPerformanceInfo` with `cb` set to its byte size.
+    let ok = unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut mem_list = WinMemoryListInfo::default();
+    let mut ret_len = 0u32;
+    let list_sz = std::mem::size_of::<WinMemoryListInfo>() as u32;
+    // SAFETY: `mem_list` is valid writable storage of size `list_sz`.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&mut mem_list as *mut WinMemoryListInfo).cast(),
+            list_sz,
+            &mut ret_len,
+        )
+    };
+    let mem_list_opt = (status >= 0 && (ret_len as usize) >= list_sz as usize).then_some(&mem_list);
+    compute_windows_memory_breakdown(&perf, mem_list_opt)
+}
+
 /// Stateful memory collector reusing `sysinfo::System` on non-Linux hosts and a scratch buffer on Linux.
 pub(crate) struct MemoryCollector {
     #[cfg(target_os = "linux")]
@@ -357,7 +501,36 @@ impl MemoryCollector {
             snap
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(win) = read_windows_memory_breakdown() {
+                return MemorySnapshot {
+                    total_bytes: win.total_bytes,
+                    used_bytes: win.used_bytes,
+                    available_bytes: win.available_bytes,
+                    free_bytes: win.free_bytes,
+                    cached_bytes: win.cached_bytes,
+                    swap_total_bytes: win.swap_total_bytes,
+                    swap_used_bytes: win.swap_used_bytes,
+                    ..MemorySnapshot::default()
+                };
+            }
+            let Some(ref mut sys) = self.sys else {
+                return MemorySnapshot::default();
+            };
+            sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::everything());
+            MemorySnapshot {
+                total_bytes: sys.total_memory(),
+                used_bytes: sys.used_memory(),
+                available_bytes: sys.available_memory(),
+                free_bytes: sys.free_memory(),
+                swap_total_bytes: sys.total_swap(),
+                swap_used_bytes: sys.used_swap(),
+                ..MemorySnapshot::default()
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let Some(ref mut sys) = self.sys else {
                 return MemorySnapshot::default();
@@ -644,6 +817,85 @@ SReclaimable:     50 kB
                 "swap_used_bytes",
                 "zram",
             ]
+        );
+    }
+
+    #[test]
+    fn win_memory_structs_match_abi() {
+        let usz = std::mem::size_of::<usize>();
+        assert_eq!(
+            std::mem::size_of::<WinPerformanceInfo>(),
+            if usz == 8 { 104 } else { 56 }
+        );
+        assert_eq!(std::mem::offset_of!(WinPerformanceInfo, cb), 0);
+        assert_eq!(std::mem::offset_of!(WinPerformanceInfo, commit_total), usz);
+        assert_eq!(
+            std::mem::offset_of!(WinPerformanceInfo, handle_count),
+            11 * usz
+        );
+        assert_eq!(std::mem::size_of::<WinMemoryListInfo>(), 22 * usz);
+        assert_eq!(
+            std::mem::offset_of!(WinMemoryListInfo, page_count_by_priority),
+            5 * usz
+        );
+        assert_eq!(
+            std::mem::offset_of!(WinMemoryListInfo, modified_page_count_page_file),
+            21 * usz
+        );
+    }
+
+    #[test]
+    fn compute_windows_memory_breakdown_splits_standby_and_free_disjointly() {
+        let perf = WinPerformanceInfo {
+            cb: std::mem::size_of::<WinPerformanceInfo>() as u32,
+            physical_total: 1_000,
+            physical_available: 600,
+            commit_total: 1_050,
+            commit_limit: 1_500,
+            page_size: 4_096,
+            ..WinPerformanceInfo::default()
+        };
+        let mut list = WinMemoryListInfo {
+            zero_page_count: 100,
+            free_page_count: 50,
+            ..WinMemoryListInfo::default()
+        };
+        list.page_count_by_priority[5] = 400;
+        list.page_count_by_priority[1] = 50;
+
+        let bd = compute_windows_memory_breakdown(&perf, Some(&list)).expect("must compute");
+        assert_eq!(bd.total_bytes, 1_000 * 4_096);
+        assert_eq!(bd.available_bytes, 600 * 4_096);
+        assert_eq!(bd.used_bytes, 400 * 4_096);
+        assert_eq!(bd.cached_bytes, Some(450 * 4_096));
+        assert_eq!(bd.free_bytes, 150 * 4_096);
+        assert_eq!(
+            bd.used_bytes + bd.cached_bytes.unwrap() + bd.free_bytes,
+            bd.total_bytes
+        );
+        assert_eq!(bd.swap_total_bytes, 500 * 4_096);
+        assert_eq!(bd.swap_used_bytes, 50 * 4_096);
+
+        // Fallback when SystemMemoryListInformation is unavailable.
+        let fallback = compute_windows_memory_breakdown(&perf, None).expect("must compute");
+        assert_eq!(fallback.cached_bytes, None);
+        assert_eq!(fallback.free_bytes, fallback.available_bytes);
+
+        // Standby exceeding physical_available clamps cleanly without underflow.
+        let mut inflated = list;
+        inflated.page_count_by_priority[5] = 900;
+        let clamped = compute_windows_memory_breakdown(&perf, Some(&inflated)).expect("must clamp");
+        assert_eq!(clamped.cached_bytes, Some(clamped.available_bytes));
+        assert_eq!(clamped.free_bytes, 0);
+
+        // Invalid page size or total returns None.
+        let zero_ps = WinPerformanceInfo {
+            page_size: 0,
+            ..perf
+        };
+        assert_eq!(
+            compute_windows_memory_breakdown(&zero_ps, Some(&list)),
+            None
         );
     }
 }
