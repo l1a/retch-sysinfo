@@ -358,6 +358,13 @@ pub(crate) fn diff_win_context_switches(prev: u32, curr: u32, elapsed_secs: f64)
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetActiveProcessorGroupCount() -> u16;
+    fn GetActiveProcessorCount(group_number: u16) -> u32;
+}
+
+#[cfg(target_os = "windows")]
 #[link(name = "ntdll")]
 extern "system" {
     fn NtQuerySystemInformation(
@@ -366,10 +373,62 @@ extern "system" {
         system_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
+    fn NtQuerySystemInformationEx(
+        system_information_class: u32,
+        input_buffer: *const std::ffi::c_void,
+        input_buffer_length: u32,
+        system_information: *mut std::ffi::c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
 }
 
 #[cfg(target_os = "windows")]
-fn sample_win_cpu_perf(hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
+fn sample_win_cpu_perf_group(group: u16, hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    let elem_sz = std::mem::size_of::<WinCpuPerfInfo>();
+    let mut buf = vec![WinCpuPerfInfo::default(); hint_cores.max(1)];
+    let mut ret_len = 0u32;
+    let byte_len = (buf.len().saturating_mul(elem_sz)).min(u32::MAX as usize) as u32;
+    // SAFETY: `group` is a valid `u16` input selector and `buf` is a writable `WinCpuPerfInfo` slice.
+    let mut status = unsafe {
+        NtQuerySystemInformationEx(
+            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+            (&group as *const u16).cast(),
+            std::mem::size_of::<u16>() as u32,
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut ret_len,
+        )
+    };
+    if status == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 {
+        let needed = (ret_len as usize).div_ceil(elem_sz).max(1);
+        buf.resize(needed, WinCpuPerfInfo::default());
+        ret_len = 0;
+        let retry_len = (buf.len().saturating_mul(elem_sz)).min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` was resized to hold at least `ret_len` bytes of `WinCpuPerfInfo`.
+        status = unsafe {
+            NtQuerySystemInformationEx(
+                SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                (&group as *const u16).cast(),
+                std::mem::size_of::<u16>() as u32,
+                buf.as_mut_ptr().cast(),
+                retry_len,
+                &mut ret_len,
+            )
+        };
+    }
+    if status < 0 {
+        return None;
+    }
+    let count = ((ret_len as usize) / elem_sz).min(buf.len());
+    buf.truncate(count);
+    (!buf.is_empty()).then_some(buf)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_win_cpu_perf_single_group(hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
     const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
     let elem_sz = std::mem::size_of::<WinCpuPerfInfo>();
@@ -406,6 +465,29 @@ fn sample_win_cpu_perf(hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
     let count = ((ret_len as usize) / elem_sz).min(buf.len());
     buf.truncate(count);
     (!buf.is_empty()).then_some(buf)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_win_cpu_perf(hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
+    // SAFETY: `GetActiveProcessorGroupCount` has no preconditions.
+    let group_count = unsafe { GetActiveProcessorGroupCount() };
+    if group_count == 0 {
+        return None;
+    }
+    let mut all_cores = Vec::with_capacity(hint_cores.max(1));
+    for group in 0..group_count {
+        // SAFETY: `group` is in `0..group_count`.
+        let expected = unsafe { GetActiveProcessorCount(group) } as usize;
+        if let Some(mut group_cores) = sample_win_cpu_perf_group(group, expected.max(1)) {
+            all_cores.append(&mut group_cores);
+        } else if group_count == 1 {
+            return sample_win_cpu_perf_single_group(expected.max(hint_cores).max(1));
+        } else {
+            // Avoid returning partial processor groups on >64-core systems.
+            return None;
+        }
+    }
+    (!all_cores.is_empty()).then_some(all_cores)
 }
 
 #[cfg(target_os = "windows")]
@@ -1193,8 +1275,8 @@ impl CpuCollector {
         let curr_cs = sample_win_context_switches();
         let avg_freq_mhz = average_u64(freqs.iter().copied().flatten());
 
-        let (total, usages, interrupts_per_sec, context_switches_per_sec) =
-            if let Some((ref prev, prev_cs, prev_at)) = self.prev_win {
+        let (total, usages, interrupts_per_sec, context_switches_per_sec) = match self.prev_win {
+            Some((ref prev, prev_cs, prev_at)) if prev.len() == curr.len() => {
                 let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
                 let (total, usages, intr) = diff_win_cpu_perf(prev, &curr, elapsed);
                 let cs = match (prev_cs, curr_cs) {
@@ -1202,14 +1284,14 @@ impl CpuCollector {
                     _ => None,
                 };
                 (total, usages, intr, cs)
-            } else {
-                (
-                    zero_windows_cpu_usage(),
-                    vec![zero_windows_cpu_usage(); curr.len()],
-                    None,
-                    None,
-                )
-            };
+            }
+            _ => (
+                zero_windows_cpu_usage(),
+                vec![zero_windows_cpu_usage(); curr.len()],
+                None,
+                None,
+            ),
+        };
         let cores = usages
             .into_iter()
             .enumerate()
