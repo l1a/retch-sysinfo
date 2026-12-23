@@ -218,6 +218,225 @@ fn zero_macos_cpu_usage() -> CpuUsage {
     }
 }
 
+/// Raw per-core counters returned by `NtQuerySystemInformation(SystemProcessorPerformanceInformation)`.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WinCpuPerfInfo {
+    pub idle_time: i64,
+    pub kernel_time: i64,
+    pub user_time: i64,
+    pub dpc_time: i64,
+    pub interrupt_time: i64,
+    pub interrupt_count: u32,
+    pub _reserved: u32,
+}
+
+/// Returns a zeroed [`CpuUsage`] preserving the 4 supported Windows NT breakdown keys.
+#[cfg(any(target_os = "windows", test))]
+fn zero_windows_cpu_usage() -> CpuUsage {
+    CpuUsage {
+        total_pct: 0.0,
+        user_pct: Some(0.0),
+        nice_pct: None,
+        system_pct: Some(0.0),
+        iowait_pct: None,
+        irq_pct: Some(0.0),
+        softirq_pct: Some(0.0),
+        steal_pct: None,
+        idle_pct: 0.0,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn win_cpu_perf_deltas(prev: WinCpuPerfInfo, curr: WinCpuPerfInfo) -> (u64, u64, u64, u64, u64) {
+    let pos_delta = |c: i64, p: i64| c.saturating_sub(p).max(0) as u64;
+    let d_idle = pos_delta(curr.idle_time, prev.idle_time);
+    let d_kern = pos_delta(curr.kernel_time, prev.kernel_time);
+    let d_user = pos_delta(curr.user_time, prev.user_time);
+    let d_dpc_raw = pos_delta(curr.dpc_time, prev.dpc_time);
+    let d_int_raw = pos_delta(curr.interrupt_time, prev.interrupt_time);
+    // In Windows SPPI, `kernel_time` includes `idle_time`, `dpc_time`, and `interrupt_time`.
+    let busy_kern = d_kern.saturating_sub(d_idle);
+    let d_int = d_int_raw.min(busy_kern);
+    let d_dpc = d_dpc_raw.min(busy_kern.saturating_sub(d_int));
+    let d_sys = busy_kern.saturating_sub(d_int).saturating_sub(d_dpc);
+    (d_idle, d_user, d_sys, d_int, d_dpc)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn win_cpu_usage_from_sums(idle: u128, user: u128, sys: u128, irq: u128, dpc: u128) -> CpuUsage {
+    let busy = user
+        .saturating_add(sys)
+        .saturating_add(irq)
+        .saturating_add(dpc);
+    let total = busy.saturating_add(idle);
+    if total == 0 {
+        return zero_windows_cpu_usage();
+    }
+    let pct = |v: u128| ((v as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    CpuUsage {
+        total_pct: pct(busy),
+        user_pct: Some(pct(user)),
+        nice_pct: None,
+        system_pct: Some(pct(sys)),
+        iowait_pct: None,
+        irq_pct: Some(pct(irq)),
+        softirq_pct: Some(pct(dpc)),
+        steal_pct: None,
+        idle_pct: pct(idle),
+    }
+}
+
+/// Computes utilization breakdown for a single Windows logical core between two NT SPPI samples.
+#[cfg(test)]
+pub(crate) fn diff_win_cpu_perf_core(prev: WinCpuPerfInfo, curr: WinCpuPerfInfo) -> CpuUsage {
+    let (d_idle, d_user, d_sys, d_int, d_dpc) = win_cpu_perf_deltas(prev, curr);
+    win_cpu_usage_from_sums(
+        u128::from(d_idle),
+        u128::from(d_user),
+        u128::from(d_sys),
+        u128::from(d_int),
+        u128::from(d_dpc),
+    )
+}
+
+/// Computes aggregate/per-core CPU utilization and interrupt rate between two NT SPPI snapshots.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn diff_win_cpu_perf(
+    prev: &[WinCpuPerfInfo],
+    curr: &[WinCpuPerfInfo],
+    elapsed_secs: f64,
+) -> (CpuUsage, Vec<CpuUsage>, Option<f64>) {
+    let matched = prev.len().min(curr.len());
+    let mut sum_idle = 0u128;
+    let mut sum_user = 0u128;
+    let mut sum_sys = 0u128;
+    let mut sum_int = 0u128;
+    let mut sum_dpc = 0u128;
+    let mut sum_intr_count = 0u64;
+    let mut cores = Vec::with_capacity(curr.len());
+
+    for (idx, &c) in curr.iter().enumerate() {
+        if let Some(&p) = prev.get(idx) {
+            let (d_idle, d_user, d_sys, d_int, d_dpc) = win_cpu_perf_deltas(p, c);
+            sum_idle = sum_idle.saturating_add(u128::from(d_idle));
+            sum_user = sum_user.saturating_add(u128::from(d_user));
+            sum_sys = sum_sys.saturating_add(u128::from(d_sys));
+            sum_int = sum_int.saturating_add(u128::from(d_int));
+            sum_dpc = sum_dpc.saturating_add(u128::from(d_dpc));
+            sum_intr_count = sum_intr_count
+                .saturating_add(u64::from(c.interrupt_count.wrapping_sub(p.interrupt_count)));
+            cores.push(win_cpu_usage_from_sums(
+                u128::from(d_idle),
+                u128::from(d_user),
+                u128::from(d_sys),
+                u128::from(d_int),
+                u128::from(d_dpc),
+            ));
+        } else {
+            cores.push(zero_windows_cpu_usage());
+        }
+    }
+
+    let total = win_cpu_usage_from_sums(sum_idle, sum_user, sum_sys, sum_int, sum_dpc);
+    let intr_per_sec = if matched > 0 && elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+        Some(sum_intr_count as f64 / elapsed_secs)
+    } else {
+        None
+    };
+    (total, cores, intr_per_sec)
+}
+
+/// Computes Windows context switches per second from two `u32` counters with wrap handling.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn diff_win_context_switches(prev: u32, curr: u32, elapsed_secs: f64) -> Option<f64> {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return None;
+    }
+    Some(f64::from(curr.wrapping_sub(prev)) / elapsed_secs)
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut std::ffi::c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn sample_win_cpu_perf(hint_cores: usize) -> Option<Vec<WinCpuPerfInfo>> {
+    const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    let elem_sz = std::mem::size_of::<WinCpuPerfInfo>();
+    let mut buf = vec![WinCpuPerfInfo::default(); hint_cores.max(1)];
+    let mut ret_len = 0u32;
+    let byte_len = (buf.len().saturating_mul(elem_sz)).min(u32::MAX as usize) as u32;
+    // SAFETY: `buf` is a contiguous writable array of `WinCpuPerfInfo` with length `byte_len`.
+    let mut status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut ret_len,
+        )
+    };
+    if status == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 {
+        let needed = (ret_len as usize).div_ceil(elem_sz).max(1);
+        buf.resize(needed, WinCpuPerfInfo::default());
+        ret_len = 0;
+        let retry_len = (buf.len().saturating_mul(elem_sz)).min(u32::MAX as usize) as u32;
+        // SAFETY: `buf` was resized to hold at least `ret_len` bytes of `WinCpuPerfInfo`.
+        status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                retry_len,
+                &mut ret_len,
+            )
+        };
+    }
+    if status < 0 {
+        return None;
+    }
+    let count = ((ret_len as usize) / elem_sz).min(buf.len());
+    buf.truncate(count);
+    (!buf.is_empty()).then_some(buf)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_win_context_switches() -> Option<u32> {
+    const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
+    const CONTEXT_SWITCHES_OFFSET: usize = 0x128;
+    let mut buf = [0u64; 64];
+    let byte_len = std::mem::size_of_val(&buf) as u32;
+    let mut ret_len = 0u32;
+    // SAFETY: `buf` is 512 bytes of zeroed, 8-byte-aligned writable stack memory.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PERFORMANCE_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut ret_len,
+        )
+    };
+    if status < 0 || (ret_len as usize) < CONTEXT_SWITCHES_OFFSET + std::mem::size_of::<u32>() {
+        return None;
+    }
+    // SAFETY: `buf` is initialized `[u64; 64]` (512 bytes) and `CONTEXT_SWITCHES_OFFSET + 4 <= 512`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(&buf))
+    };
+    let field: [u8; 4] = bytes[CONTEXT_SWITCHES_OFFSET..CONTEXT_SWITCHES_OFFSET + 4]
+        .try_into()
+        .ok()?;
+    Some(u32::from_le_bytes(field))
+}
+
 /// Computes percentage CPU utilization between two `/proc/stat` counter samples.
 ///
 /// Counter decreases clamp to zero via `saturating_sub`, and zero elapsed deltas yield
@@ -754,13 +973,21 @@ pub(crate) struct CpuCollector {
     prev_mach: Option<Vec<[u32; 4]>>,
     #[cfg(target_os = "macos")]
     freq_sampler: Option<crate::macos_ffi::MacCpuFreqSampler>,
+    #[cfg(target_os = "windows")]
+    prev_win: Option<(Vec<WinCpuPerfInfo>, Option<u32>, std::time::Instant)>,
     #[cfg(not(target_os = "linux"))]
     sys: Option<sysinfo::System>,
 }
 
 impl CpuCollector {
     pub(crate) fn new(topology: &CpuTopology) -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let sys = sysinfo::System::new_with_specifics(
+            sysinfo::RefreshKind::nothing()
+                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_frequency()),
+        )
+        .ok();
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let sys = sysinfo::System::new_with_specifics(
             sysinfo::RefreshKind::nothing().with_cpu(
                 sysinfo::CpuRefreshKind::nothing()
@@ -780,6 +1007,8 @@ impl CpuCollector {
             prev_mach: None,
             #[cfg(target_os = "macos")]
             freq_sampler: crate::macos_ffi::MacCpuFreqSampler::open(),
+            #[cfg(target_os = "windows")]
+            prev_win: None,
             #[cfg(not(target_os = "linux"))]
             sys,
         }
@@ -794,13 +1023,17 @@ impl CpuCollector {
         {
             self.sample_macos()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            self.sample_windows()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             self.sample_sysinfo()
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn core_kind(&self, id: usize) -> CoreKind {
         self.per_core_kind
             .get(id)
@@ -936,6 +1169,65 @@ impl CpuCollector {
             avg_freq_mhz,
             context_switches_per_sec: None,
             interrupts_per_sec: None,
+            procs_running: None,
+            procs_blocked: None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sample_windows(&mut self) -> CpuSnapshot {
+        let freqs: Vec<Option<u64>> = if let Some(ref mut sys) = self.sys {
+            sys.refresh_cpu_specifics(sysinfo::CpuRefreshKind::nothing().with_frequency());
+            sys.cpus()
+                .iter()
+                .map(|c| (c.frequency() > 0).then_some(c.frequency()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hint_cores = self.per_core_kind.len().max(freqs.len());
+        let Some(curr) = sample_win_cpu_perf(hint_cores) else {
+            return self.sample_sysinfo();
+        };
+        let now = std::time::Instant::now();
+        let curr_cs = sample_win_context_switches();
+        let avg_freq_mhz = average_u64(freqs.iter().copied().flatten());
+
+        let (total, usages, interrupts_per_sec, context_switches_per_sec) =
+            if let Some((ref prev, prev_cs, prev_at)) = self.prev_win {
+                let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                let (total, usages, intr) = diff_win_cpu_perf(prev, &curr, elapsed);
+                let cs = match (prev_cs, curr_cs) {
+                    (Some(p), Some(c)) => diff_win_context_switches(p, c, elapsed),
+                    _ => None,
+                };
+                (total, usages, intr, cs)
+            } else {
+                (
+                    zero_windows_cpu_usage(),
+                    vec![zero_windows_cpu_usage(); curr.len()],
+                    None,
+                    None,
+                )
+            };
+        let cores = usages
+            .into_iter()
+            .enumerate()
+            .map(|(id, usage)| CoreSnapshot {
+                id,
+                kind: self.core_kind(id),
+                usage,
+                freq_mhz: freqs.get(id).copied().flatten(),
+            })
+            .collect();
+        self.prev_win = Some((curr, curr_cs, now));
+
+        CpuSnapshot {
+            total,
+            cores,
+            avg_freq_mhz,
+            context_switches_per_sec,
+            interrupts_per_sec,
             procs_running: None,
             procs_blocked: None,
         }
@@ -1206,6 +1498,110 @@ cpu MHz\t\t: 2100.123
             ..CpuUsage::default()
         });
         assert_eq!(minimal_keys, vec!["total_pct", "idle_pct"]);
+
+        let win_keys = crate::live::tests::serialized_struct_keys(&zero_windows_cpu_usage());
+        assert_eq!(
+            win_keys,
+            vec![
+                "total_pct",
+                "user_pct",
+                "system_pct",
+                "irq_pct",
+                "softirq_pct",
+                "idle_pct",
+            ]
+        );
+    }
+
+    #[test]
+    fn win_cpu_perf_info_layout_matches_nt_abi() {
+        assert_eq!(std::mem::size_of::<WinCpuPerfInfo>(), 48);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, idle_time), 0);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, kernel_time), 8);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, user_time), 16);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, dpc_time), 24);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, interrupt_time), 32);
+        assert_eq!(std::mem::offset_of!(WinCpuPerfInfo, interrupt_count), 40);
+    }
+
+    #[test]
+    fn diff_win_cpu_perf_computes_breakdown_wraps_and_clamps() {
+        let prev = [
+            WinCpuPerfInfo {
+                idle_time: 1_000,
+                kernel_time: 1_500,
+                user_time: 500,
+                dpc_time: 100,
+                interrupt_time: 50,
+                interrupt_count: u32::MAX - 9,
+                _reserved: 0,
+            },
+            WinCpuPerfInfo {
+                idle_time: 2_000,
+                kernel_time: 2_200,
+                user_time: 800,
+                dpc_time: 20,
+                interrupt_time: 10,
+                interrupt_count: 100,
+                _reserved: 0,
+            },
+        ];
+        let curr = [
+            // Core 0: idle +500, kernel +700 => busy_kern +200 (int +20, dpc +30, sys +150), user +300 => total +1000
+            WinCpuPerfInfo {
+                idle_time: 1_500,
+                kernel_time: 2_200,
+                user_time: 800,
+                dpc_time: 130,
+                interrupt_time: 70,
+                interrupt_count: 10, // wraps +20
+                _reserved: 0,
+            },
+            // Core 1: skewed DPC/IRQ exceeding busy_kern (+100) clamps cleanly without underflow.
+            WinCpuPerfInfo {
+                idle_time: 2_900,
+                kernel_time: 3_200,
+                user_time: 800,
+                dpc_time: 100,
+                interrupt_time: 80,
+                interrupt_count: 130, // +30
+                _reserved: 0,
+            },
+        ];
+        let c0 = diff_win_cpu_perf_core(prev[0], curr[0]);
+        assert!((c0.idle_pct - 50.0).abs() < 0.01);
+        assert!((c0.user_pct.unwrap() - 30.0).abs() < 0.01);
+        assert!((c0.system_pct.unwrap() - 15.0).abs() < 0.01);
+        assert!((c0.softirq_pct.unwrap() - 3.0).abs() < 0.01);
+        assert!((c0.irq_pct.unwrap() - 2.0).abs() < 0.01);
+        assert!((c0.total_pct - 50.0).abs() < 0.01);
+        assert_eq!(c0.nice_pct, None);
+        assert_eq!(c0.iowait_pct, None);
+        assert_eq!(c0.steal_pct, None);
+
+        let (total, cores, intr) = diff_win_cpu_perf(&prev, &curr, 0.5);
+        assert_eq!(cores.len(), 2);
+        // Core 1: idle +900, busy_kern +100 (int +70, dpc +80 clamped to 30, sys 0).
+        assert!((cores[1].irq_pct.unwrap() - 7.0).abs() < 0.01);
+        assert!((cores[1].softirq_pct.unwrap() - 3.0).abs() < 0.01);
+        assert!((cores[1].system_pct.unwrap() - 0.0).abs() < 0.01);
+        // Aggregate over total 2000 ticks: idle 1400 (70%), user 300 (15%), sys 150 (7.5%), irq 90 (4.5%), dpc 60 (3.0%).
+        assert!((total.idle_pct - 70.0).abs() < 0.01);
+        assert!((total.user_pct.unwrap() - 15.0).abs() < 0.01);
+        assert!((total.system_pct.unwrap() - 7.5).abs() < 0.01);
+        assert!((total.irq_pct.unwrap() - 4.5).abs() < 0.01);
+        assert!((total.softirq_pct.unwrap() - 3.0).abs() < 0.01);
+        assert_eq!(intr, Some(100.0)); // (20 + 30) / 0.5
+
+        // Zero-delta sample preserves all 4 Windows breakdown keys as Some(0.0).
+        let (zero_total, zero_cores, zero_intr) = diff_win_cpu_perf(&curr, &curr, 0.0);
+        assert_eq!(zero_total, zero_windows_cpu_usage());
+        assert_eq!(zero_cores[0], zero_windows_cpu_usage());
+        assert_eq!(zero_intr, None);
+
+        // Context switch u32 wraparound.
+        assert_eq!(diff_win_context_switches(u32::MAX - 4, 5, 0.5), Some(20.0));
+        assert_eq!(diff_win_context_switches(10, 20, 0.0), None);
     }
 
     #[test]
