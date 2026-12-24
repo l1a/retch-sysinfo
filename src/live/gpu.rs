@@ -224,29 +224,121 @@ pub(crate) fn read_intel_drm_clock_mhz(
     saw_zero.then_some(0)
 }
 
-/// Enumerates static hardware engine classes from `/sys/class/drm/<card>/engine/*`.
+#[cfg(any(target_os = "linux", test))]
+fn classify_amdgpu_ip_block(raw: &str) -> &'static [(GpuEngineKind, &'static str)] {
+    let lower = raw.trim().to_ascii_lowercase();
+    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit());
+    match base {
+        "gc" | "gfx" => &[
+            (GpuEngineKind::Graphics, "GFX"),
+            (GpuEngineKind::Compute, "Compute"),
+        ],
+        "sdma" => &[(GpuEngineKind::Copy, "Copy")],
+        "vpe" => &[(GpuEngineKind::VideoEnhance, "VPE")],
+        "vcn" => &[(GpuEngineKind::Video, "Media")],
+        "uvd" => &[(GpuEngineKind::VideoDecode, "Decode")],
+        "vce" => &[(GpuEngineKind::VideoEncode, "Encode")],
+        "jpeg" => &[(GpuEngineKind::Jpeg, "JPEG")],
+        _ => &[],
+    }
+}
+
+/// Enumerates static hardware engine classes from Linux DRM sysfs:
+/// Intel `i915` (`<card>/engine/*`), Intel `xe` (`<dev>/tile*/gt*/engines/*`),
+/// and AMD `amdgpu` (`<dev>/ip_discovery/die/*/*`).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn read_linux_static_gpu_engines(
     card_path: &std::path::Path,
+    dev_path: &std::path::Path,
 ) -> Vec<(GpuEngineKind, String)> {
-    let Ok(entries) = std::fs::read_dir(card_path.join("engine")) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
+    // Intel i915: /sys/class/drm/<card>/engine/*
+    if let Ok(entries) = std::fs::read_dir(card_path.join("engine")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let raw_name = std::fs::read_to_string(path.join("name"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+            if raw_name.is_empty() {
+                continue;
+            }
+            out.push(classify_drm_engine(&raw_name));
         }
-        let raw_name = std::fs::read_to_string(path.join("name"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
-        if raw_name.is_empty() {
-            continue;
+    }
+    // Intel xe: /sys/class/drm/<card>/device/tile*/gt*/engines/*
+    if let Ok(dev_entries) = std::fs::read_dir(dev_path) {
+        for tile_entry in dev_entries.flatten() {
+            let tile_name = tile_entry.file_name();
+            if !tile_name.to_string_lossy().starts_with("tile") {
+                continue;
+            }
+            let tile_path = tile_entry.path();
+            let Ok(gt_entries) = std::fs::read_dir(&tile_path) else {
+                continue;
+            };
+            for gt_entry in gt_entries.flatten() {
+                let gt_name = gt_entry.file_name();
+                if !gt_name.to_string_lossy().starts_with("gt") {
+                    continue;
+                }
+                let Ok(eng_entries) = std::fs::read_dir(gt_entry.path().join("engines")) else {
+                    continue;
+                };
+                for eng_entry in eng_entries.flatten() {
+                    if !eng_entry.path().is_dir() {
+                        continue;
+                    }
+                    let raw_name = eng_entry.file_name().to_string_lossy().into_owned();
+                    if raw_name.is_empty() {
+                        continue;
+                    }
+                    out.push(classify_drm_engine(&raw_name));
+                }
+            }
         }
-        out.push(classify_drm_engine(&raw_name));
+    }
+    // AMD amdgpu: /sys/class/drm/<card>/device/ip_discovery/die/*/*
+    if let Ok(die_entries) = std::fs::read_dir(dev_path.join("ip_discovery/die")) {
+        for die_entry in die_entries.flatten() {
+            let die_path = die_entry.path();
+            if !die_path.is_dir() {
+                continue;
+            }
+            let Ok(ip_entries) = std::fs::read_dir(&die_path) else {
+                continue;
+            };
+            for ip_entry in ip_entries.flatten() {
+                if !ip_entry.path().is_dir() {
+                    continue;
+                }
+                let ip_name = ip_entry.file_name().to_string_lossy().into_owned();
+                for &(kind, label) in classify_amdgpu_ip_block(&ip_name) {
+                    out.push((kind, label.to_string()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Collects sorted, deduplicated `(GpuEngineKind, label)` classes observed across all DRM
+/// `fdinfo` clients (including tick-0 and brand-new clients without a prior delta baseline).
+#[cfg(any(target_os = "linux", test))]
+fn collect_drm_client_engine_classes(
+    clients: &HashMap<DrmClientKey, DrmClientEngines>,
+) -> Vec<(GpuEngineKind, String)> {
+    let mut out = Vec::new();
+    for client in clients.values() {
+        for raw_name in client.engines.keys() {
+            out.push(classify_drm_engine(raw_name));
+        }
     }
     out.sort();
     out.dedup();
@@ -768,13 +860,15 @@ fn merge_linux_gpu_engines(
             });
         }
     }
+    let has_split_codec = engines.iter().any(|e| {
+        matches!(
+            e.kind,
+            GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode
+        )
+    }) || static_engines
+        .iter()
+        .any(|(k, _)| matches!(k, GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode));
     if let Some(v) = vcn_busy_pct.filter(|&v| v <= 100) {
-        let has_split_codec = engines.iter().any(|e| {
-            matches!(
-                e.kind,
-                GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode
-            )
-        });
         if let Some(existing) = engines.iter_mut().find(|e| e.kind == GpuEngineKind::Video) {
             if existing.util_pct < v as f32 {
                 existing.util_pct = v as f32;
@@ -797,6 +891,9 @@ fn merge_linux_gpu_engines(
         }
     }
     for (kind, name) in static_engines {
+        if *kind == GpuEngineKind::Video && has_split_codec {
+            continue;
+        }
         if !engines.iter().any(|e| e.kind == *kind && e.name == *name) {
             engines.push(GpuEngineSnapshot {
                 name: name.clone(),
@@ -809,12 +906,13 @@ fn merge_linux_gpu_engines(
     engines
 }
 
-/// Builds sorted NVML per-engine samples from core, encoder, and decoder percentages.
+/// Builds sorted NVML per-engine samples from core, encoder, decoder, and optional JPEG percentages.
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn build_nvml_gpu_engines(
     util_pct: Option<u32>,
     enc_pct: Option<u32>,
     dec_pct: Option<u32>,
+    jpg_pct: Option<u32>,
 ) -> Vec<GpuEngineSnapshot> {
     let mut out = Vec::new();
     if let Some(v) = util_pct.filter(|&v| v <= 100) {
@@ -835,6 +933,13 @@ fn build_nvml_gpu_engines(
         out.push(GpuEngineSnapshot {
             name: "Encode".to_string(),
             kind: GpuEngineKind::VideoEncode,
+            util_pct: v as f32,
+        });
+    }
+    if let Some(v) = jpg_pct.filter(|&v| v <= 100) {
+        out.push(GpuEngineSnapshot {
+            name: "JPEG".to_string(),
+            kind: GpuEngineKind::Jpeg,
             util_pct: v as f32,
         });
     }
@@ -1361,6 +1466,7 @@ struct ExtendedNvml {
         Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> std::ffi::c_int>,
     get_encoder_util: Option<FnGetCodecUtil>,
     get_decoder_util: Option<FnGetCodecUtil>,
+    get_jpg_util: Option<FnGetCodecUtil>,
     get_gfx_procs: Option<NvmlProcListFn>,
     get_compute_procs: Option<NvmlProcListFn>,
     get_mps_procs: Option<NvmlProcListFn>,
@@ -1392,6 +1498,10 @@ impl ExtendedNvml {
         });
         let get_decoder_util = dl::sym(lib, c"nvmlDeviceGetDecoderUtilization").map(|p| {
             // SAFETY: NVML C ABI `nvmlDeviceGetDecoderUtilization(dev, *mut util, *mut period_us)`.
+            unsafe { std::mem::transmute(p) }
+        });
+        let get_jpg_util = dl::sym(lib, c"nvmlDeviceGetJpgUtilization").map(|p| {
+            // SAFETY: NVML C ABI `nvmlDeviceGetJpgUtilization(dev, *mut util, *mut period_us)`.
             unsafe { std::mem::transmute(p) }
         });
         let get_gfx_procs = NvmlProcListFn::resolve(
@@ -1444,6 +1554,7 @@ impl ExtendedNvml {
             get_clock,
             get_encoder_util,
             get_decoder_util,
+            get_jpg_util,
             get_gfx_procs,
             get_compute_procs,
             get_mps_procs,
@@ -1553,6 +1664,11 @@ impl ExtendedNvml {
             // SAFETY: `dev` is valid and `util`/`period_us` are writable `u32` out-parameters.
             (unsafe { f(dev, &mut util, &mut period_us) } == 0 && util <= 100).then_some(util)
         });
+        let jpg_pct = self.get_jpg_util.and_then(|f| {
+            let (mut util, mut period_us) = (0u32, 0u32);
+            // SAFETY: `dev` is valid and `util`/`period_us` are writable `u32` out-parameters.
+            (unsafe { f(dev, &mut util, &mut period_us) } == 0 && util <= 100).then_some(util)
+        });
 
         if util_pct.is_none()
             && mem_bus_util_pct.is_none()
@@ -1563,6 +1679,7 @@ impl ExtendedNvml {
             && mem_clock_mhz.is_none()
             && enc_pct.is_none()
             && dec_pct.is_none()
+            && jpg_pct.is_none()
         {
             return None;
         }
@@ -1587,7 +1704,7 @@ impl ExtendedNvml {
             .unwrap_or_else(|| fallback_name.to_string());
 
         let mem_util_pct = compute_vram_util_pct(vram_used_bytes, vram_total_bytes);
-        let engines = build_nvml_gpu_engines(util_pct, enc_pct, dec_pct);
+        let engines = build_nvml_gpu_engines(util_pct, enc_pct, dec_pct, jpg_pct);
         let processes = if include_processes {
             self.query_processes(dev, last_seen_ts)
         } else {
@@ -1784,8 +1901,9 @@ impl GpuCollector {
             let now = std::time::Instant::now();
             let mut curr_fdinfo = self.drm_scanner.scan(include_processes, now);
             for (card_name, name, vendor, card_path, dev_path, slot) in active_non_nvidia {
-                let (fdinfo_engines, fdinfo_mem_bytes, fdinfo_processes) =
+                let (fdinfo_engines, fdinfo_observed_engines, fdinfo_mem_bytes, fdinfo_processes) =
                     if let Some(curr_clients) = curr_fdinfo.remove(&slot) {
+                        let observed = collect_drm_client_engine_classes(&curr_clients);
                         let prev_entry = self.prev_fdinfo.get(&slot);
                         let (engines, elapsed) = if let Some((prev_at, prev_clients)) = prev_entry {
                             let elapsed = now.saturating_duration_since(*prev_at).as_secs_f64();
@@ -1807,9 +1925,9 @@ impl GpuCollector {
                         };
                         let mem = compute_drm_memory_used_bytes(&curr_clients);
                         self.prev_fdinfo.insert(slot, (now, curr_clients));
-                        (engines, mem, processes)
+                        (engines, observed, mem, processes)
                     } else {
-                        (Vec::new(), None, Vec::new())
+                        (Vec::new(), Vec::new(), None, Vec::new())
                     };
                 out.push(read_linux_sysfs_gpu(
                     card_name,
@@ -1818,6 +1936,7 @@ impl GpuCollector {
                     &card_path,
                     &dev_path,
                     fdinfo_engines,
+                    fdinfo_observed_engines,
                     fdinfo_mem_bytes,
                     fdinfo_processes,
                 ));
@@ -1861,6 +1980,7 @@ impl GpuCollector {
                         Some("NVIDIA".to_string()),
                         &card_path,
                         &dev_path,
+                        Vec::new(),
                         Vec::new(),
                         None,
                         Vec::new(),
@@ -2009,6 +2129,7 @@ fn read_linux_sysfs_gpu(
     card_path: &std::path::Path,
     dev_path: &std::path::Path,
     fdinfo_engines: Vec<GpuEngineSnapshot>,
+    fdinfo_observed_engines: Vec<(GpuEngineKind, String)>,
     fdinfo_mem_bytes: Option<u64>,
     processes: Vec<GpuProcessSnapshot>,
 ) -> GpuLiveSnapshot {
@@ -2032,7 +2153,10 @@ fn read_linux_sysfs_gpu(
         .filter(|&u| u <= 100)
         .or_else(|| metrics_v3.as_ref().and_then(|m| m.average_vcn_activity));
     let jpeg_busy_pct = read_u32(dev_path.join("jpeg_busy_percent")).filter(|&u| u <= 100);
-    let static_engines = read_linux_static_gpu_engines(card_path);
+    let mut static_engines = read_linux_static_gpu_engines(card_path, dev_path);
+    static_engines.extend(fdinfo_observed_engines);
+    static_engines.sort();
+    static_engines.dedup();
     let engines = merge_linux_gpu_engines(
         fdinfo_engines,
         sysfs_util_pct,
@@ -2434,11 +2558,13 @@ drm-engine-capacity-video:\t2
         assert_eq!(merged[3].name, "JPEG");
         assert_eq!(merged[3].util_pct, 5.0);
 
-        let nvml = build_nvml_gpu_engines(Some(45), Some(15), Some(20));
-        assert_eq!(nvml.len(), 3);
+        let nvml = build_nvml_gpu_engines(Some(45), Some(15), Some(20), Some(8));
+        assert_eq!(nvml.len(), 4);
         assert_eq!(nvml[0].name, "GFX");
         assert_eq!(nvml[1].name, "Decode");
         assert_eq!(nvml[2].name, "Encode");
+        assert_eq!(nvml[3].name, "JPEG");
+        assert_eq!(nvml[3].util_pct, 8.0);
 
         let mac = build_macos_gpu_engines(Some(60), Some(22));
         assert_eq!(mac.len(), 2);
@@ -2661,7 +2787,7 @@ drm-engine-video-enhance:\t0 ns
         let empty_dev = empty_card.join("device");
         std::fs::create_dir_all(&empty_dev).unwrap();
         assert_eq!(read_intel_drm_clock_mhz(&empty_card, &empty_dev), None);
-        assert!(read_linux_static_gpu_engines(&empty_card).is_empty());
+        assert!(read_linux_static_gpu_engines(&empty_card, &empty_dev).is_empty());
 
         // Active RC6 idle (0 MHz) -> Some(0), positive overrides 0.
         let rc6_card = base.join("rc6");
@@ -2673,12 +2799,25 @@ drm-engine-video-enhance:\t0 ns
         std::fs::write(rc6_card.join("gt_cur_freq_mhz"), "350\n").unwrap();
         assert_eq!(read_intel_drm_clock_mhz(&rc6_card, &rc6_dev), Some(350));
 
-        // Intel xe layout.
+        // Intel xe layout (clocks + tile0/gt0/engines).
         let xe_card = base.join("xe");
         let xe_dev = xe_card.join("device");
         std::fs::create_dir_all(xe_dev.join("tile0/gt0/freq0")).unwrap();
         std::fs::write(xe_dev.join("tile0/gt0/freq0/act_freq"), "800\n").unwrap();
         assert_eq!(read_intel_drm_clock_mhz(&xe_card, &xe_dev), Some(800));
+        for eng in ["rcs", "bcs", "vcs", "vecs", "ccs"] {
+            std::fs::create_dir_all(xe_dev.join("tile0/gt0/engines").join(eng)).unwrap();
+        }
+        assert_eq!(
+            read_linux_static_gpu_engines(&xe_card, &xe_dev),
+            vec![
+                (GpuEngineKind::Graphics, "GFX".to_string()),
+                (GpuEngineKind::Compute, "Compute".to_string()),
+                (GpuEngineKind::Copy, "Copy".to_string()),
+                (GpuEngineKind::Video, "Media".to_string()),
+                (GpuEngineKind::VideoEnhance, "VPE".to_string()),
+            ]
+        );
 
         // Static i915 engine directory with duplicate video class (vcs0 + vcs1).
         for eng in ["bcs0", "rcs0", "vcs0", "vcs1", "vecs0"] {
@@ -2687,7 +2826,7 @@ drm-engine-video-enhance:\t0 ns
             std::fs::write(dir.join("name"), format!("{eng}\n")).unwrap();
         }
         assert_eq!(
-            read_linux_static_gpu_engines(&rc6_card),
+            read_linux_static_gpu_engines(&rc6_card, &rc6_dev),
             vec![
                 (GpuEngineKind::Graphics, "GFX".to_string()),
                 (GpuEngineKind::Copy, "Copy".to_string()),
@@ -2696,7 +2835,91 @@ drm-engine-video-enhance:\t0 ns
             ]
         );
 
+        // AMD amdgpu ip_discovery layout (ignores non-engine blocks like SMU, UMC, DCN).
+        let amd_card = base.join("amd");
+        let amd_dev = amd_card.join("device");
+        for ip in ["GC", "SDMA0", "SDMA1", "VCN", "VPE", "SMU", "UMC", "DCN"] {
+            std::fs::create_dir_all(amd_dev.join("ip_discovery/die/0").join(ip)).unwrap();
+        }
+        assert_eq!(
+            read_linux_static_gpu_engines(&amd_card, &amd_dev),
+            vec![
+                (GpuEngineKind::Graphics, "GFX".to_string()),
+                (GpuEngineKind::Compute, "Compute".to_string()),
+                (GpuEngineKind::Copy, "Copy".to_string()),
+                (GpuEngineKind::Video, "Media".to_string()),
+                (GpuEngineKind::VideoEnhance, "VPE".to_string()),
+            ]
+        );
+
+        // Legacy AMD UVD + VCE blocks map to split Decode / Encode.
+        let amd_old_card = base.join("amd_old");
+        let amd_old_dev = amd_old_card.join("device");
+        for ip in ["UVD", "VCE"] {
+            std::fs::create_dir_all(amd_old_dev.join("ip_discovery/die/0").join(ip)).unwrap();
+        }
+        assert_eq!(
+            read_linux_static_gpu_engines(&amd_old_card, &amd_old_dev),
+            vec![
+                (GpuEngineKind::VideoDecode, "Decode".to_string()),
+                (GpuEngineKind::VideoEncode, "Encode".to_string()),
+            ]
+        );
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_drm_clients_and_split_codec_suppress_redundant_media() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            (42, "1".to_string()),
+            DrmClientEngines {
+                engines: HashMap::from([
+                    ("gfx".to_string(), 100),
+                    ("vcn_dec0".to_string(), 0),
+                    ("vcn_enc0".to_string(), 0),
+                ]),
+                ..Default::default()
+            },
+        );
+        let observed = collect_drm_client_engine_classes(&clients);
+        assert_eq!(
+            observed,
+            vec![
+                (GpuEngineKind::Graphics, "GFX".to_string()),
+                (GpuEngineKind::VideoDecode, "Decode".to_string()),
+                (GpuEngineKind::VideoEncode, "Encode".to_string()),
+            ]
+        );
+
+        // When static_engines carries both Media (from VCN) and split Decode/Encode (from fdinfo),
+        // Media and vcn_busy_pct must both be suppressed so split engines are never duplicated.
+        let mut static_engines = vec![(GpuEngineKind::Video, "Media".to_string())];
+        static_engines.extend(observed);
+        static_engines.sort();
+        static_engines.dedup();
+        let merged = merge_linux_gpu_engines(Vec::new(), None, Some(35), None, &static_engines);
+        assert_eq!(
+            merged,
+            vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Decode".to_string(),
+                    kind: GpuEngineKind::VideoDecode,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Encode".to_string(),
+                    kind: GpuEngineKind::VideoEncode,
+                    util_pct: 0.0,
+                },
+            ]
+        );
     }
 
     #[test]
