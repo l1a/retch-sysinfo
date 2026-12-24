@@ -226,17 +226,76 @@ fn parse_hwmon_temp_c(path: &std::path::Path) -> Option<f32> {
     (c.is_finite() && (-100.0..=200.0).contains(&c)).then_some(c)
 }
 
+#[cfg(any(target_os = "linux", test))]
+struct RawHwmonFan {
+    reading: FanReading,
+    stem: String,
+    has_explicit_label: bool,
+}
+
+/// Coalesces duplicate Linux Dell WMI fan channels exposed by both `dell_ddv` and `dell_smm`.
+///
+/// Retains `dell_ddv`'s entry and label while borrowing `max_rpm` (and fallback label/RPM) from
+/// the matching `dell_smm` `fanN` channel. Leaves unmatched channels and other chips untouched.
+#[cfg(any(target_os = "linux", test))]
+fn coalesce_dell_wmi_fans(mut raw_fans: Vec<RawHwmonFan>) -> Vec<FanReading> {
+    let has_ddv = raw_fans.iter().any(|f| f.reading.chip == "dell_ddv");
+    let has_smm = raw_fans.iter().any(|f| f.reading.chip == "dell_smm");
+    if !(has_ddv && has_smm) {
+        return raw_fans.into_iter().map(|f| f.reading).collect();
+    }
+
+    let mut consumed = vec![false; raw_fans.len()];
+    for i in 0..raw_fans.len() {
+        if raw_fans[i].reading.chip != "dell_ddv" {
+            continue;
+        }
+        let match_idx = (0..raw_fans.len()).find(|&j| {
+            !consumed[j]
+                && raw_fans[j].reading.chip == "dell_smm"
+                && raw_fans[j].stem == raw_fans[i].stem
+        });
+        if let Some(j) = match_idx {
+            consumed[j] = true;
+            let smm_has_label = raw_fans[j].has_explicit_label;
+            let smm_label = raw_fans[j].reading.label.clone();
+            let smm_rpm = raw_fans[j].reading.rpm;
+            let smm_max = raw_fans[j].reading.max_rpm;
+            let ddv = &mut raw_fans[i];
+            if !ddv.has_explicit_label && smm_has_label {
+                ddv.reading.label = smm_label;
+            }
+            if ddv.reading.rpm == 0 && smm_rpm > 0 {
+                ddv.reading.rpm = smm_rpm;
+            }
+            ddv.reading.max_rpm = ddv
+                .reading
+                .max_rpm
+                .filter(|&m| m > 0)
+                .or_else(|| smm_max.filter(|&m| m > 0))
+                .or(ddv.reading.max_rpm)
+                .or(smm_max);
+        }
+    }
+
+    raw_fans
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, f)| (!consumed[idx]).then_some(f.reading))
+        .collect()
+}
+
 /// Scans a Linux `hwmon` directory tree (`hwmon*`), skipping runtime-suspended devices.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_hwmon_in(
     hwmon_root: &std::path::Path,
 ) -> (Vec<TempReading>, Vec<FanReading>, Vec<PowerReading>) {
     let mut temps = Vec::new();
-    let mut fans = Vec::new();
+    let mut raw_fans = Vec::new();
     let mut power = Vec::new();
 
     let Ok(entries) = std::fs::read_dir(hwmon_root) else {
-        return (temps, fans, power);
+        return (temps, Vec::new(), power);
     };
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -292,15 +351,20 @@ pub(crate) fn parse_hwmon_in(
                         else {
                             continue;
                         };
-                        let label = read_trimmed(&dir.join(format!("{stem}_label")))
-                            .unwrap_or_else(|| stem.to_string());
+                        let explicit_label = read_trimmed(&dir.join(format!("{stem}_label")));
+                        let has_explicit_label = explicit_label.is_some();
+                        let label = explicit_label.unwrap_or_else(|| stem.to_string());
                         let max_rpm = read_trimmed(&dir.join(format!("{stem}_max")))
                             .and_then(|s| s.parse::<u32>().ok());
-                        fans.push(FanReading {
-                            chip: chip.clone(),
-                            label,
-                            rpm,
-                            max_rpm,
+                        raw_fans.push(RawHwmonFan {
+                            reading: FanReading {
+                                chip: chip.clone(),
+                                label,
+                                rpm,
+                                max_rpm,
+                            },
+                            stem: stem.to_string(),
+                            has_explicit_label,
                         });
                     }
                 } else if let Some(idx) = stem.strip_prefix("power") {
@@ -371,6 +435,7 @@ pub(crate) fn parse_hwmon_in(
             .then_with(|| a.chip.cmp(&b.chip))
             .then_with(|| a.label.cmp(&b.label))
     });
+    let mut fans = coalesce_dell_wmi_fans(raw_fans);
     fans.sort_by(|a, b| a.chip.cmp(&b.chip).then_with(|| a.label.cmp(&b.label)));
     power.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.label.cmp(&b.label)));
     (temps, fans, power)
@@ -902,6 +967,167 @@ mod tests {
         assert_eq!(power.len(), 1);
         assert_eq!(power[0].label, "PPT");
         assert!((power[0].watts - 12.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn parse_hwmon_in_coalesces_dell_ddv_and_dell_smm_fans() {
+        let fwd_dir =
+            std::env::temp_dir().join(format!("retch-hwmon-dell-test-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fwd_dir);
+
+        let h5 = fwd_dir.join("hwmon5");
+        std::fs::create_dir_all(&h5).unwrap();
+        std::fs::write(h5.join("name"), "dell_ddv\n").unwrap();
+        std::fs::write(h5.join("fan1_input"), "2597\n").unwrap();
+        std::fs::write(h5.join("fan1_label"), "CPU Fan\n").unwrap();
+        std::fs::write(h5.join("fan2_input"), "2800\n").unwrap();
+        std::fs::write(h5.join("fan2_label"), "Video Fan\n").unwrap();
+
+        let h6 = fwd_dir.join("hwmon6");
+        std::fs::create_dir_all(&h6).unwrap();
+        std::fs::write(h6.join("name"), "dell_smm\n").unwrap();
+        std::fs::write(h6.join("fan1_input"), "2597\n").unwrap();
+        std::fs::write(h6.join("fan1_label"), "\n").unwrap();
+        std::fs::write(h6.join("fan1_max"), "4500\n").unwrap();
+        std::fs::write(h6.join("fan2_input"), "2800\n").unwrap();
+        std::fs::write(h6.join("fan2_max"), "5200\n").unwrap();
+        std::fs::write(h6.join("fan3_input"), "1900\n").unwrap();
+        std::fs::write(h6.join("fan3_max"), "4000\n").unwrap();
+
+        let h7 = fwd_dir.join("hwmon7");
+        std::fs::create_dir_all(&h7).unwrap();
+        std::fs::write(h7.join("name"), "amdgpu\n").unwrap();
+        std::fs::write(h7.join("fan1_input"), "1500\n").unwrap();
+        std::fs::write(h7.join("fan1_max"), "3200\n").unwrap();
+
+        let (_, fans, _) = parse_hwmon_in(&fwd_dir);
+        let _ = std::fs::remove_dir_all(&fwd_dir);
+
+        assert_eq!(fans.len(), 4);
+        assert_eq!(
+            fans,
+            vec![
+                FanReading {
+                    chip: "amdgpu".to_string(),
+                    label: "fan1".to_string(),
+                    rpm: 1500,
+                    max_rpm: Some(3200),
+                },
+                FanReading {
+                    chip: "dell_ddv".to_string(),
+                    label: "CPU Fan".to_string(),
+                    rpm: 2597,
+                    max_rpm: Some(4500),
+                },
+                FanReading {
+                    chip: "dell_ddv".to_string(),
+                    label: "Video Fan".to_string(),
+                    rpm: 2800,
+                    max_rpm: Some(5200),
+                },
+                FanReading {
+                    chip: "dell_smm".to_string(),
+                    label: "fan3".to_string(),
+                    rpm: 1900,
+                    max_rpm: Some(4000),
+                },
+            ]
+        );
+
+        // Reverse directory order (`dell_smm` before `dell_ddv`) produces identical result.
+        let rev_dir =
+            std::env::temp_dir().join(format!("retch-hwmon-dell-test-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rev_dir);
+
+        let r0 = rev_dir.join("hwmon0");
+        std::fs::create_dir_all(&r0).unwrap();
+        std::fs::write(r0.join("name"), "dell_smm\n").unwrap();
+        std::fs::write(r0.join("fan1_input"), "2597\n").unwrap();
+        std::fs::write(r0.join("fan1_max"), "4500\n").unwrap();
+
+        let r1 = rev_dir.join("hwmon1");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::write(r1.join("name"), "dell_ddv\n").unwrap();
+        std::fs::write(r1.join("fan1_input"), "2597\n").unwrap();
+        std::fs::write(r1.join("fan1_label"), "CPU Fan\n").unwrap();
+
+        let (_, rev_fans, _) = parse_hwmon_in(&rev_dir);
+        let _ = std::fs::remove_dir_all(&rev_dir);
+
+        assert_eq!(
+            rev_fans,
+            vec![FanReading {
+                chip: "dell_ddv".to_string(),
+                label: "CPU Fan".to_string(),
+                rpm: 2597,
+                max_rpm: Some(4500),
+            }]
+        );
+    }
+
+    #[test]
+    fn coalesce_dell_wmi_fans_handles_fallbacks_and_single_driver() {
+        // Fallback label, max_rpm=Some(0), and rpm=0 borrowed from dell_smm.
+        let merged = coalesce_dell_wmi_fans(vec![
+            RawHwmonFan {
+                reading: FanReading {
+                    chip: "dell_ddv".to_string(),
+                    label: "fan1".to_string(),
+                    rpm: 0,
+                    max_rpm: Some(0),
+                },
+                stem: "fan1".to_string(),
+                has_explicit_label: false,
+            },
+            RawHwmonFan {
+                reading: FanReading {
+                    chip: "dell_smm".to_string(),
+                    label: "Processor Fan".to_string(),
+                    rpm: 2400,
+                    max_rpm: Some(4500),
+                },
+                stem: "fan1".to_string(),
+                has_explicit_label: true,
+            },
+        ]);
+        assert_eq!(
+            merged,
+            vec![FanReading {
+                chip: "dell_ddv".to_string(),
+                label: "Processor Fan".to_string(),
+                rpm: 2400,
+                max_rpm: Some(4500),
+            }]
+        );
+
+        // Single-driver inputs remain untouched.
+        let smm_only = coalesce_dell_wmi_fans(vec![RawHwmonFan {
+            reading: FanReading {
+                chip: "dell_smm".to_string(),
+                label: "fan1".to_string(),
+                rpm: 2100,
+                max_rpm: Some(4500),
+            },
+            stem: "fan1".to_string(),
+            has_explicit_label: false,
+        }]);
+        assert_eq!(smm_only.len(), 1);
+        assert_eq!(smm_only[0].chip, "dell_smm");
+        assert_eq!(smm_only[0].max_rpm, Some(4500));
+
+        let ddv_only = coalesce_dell_wmi_fans(vec![RawHwmonFan {
+            reading: FanReading {
+                chip: "dell_ddv".to_string(),
+                label: "CPU Fan".to_string(),
+                rpm: 2100,
+                max_rpm: None,
+            },
+            stem: "fan1".to_string(),
+            has_explicit_label: true,
+        }]);
+        assert_eq!(ddv_only.len(), 1);
+        assert_eq!(ddv_only[0].chip, "dell_ddv");
+        assert_eq!(ddv_only[0].max_rpm, None);
     }
 
     #[test]
