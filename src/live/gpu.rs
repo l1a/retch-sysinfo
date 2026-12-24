@@ -225,7 +225,10 @@ pub(crate) fn read_intel_drm_clock_mhz(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_amdgpu_ip_block(raw: &str) -> &'static [(GpuEngineKind, &'static str)] {
+fn classify_amdgpu_ip_block(
+    raw: &str,
+    die_has_vce: bool,
+) -> &'static [(GpuEngineKind, &'static str)] {
     let lower = raw.trim().to_ascii_lowercase();
     let base = lower.trim_end_matches(|c: char| c.is_ascii_digit());
     match base {
@@ -236,7 +239,11 @@ fn classify_amdgpu_ip_block(raw: &str) -> &'static [(GpuEngineKind, &'static str
         "sdma" => &[(GpuEngineKind::Copy, "Copy")],
         "vpe" => &[(GpuEngineKind::VideoEnhance, "VPE")],
         "vcn" => &[(GpuEngineKind::Video, "Media")],
-        "uvd" => &[(GpuEngineKind::VideoDecode, "Decode")],
+        // In Linux `amdgpu_discovery.c`, `VCN_HWID` and `UVD_HWID` share ID 12 and
+        // `hw_id_names[]` names that directory `"UVD"`. Treat `UVD` as unified `Media`
+        // unless a sibling `VCE` block marks legacy split decode/encode silicon.
+        "uvd" if die_has_vce => &[(GpuEngineKind::VideoDecode, "Decode")],
+        "uvd" => &[(GpuEngineKind::Video, "Media")],
         "vce" => &[(GpuEngineKind::VideoEncode, "Encode")],
         "jpeg" => &[(GpuEngineKind::Jpeg, "JPEG")],
         _ => &[],
@@ -312,12 +319,19 @@ pub(crate) fn read_linux_static_gpu_engines(
             let Ok(ip_entries) = std::fs::read_dir(&die_path) else {
                 continue;
             };
-            for ip_entry in ip_entries.flatten() {
-                if !ip_entry.path().is_dir() {
-                    continue;
-                }
-                let ip_name = ip_entry.file_name().to_string_lossy().into_owned();
-                for &(kind, label) in classify_amdgpu_ip_block(&ip_name) {
+            let ip_names: Vec<String> = ip_entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            let die_has_vce = ip_names.iter().any(|n| {
+                n.trim()
+                    .to_ascii_lowercase()
+                    .trim_end_matches(|c: char| c.is_ascii_digit())
+                    == "vce"
+            });
+            for ip_name in &ip_names {
+                for &(kind, label) in classify_amdgpu_ip_block(ip_name, die_has_vce) {
                     out.push((kind, label.to_string()));
                 }
             }
@@ -860,20 +874,22 @@ fn merge_linux_gpu_engines(
             });
         }
     }
-    let has_split_codec = engines.iter().any(|e| {
+    let has_live_split_codec = engines.iter().any(|e| {
         matches!(
             e.kind,
             GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode
         )
-    }) || static_engines
-        .iter()
-        .any(|(k, _)| matches!(k, GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode));
+    });
+    let has_any_split_codec = has_live_split_codec
+        || static_engines
+            .iter()
+            .any(|(k, _)| matches!(k, GpuEngineKind::VideoDecode | GpuEngineKind::VideoEncode));
     if let Some(v) = vcn_busy_pct.filter(|&v| v <= 100) {
         if let Some(existing) = engines.iter_mut().find(|e| e.kind == GpuEngineKind::Video) {
             if existing.util_pct < v as f32 {
                 existing.util_pct = v as f32;
             }
-        } else if !has_split_codec {
+        } else if !has_live_split_codec {
             engines.push(GpuEngineSnapshot {
                 name: "Media".to_string(),
                 kind: GpuEngineKind::Video,
@@ -891,7 +907,7 @@ fn merge_linux_gpu_engines(
         }
     }
     for (kind, name) in static_engines {
-        if *kind == GpuEngineKind::Video && has_split_codec {
+        if *kind == GpuEngineKind::Video && has_any_split_codec {
             continue;
         }
         if !engines.iter().any(|e| e.kind == *kind && e.name == *name) {
@@ -2835,10 +2851,11 @@ drm-engine-video-enhance:\t0 ns
             ]
         );
 
-        // AMD amdgpu ip_discovery layout (ignores non-engine blocks like SMU, UMC, DCN).
+        // AMD amdgpu ip_discovery layout: real VCN-era GPUs expose `UVD` (shared HWID 12)
+        // without `VCE`, which must map to unified `Media`; ignores SMU, UMC, DCN.
         let amd_card = base.join("amd");
         let amd_dev = amd_card.join("device");
-        for ip in ["GC", "SDMA0", "SDMA1", "VCN", "VPE", "SMU", "UMC", "DCN"] {
+        for ip in ["GC", "SDMA0", "SDMA1", "UVD", "VPE", "SMU", "UMC", "DCN"] {
             std::fs::create_dir_all(amd_dev.join("ip_discovery/die/0").join(ip)).unwrap();
         }
         assert_eq!(
@@ -2893,15 +2910,16 @@ drm-engine-video-enhance:\t0 ns
             ]
         );
 
-        // When static_engines carries both Media (from VCN) and split Decode/Encode (from fdinfo),
-        // Media and vcn_busy_pct must both be suppressed so split engines are never duplicated.
+        // Static-only split Decode/Encode + static Media with no measured vcn_busy_pct suppresses
+        // duplicate static Media so only GFX, Decode, and Encode remain.
         let mut static_engines = vec![(GpuEngineKind::Video, "Media".to_string())];
         static_engines.extend(observed);
         static_engines.sort();
         static_engines.dedup();
-        let merged = merge_linux_gpu_engines(Vec::new(), None, Some(35), None, &static_engines);
+        let merged_static_only =
+            merge_linux_gpu_engines(Vec::new(), None, None, None, &static_engines);
         assert_eq!(
-            merged,
+            merged_static_only,
             vec![
                 GpuEngineSnapshot {
                     name: "GFX".to_string(),
@@ -2917,6 +2935,71 @@ drm-engine-video-enhance:\t0 ns
                     name: "Encode".to_string(),
                     kind: GpuEngineKind::VideoEncode,
                     util_pct: 0.0,
+                },
+            ]
+        );
+
+        // Static-only split Decode/Encode never drops a real measured vcn_busy_pct counter.
+        let merged_with_vcn =
+            merge_linux_gpu_engines(Vec::new(), None, Some(35), None, &static_engines);
+        assert_eq!(
+            merged_with_vcn,
+            vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Decode".to_string(),
+                    kind: GpuEngineKind::VideoDecode,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Encode".to_string(),
+                    kind: GpuEngineKind::VideoEncode,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Media".to_string(),
+                    kind: GpuEngineKind::Video,
+                    util_pct: 35.0,
+                },
+            ]
+        );
+
+        // Live split Decode/Encode engines DO suppress vcn_busy_pct and static Media.
+        let live_split = vec![
+            GpuEngineSnapshot {
+                name: "Decode".to_string(),
+                kind: GpuEngineKind::VideoDecode,
+                util_pct: 18.0,
+            },
+            GpuEngineSnapshot {
+                name: "Encode".to_string(),
+                kind: GpuEngineKind::VideoEncode,
+                util_pct: 12.0,
+            },
+        ];
+        let merged_live_split =
+            merge_linux_gpu_engines(live_split, None, Some(35), None, &static_engines);
+        assert_eq!(
+            merged_live_split,
+            vec![
+                GpuEngineSnapshot {
+                    name: "GFX".to_string(),
+                    kind: GpuEngineKind::Graphics,
+                    util_pct: 0.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Decode".to_string(),
+                    kind: GpuEngineKind::VideoDecode,
+                    util_pct: 18.0,
+                },
+                GpuEngineSnapshot {
+                    name: "Encode".to_string(),
+                    kind: GpuEngineKind::VideoEncode,
+                    util_pct: 12.0,
                 },
             ]
         );
