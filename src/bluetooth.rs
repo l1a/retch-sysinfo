@@ -169,13 +169,38 @@ pub fn detect_bluetooth() -> Option<String> {
     }
 }
 
+/// Maps macOS Darwin notification values for `com.apple.bluetooth.state` (`CBManagerState`)
+/// and `com.apple.bluetooth.power` to an optional radio power state.
+///
+/// `notify_get_state` returns `NOTIFY_STATUS_OK` with `state == 0` for unposted/nonexistent
+/// keys, so `power == 0` alone is indistinguishable from an absent key and must return `None`
+/// rather than a false `Off`. `com.apple.bluetooth.state` is self-authenticating because both
+/// definitive radio states are non-zero (`4` = `PoweredOff`, `5` = `PoweredOn`), while `0`
+/// (`Unknown` / unposted) falls through to check only an explicit non-zero `power == 1`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_bluetooth_notify_power(
+    state_val: Option<u64>,
+    power_val: Option<u64>,
+) -> Option<bool> {
+    match state_val {
+        Some(5) => Some(true),  // CBManagerStatePoweredOn
+        Some(4) => Some(false), // CBManagerStatePoweredOff
+        Some(0) | None => match power_val {
+            Some(1) => Some(true),
+            _ => None,
+        },
+        _ => None, // 1=Resetting, 2=Unsupported, 3=Unauthorized, or unknown
+    }
+}
+
 /// Formats the macOS Bluetooth line from the IOKit controller's power state, chipset, and
 /// connected devices enumerated from `IOBluetoothDevice`.
 ///
-/// `power` is `None` when the state cannot be read (macOS 26+ publishes no power property),
-/// and then **no state is printed at all**: the honest answer is unknown, and printing `Off`
-/// for a radio that is on is the asserting-something-false case NOTES §7.2 rules out. The
-/// controller name is `Apple <chipset>`, or `Apple Bluetooth` when no chipset string exists.
+/// `power` is `None` only when neither IOKit's `BluetoothControllerPowerIsOn` nor Darwin's
+/// `com.apple.bluetooth.{state,power}` notifications report a definitive radio state, and then
+/// **no state is printed at all**: the honest answer is unknown, and printing `Off` for a radio
+/// that is on is the asserting-something-false case NOTES §7.2 rules out. The controller name
+/// is `Apple <chipset>`, or `Apple Bluetooth` when no chipset string exists.
 #[cfg(any(target_os = "macos", test))]
 fn format_macos_bluetooth(
     power: Option<bool>,
@@ -531,6 +556,49 @@ mod tests {
         assert_eq!(
             parse_macos_bluetooth(sample_state_on),
             Some("On (Apple BCM_4388) - 0 connected".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_macos_bluetooth_notify_power() {
+        // Live macOS 27.3.1 observations across Control Center On -> Off -> On.
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(Some(5), Some(1)),
+            Some(true)
+        );
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(Some(4), Some(0)),
+            Some(false)
+        );
+
+        // Unposted / nonexistent keys return NOTIFY_STATUS_OK with 0: never emit false Off.
+        assert_eq!(parse_macos_bluetooth_notify_power(Some(0), Some(0)), None);
+        assert_eq!(parse_macos_bluetooth_notify_power(None, Some(0)), None);
+        assert_eq!(parse_macos_bluetooth_notify_power(None, None), None);
+
+        // Explicit non-zero power=1 when state is unposted/unknown still reports On.
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(Some(0), Some(1)),
+            Some(true)
+        );
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(None, Some(1)),
+            Some(true)
+        );
+
+        // Transitional/unsupported/unauthorized/unknown states must not be overridden by power.
+        for s in [1, 2, 3, 99] {
+            assert_eq!(parse_macos_bluetooth_notify_power(Some(s), Some(1)), None);
+        }
+
+        // Authoritative CBManagerState 4/5 win over stale power values.
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(Some(4), Some(1)),
+            Some(false)
+        );
+        assert_eq!(
+            parse_macos_bluetooth_notify_power(Some(5), Some(0)),
+            Some(true)
         );
     }
 
