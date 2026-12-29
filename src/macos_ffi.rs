@@ -2578,14 +2578,46 @@ unsafe fn enumerate_hid_usage(page: u32, usage: u32) -> Vec<String> {
 #[link(name = "IOBluetooth", kind = "framework")]
 extern "C" {}
 
+const NOTIFY_STATUS_OK: u32 = 0;
+
+/// Reads a Darwin notification state word via `libSystem` (`notify_register_check` +
+/// `notify_get_state`). Always cancels the token before returning. Note that an unposted key
+/// returns `Some(0)`, so callers must treat `0` as unknown rather than boolean `false`.
+fn read_darwin_notify_state(name: &std::ffi::CStr) -> Option<u64> {
+    extern "C" {
+        fn notify_register_check(name: *const std::ffi::c_char, out_token: *mut i32) -> u32;
+        fn notify_get_state(token: i32, state64: *mut u64) -> u32;
+        fn notify_cancel(token: i32) -> u32;
+    }
+    let mut token: i32 = 0;
+    // SAFETY: `name` is a valid NUL-terminated C string and `token` is a valid out-pointer.
+    if unsafe { notify_register_check(name.as_ptr(), &mut token) } != NOTIFY_STATUS_OK {
+        return None;
+    }
+    let mut state: u64 = 0;
+    // SAFETY: `token` was registered by `notify_register_check` above and `state` is valid.
+    let rc = unsafe { notify_get_state(token, &mut state) };
+    // SAFETY: `token` is a live notify token owned by this call and cancelled exactly once.
+    unsafe {
+        notify_cancel(token);
+    }
+    (rc == NOTIFY_STATUS_OK).then_some(state)
+}
+
+fn get_bluetooth_notify_power() -> Option<bool> {
+    let state = read_darwin_notify_state(c"com.apple.bluetooth.state");
+    let power = read_darwin_notify_state(c"com.apple.bluetooth.power");
+    crate::bluetooth::parse_macos_bluetooth_notify_power(state, power)
+}
+
 /// Return `(power_on, chipset, connected_devices)` from `IOBluetoothHCIController`,
 /// `IODeviceTree:/product` (`bluetooth-lea2` / `bluetooth-le`), and `IOBluetoothDevice`
 /// (`pairedDevices`).
 ///
-/// The power state is `None` when the controller does not publish
-/// `BluetoothControllerPowerIsOn`, which is the case on macOS 26 and later (the service there
-/// carries only `BluetoothTransportConnected`). Unknown is reported as unknown: until v0.20.16
-/// it was folded into `false`, so a Mac with Bluetooth on and devices connected read `Off`.
+/// Checks IOKit's `BluetoothControllerPowerIsOn` first; on macOS 26 and later (where the service
+/// carries only `BluetoothTransportConnected`), falls back to `libSystem`'s zero-subprocess,
+/// zero-TCC `notify_get_state` (`com.apple.bluetooth.state` / `com.apple.bluetooth.power`).
+/// Unknown is reported as `None` rather than folding into `false`.
 pub fn get_bluetooth_state() -> Option<(Option<bool>, Option<String>, Vec<String>)> {
     unsafe {
         let svc_name = CString::new("IOBluetoothHCIController").unwrap();
@@ -2597,7 +2629,8 @@ pub fn get_bluetooth_state() -> Option<(Option<bool>, Option<String>, Vec<String
         if service == MACH_PORT_NULL {
             return None;
         }
-        let power = iokit_property_as_bool(service, "BluetoothControllerPowerIsOn");
+        let power = iokit_property_as_bool(service, "BluetoothControllerPowerIsOn")
+            .or_else(get_bluetooth_notify_power);
         let mut chipset = iokit_property_as_string(service, "HardwareTransportCurrentSetting")
             .or_else(|| iokit_property_as_string(service, "ProductName"))
             .or_else(|| iokit_property_as_string(service, "ChipsetString"));
@@ -2618,43 +2651,47 @@ pub fn get_bluetooth_state() -> Option<(Option<bool>, Option<String>, Vec<String
 
         // Enumerate connected Bluetooth devices via `[IOBluetoothDevice pairedDevices]`.
         let mut connected = Vec::new();
-        let dev_cls = objc_getClass(c"IOBluetoothDevice".as_ptr());
-        if !dev_cls.is_null() {
-            let responds_sel = sel_registerName(c"respondsToSelector:".as_ptr());
-            let paired_sel = sel_registerName(c"pairedDevices".as_ptr());
-            if objc_msg_send_bool_sel(dev_cls, responds_sel, paired_sel) {
-                let devices_arr = objc_msg_send_id(dev_cls, paired_sel) as CFArrayRef;
-                if !devices_arr.is_null() {
-                    let is_conn_sel = sel_registerName(c"isConnected".as_ptr());
-                    let name_sel = sel_registerName(c"name".as_ptr());
-                    let bat_sel = sel_registerName(c"batteryPercentSingle".as_ptr());
-                    let count = CFArrayGetCount(devices_arr);
-                    for i in 0..count {
-                        let dev = CFArrayGetValueAtIndex(devices_arr, i) as *mut c_void;
-                        if dev.is_null() {
-                            continue;
-                        }
-                        if objc_msg_send_bool_sel(dev, responds_sel, is_conn_sel)
-                            && objc_msg_send_bool(dev, is_conn_sel)
-                            && objc_msg_send_bool_sel(dev, responds_sel, name_sel)
-                        {
-                            let name_ns = objc_msg_send_id(dev, name_sel) as CFStringRef;
-                            if let Some(name) = cf_string_to_rust(name_ns) {
-                                // `batteryPercentSingle` is a private IOBluetoothDevice selector;
-                                // guard with `respondsToSelector:` so devices or OS releases that
-                                // lack it never raise `NSInvalidArgumentException`.
-                                let bat = if objc_msg_send_bool_sel(dev, responds_sel, bat_sel) {
-                                    objc_msg_send_u8(dev, bat_sel)
-                                } else {
-                                    0
-                                };
-                                let entry = if (1..=100).contains(&bat) {
-                                    format!("{name} ({bat}%)")
-                                } else {
-                                    name
-                                };
-                                if !connected.contains(&entry) {
-                                    connected.push(entry);
+        if power != Some(false) {
+            let dev_cls = objc_getClass(c"IOBluetoothDevice".as_ptr());
+            if !dev_cls.is_null() {
+                let responds_sel = sel_registerName(c"respondsToSelector:".as_ptr());
+                let paired_sel = sel_registerName(c"pairedDevices".as_ptr());
+                if objc_msg_send_bool_sel(dev_cls, responds_sel, paired_sel) {
+                    let devices_arr = objc_msg_send_id(dev_cls, paired_sel) as CFArrayRef;
+                    if !devices_arr.is_null() {
+                        let is_conn_sel = sel_registerName(c"isConnected".as_ptr());
+                        let name_sel = sel_registerName(c"name".as_ptr());
+                        let bat_sel = sel_registerName(c"batteryPercentSingle".as_ptr());
+                        let count = CFArrayGetCount(devices_arr);
+                        for i in 0..count {
+                            let dev = CFArrayGetValueAtIndex(devices_arr, i) as *mut c_void;
+                            if dev.is_null() {
+                                continue;
+                            }
+                            if objc_msg_send_bool_sel(dev, responds_sel, is_conn_sel)
+                                && objc_msg_send_bool(dev, is_conn_sel)
+                                && objc_msg_send_bool_sel(dev, responds_sel, name_sel)
+                            {
+                                let name_ns = objc_msg_send_id(dev, name_sel) as CFStringRef;
+                                if let Some(name) = cf_string_to_rust(name_ns) {
+                                    // `batteryPercentSingle` is a private IOBluetoothDevice
+                                    // selector; guard with `respondsToSelector:` so devices or OS
+                                    // releases that lack it never raise
+                                    // `NSInvalidArgumentException`.
+                                    let bat = if objc_msg_send_bool_sel(dev, responds_sel, bat_sel)
+                                    {
+                                        objc_msg_send_u8(dev, bat_sel)
+                                    } else {
+                                        0
+                                    };
+                                    let entry = if (1..=100).contains(&bat) {
+                                        format!("{name} ({bat}%)")
+                                    } else {
+                                        name
+                                    };
+                                    if !connected.contains(&entry) {
+                                        connected.push(entry);
+                                    }
                                 }
                             }
                         }
@@ -5509,6 +5546,29 @@ pub(crate) fn total_mem_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_darwin_notify_state_unposted_key_never_reports_off() {
+        let val = read_darwin_notify_state(c"com.l1a.retch_sysinfo.nonexistent_test_key");
+        assert_eq!(val, Some(0));
+        assert_eq!(
+            crate::bluetooth::parse_macos_bluetooth_notify_power(val, val),
+            None
+        );
+    }
+
+    #[test]
+    fn test_live_macos_bluetooth_detection_matches_notify_state() {
+        let live = crate::bluetooth::detect_bluetooth();
+        if let Some(ref s) = live {
+            assert!(!s.is_empty());
+            match get_bluetooth_notify_power() {
+                Some(true) => assert!(s.starts_with("On ("), "expected 'On (...)', got: {s}"),
+                Some(false) => assert!(s.starts_with("Off ("), "expected 'Off (...)', got: {s}"),
+                None => {}
+            }
+        }
+    }
 
     #[test]
     fn test_parse_ipconfig_ssid() {
