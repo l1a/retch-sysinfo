@@ -5073,6 +5073,7 @@ pub(crate) struct MacProcDetailRaw {
     pub sockets: Vec<crate::live::ProcessSocket>,
     pub unix_sockets: Option<u32>,
     pub unix_socket_entries: Vec<crate::live::ProcessUnixSocket>,
+    pub sockets_readable: Option<bool>,
 }
 
 #[cfg(feature = "live")]
@@ -5241,6 +5242,7 @@ fn get_proc_fds_and_sockets(
     Vec<crate::live::ProcessSocket>,
     Option<u32>,
     Vec<crate::live::ProcessUnixSocket>,
+    Option<bool>,
 ) {
     const MAX_FDS: usize = 65_536;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
@@ -5248,19 +5250,35 @@ fn get_proc_fds_and_sockets(
     const SOCKINFO_TCP: i32 = 2;
     const SOCKINFO_UN: i32 = 3;
 
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    unsafe {
+        *libc::__error() = 0;
+    }
     // SAFETY: Passing a null buffer and size 0 asks `proc_pidinfo` for required buffer bytes.
     let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return (None, Vec::new(), None, Vec::new());
-    }
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    let needed_err = unsafe { *libc::__error() };
+    let needed_bytes = match crate::live::process::classify_macos_pidlistfds(needed, needed_err) {
+        crate::live::process::MacosFdListResult::Error => {
+            return (None, Vec::new(), None, Vec::new(), Some(false));
+        }
+        crate::live::process::MacosFdListResult::Empty => {
+            return (Some(0), Vec::new(), Some(0), Vec::new(), Some(true));
+        }
+        crate::live::process::MacosFdListResult::Bytes(n) => n,
+    };
     let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
     if entry_size == 0 {
-        return (None, Vec::new(), None, Vec::new());
+        return (None, Vec::new(), None, Vec::new(), Some(false));
     }
-    let fd_count_est = (needed as usize / entry_size).min(MAX_FDS);
+    let fd_count_est = (needed_bytes / entry_size).min(MAX_FDS);
     let cap = fd_count_est.saturating_add(16).min(MAX_FDS);
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
     let buf_bytes = (cap * entry_size) as libc::c_int;
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    unsafe {
+        *libc::__error() = 0;
+    }
     // SAFETY: `fds` has capacity for `cap` `proc_fdinfo` entries (`buf_bytes` writable bytes).
     let got = unsafe {
         libc::proc_pidinfo(
@@ -5271,16 +5289,31 @@ fn get_proc_fds_and_sockets(
             buf_bytes,
         )
     };
-    if got <= 0 {
-        return (Some(fd_count_est as u32), Vec::new(), None, Vec::new());
-    }
-    let actual = (got as usize / entry_size).min(cap);
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    let got_err = unsafe { *libc::__error() };
+    let got_bytes = match crate::live::process::classify_macos_pidlistfds(got, got_err) {
+        crate::live::process::MacosFdListResult::Error => {
+            return (
+                Some(fd_count_est as u32),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Some(false),
+            );
+        }
+        crate::live::process::MacosFdListResult::Empty => {
+            return (Some(0), Vec::new(), Some(0), Vec::new(), Some(true));
+        }
+        crate::live::process::MacosFdListResult::Bytes(n) => n,
+    };
+    let actual = (got_bytes / entry_size).min(cap);
     // SAFETY: `proc_pidinfo` wrote `actual` initialized `proc_fdinfo` entries.
     unsafe {
         fds.set_len(actual);
     }
 
     let mut sockets = Vec::new();
+    let mut ip_handles = std::collections::HashSet::new();
     let mut unix_handles = std::collections::HashSet::new();
     let mut unix_entries = Vec::new();
     let sock_size = std::mem::size_of::<SocketFdInfo>() as libc::c_int;
@@ -5321,38 +5354,52 @@ fn get_proc_fds_and_sockets(
                 }
             }
             SOCKINFO_TCP => {
-                // SAFETY: `soi_kind == SOCKINFO_TCP` selects the `pri_tcp` union member.
-                let tcp = unsafe { sinfo.psi.soi_proto.pri_tcp };
-                let ini = tcp.tcpsi_ini;
-                if let Some(sock) = crate::live::process::decode_macos_socket_fields(
-                    sinfo.psi.soi_kind,
-                    sinfo.psi.soi_family,
-                    sinfo.psi.soi_protocol,
-                    ini.insi_vflag,
-                    ini.insi_lport,
-                    ini.insi_fport,
-                    ini.insi_laddr,
-                    ini.insi_faddr,
-                    tcp.tcpsi_state,
-                ) {
-                    sockets.push(sock);
+                if ip_handles.insert(sinfo.psi.soi_so) {
+                    // SAFETY: `soi_kind == SOCKINFO_TCP` selects the `pri_tcp` union member.
+                    let tcp = unsafe { sinfo.psi.soi_proto.pri_tcp };
+                    let ini = tcp.tcpsi_ini;
+                    if let Some(mut sock) = crate::live::process::decode_macos_socket_fields(
+                        sinfo.psi.soi_kind,
+                        sinfo.psi.soi_family,
+                        sinfo.psi.soi_protocol,
+                        ini.insi_vflag,
+                        ini.insi_lport,
+                        ini.insi_fport,
+                        ini.insi_laddr,
+                        ini.insi_faddr,
+                        tcp.tcpsi_state,
+                    ) {
+                        crate::live::process::apply_socket_queues(
+                            &mut sock,
+                            sinfo.psi.soi_rcv.sbi_cc,
+                            sinfo.psi.soi_snd.sbi_cc,
+                        );
+                        sockets.push(sock);
+                    }
                 }
             }
             SOCKINFO_IN => {
-                // SAFETY: `soi_kind == SOCKINFO_IN` selects the `pri_in` union member.
-                let ini = unsafe { sinfo.psi.soi_proto.pri_in };
-                if let Some(sock) = crate::live::process::decode_macos_socket_fields(
-                    sinfo.psi.soi_kind,
-                    sinfo.psi.soi_family,
-                    sinfo.psi.soi_protocol,
-                    ini.insi_vflag,
-                    ini.insi_lport,
-                    ini.insi_fport,
-                    ini.insi_laddr,
-                    ini.insi_faddr,
-                    0,
-                ) {
-                    sockets.push(sock);
+                if ip_handles.insert(sinfo.psi.soi_so) {
+                    // SAFETY: `soi_kind == SOCKINFO_IN` selects the `pri_in` union member.
+                    let ini = unsafe { sinfo.psi.soi_proto.pri_in };
+                    if let Some(mut sock) = crate::live::process::decode_macos_socket_fields(
+                        sinfo.psi.soi_kind,
+                        sinfo.psi.soi_family,
+                        sinfo.psi.soi_protocol,
+                        ini.insi_vflag,
+                        ini.insi_lport,
+                        ini.insi_fport,
+                        ini.insi_laddr,
+                        ini.insi_faddr,
+                        0,
+                    ) {
+                        crate::live::process::apply_socket_queues(
+                            &mut sock,
+                            sinfo.psi.soi_rcv.sbi_cc,
+                            sinfo.psi.soi_snd.sbi_cc,
+                        );
+                        sockets.push(sock);
+                    }
                 }
             }
             _ => {}
@@ -5364,6 +5411,7 @@ fn get_proc_fds_and_sockets(
         sockets,
         Some(unix_handles.len() as u32),
         crate::live::process::aggregate_unix_sockets(unix_entries),
+        Some(true),
     )
 }
 
@@ -5465,7 +5513,8 @@ pub(crate) fn inspect_proc_macos(
     let exe = get_proc_pidpath(pid);
     let (cwd, root) = get_proc_vnode_paths(pid);
     let (cmdline, env_count) = get_proc_cmdline_and_env_count(pid);
-    let (open_fds, sockets, unix_sockets, unix_socket_entries) = get_proc_fds_and_sockets(pid);
+    let (open_fds, sockets, unix_sockets, unix_socket_entries, sockets_readable) =
+        get_proc_fds_and_sockets(pid);
     // SAFETY: `getsid` accepts a plain integer PID and returns -1 on failure.
     let sid_raw = unsafe { libc::getsid(pid) };
     let sid = (sid_raw >= 0).then_some(sid_raw as u32);
@@ -5517,6 +5566,7 @@ pub(crate) fn inspect_proc_macos(
         sockets,
         unix_sockets,
         unix_socket_entries,
+        sockets_readable,
     })
 }
 

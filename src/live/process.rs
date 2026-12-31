@@ -184,6 +184,11 @@ pub struct ProcessDetail {
     /// Deduplicated named Unix domain socket endpoints owned by the process.
     #[serde(default)]
     pub unix_socket_entries: Vec<ProcessUnixSocket>,
+    /// Whether socket enumeration succeeded for the process (`Some(true)` when the OS
+    /// descriptor or socket table was readable even if empty, `Some(false)` when blocked
+    /// by permissions or OS restrictions, `None` when unsupported or absent in legacy data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockets_readable: Option<bool>,
 }
 
 /// Single key/value environment variable returned on demand by [`inspect_process_env`].
@@ -267,6 +272,24 @@ pub struct ProcessSocket {
     pub remote_port: Option<u16>,
     /// Normalized socket state.
     pub state: SocketState,
+    /// Cumulative TCP payload bytes transmitted on this socket, when reported (Linux `NETLINK_SOCK_DIAG` `tcpi_bytes_sent`, falling back to `tcpi_bytes_acked` on older kernels). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_sent: Option<u64>,
+    /// Cumulative TCP payload bytes received on this socket, when reported (Linux `NETLINK_SOCK_DIAG` `tcpi_bytes_received`). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_received: Option<u64>,
+    /// Smoothed TCP round-trip time in microseconds, when measured (`> 0`, Linux `tcpi_rtt`). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_us: Option<u32>,
+    /// Cumulative TCP retransmitted segments on this socket, when reported (Linux `tcpi_total_retrans`). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmits: Option<u32>,
+    /// Bytes currently queued in the socket receive buffer, when reported (Linux `/proc/<pid>/net/*` or `NETLINK_SOCK_DIAG`; macOS `soi_rcv.sbi_cc`). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_queue_bytes: Option<u32>,
+    /// Bytes currently queued in the socket send buffer, when reported (Linux `/proc/<pid>/net/*` or `NETLINK_SOCK_DIAG`; macOS `soi_snd.sbi_cc`). Omitted on `Listen` sockets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_queue_bytes: Option<u32>,
 }
 
 /// Deduplicated named Unix domain socket endpoint owned by an inspected process.
@@ -300,6 +323,12 @@ impl Default for ProcessSocket {
             remote_addr: None,
             remote_port: None,
             state: SocketState::default(),
+            bytes_sent: None,
+            bytes_received: None,
+            rtt_us: None,
+            retransmits: None,
+            recv_queue_bytes: None,
+            send_queue_bytes: None,
         }
     }
 }
@@ -903,7 +932,9 @@ mod win_proc {
             }
         }
 
-        detail.sockets = query_process_sockets(pid);
+        let (sockets, sockets_readable) = query_process_sockets(pid);
+        detail.sockets = sockets;
+        detail.sockets_readable = Some(sockets_readable);
 
         // Re-verify creation time after auxiliary queries so PID reuse cannot mix snapshots.
         let mut creation2 = FileTime::default();
@@ -964,12 +995,14 @@ mod win_proc {
         }
     }
 
-    fn query_process_sockets(pid: u32) -> Vec<super::ProcessSocket> {
+    fn query_process_sockets(pid: u32) -> (Vec<super::ProcessSocket>, bool) {
         let mut sockets = Vec::new();
+        let mut any_table_ok = false;
         if let Some(buf) = query_mib_table(|ptr, sz| {
             // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
             unsafe { GetExtendedTcpTable(ptr, sz, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) }
         }) {
+            any_table_ok = true;
             iter_mib_rows::<MibTcpRowOwnerPid>(&buf, |row| {
                 if row.dw_owning_pid == pid {
                     sockets.push(super::decode_windows_tcp4_row(
@@ -986,6 +1019,7 @@ mod win_proc {
             // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
             unsafe { GetExtendedTcpTable(ptr, sz, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) }
         }) {
+            any_table_ok = true;
             iter_mib_rows::<MibTcp6RowOwnerPid>(&buf, |row| {
                 if row.dw_owning_pid == pid {
                     sockets.push(super::decode_windows_tcp6_row(
@@ -1002,6 +1036,7 @@ mod win_proc {
             // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
             unsafe { GetExtendedUdpTable(ptr, sz, 0, AF_INET, UDP_TABLE_OWNER_PID, 0) }
         }) {
+            any_table_ok = true;
             iter_mib_rows::<MibUdpRowOwnerPid>(&buf, |row| {
                 if row.dw_owning_pid == pid {
                     sockets.push(super::decode_windows_udp4_row(
@@ -1015,6 +1050,7 @@ mod win_proc {
             // SAFETY: `ptr` is null for sizing or points to `sz` writable bytes.
             unsafe { GetExtendedUdpTable(ptr, sz, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0) }
         }) {
+            any_table_ok = true;
             iter_mib_rows::<MibUdp6RowOwnerPid>(&buf, |row| {
                 if row.dw_owning_pid == pid {
                     sockets.push(super::decode_windows_udp6_row(
@@ -1025,7 +1061,7 @@ mod win_proc {
             });
         }
         super::sort_and_dedup_sockets(&mut sockets);
-        sockets
+        (sockets, any_table_ok)
     }
 
     pub(super) fn inspect_env(
@@ -1862,7 +1898,20 @@ fn socket_state_rank(state: SocketState) -> u8 {
     }
 }
 
-/// Sorts sockets deterministically and deduplicates identical rows (e.g. `dup()`'d descriptors).
+/// Populates receive/send queue byte counts on non-listening sockets.
+///
+/// Linux `TCP_LISTEN` sockets report `sk_max_ack_backlog` in `wqueue` rather than
+/// outbound queued bytes, so queue fields stay `None` on [`SocketState::Listen`].
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn apply_socket_queues(sock: &mut ProcessSocket, recv_q: u32, send_q: u32) {
+    if sock.state != SocketState::Listen {
+        sock.recv_queue_bytes = Some(recv_q);
+        sock.send_queue_bytes = Some(send_q);
+    }
+}
+
+/// Sorts sockets deterministically and deduplicates identical rows (e.g. `dup()`'d descriptors),
+/// merging richer optional telemetry onto the retained entry.
 pub(crate) fn sort_and_dedup_sockets(sockets: &mut Vec<ProcessSocket>) {
     sockets.sort_by(|a, b| {
         socket_state_rank(a.state)
@@ -1874,7 +1923,25 @@ pub(crate) fn sort_and_dedup_sockets(sockets: &mut Vec<ProcessSocket>) {
             .then_with(|| a.local_addr.cmp(&b.local_addr))
             .then_with(|| a.remote_addr.cmp(&b.remote_addr))
     });
-    sockets.dedup();
+    sockets.dedup_by(|dup, kept| {
+        if kept.protocol == dup.protocol
+            && kept.local_addr == dup.local_addr
+            && kept.local_port == dup.local_port
+            && kept.remote_addr == dup.remote_addr
+            && kept.remote_port == dup.remote_port
+            && kept.state == dup.state
+        {
+            kept.bytes_sent = kept.bytes_sent.max(dup.bytes_sent);
+            kept.bytes_received = kept.bytes_received.max(dup.bytes_received);
+            kept.rtt_us = kept.rtt_us.max(dup.rtt_us);
+            kept.retransmits = kept.retransmits.max(dup.retransmits);
+            kept.recv_queue_bytes = kept.recv_queue_bytes.max(dup.recv_queue_bytes);
+            kept.send_queue_bytes = kept.send_queue_bytes.max(dup.send_queue_bytes);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Aggregates named Unix domain sockets by `(state, path, peer_path)` and sorts deterministically.
@@ -1994,13 +2061,23 @@ fn parse_linux_endpoint(token: &str, is_v6: bool) -> Option<(std::net::IpAddr, u
     Some((addr, port))
 }
 
-/// Parses Linux `/proc/{pid}/net/{tcp,tcp6,udp,udp6}`, keeping only rows whose inode is in `inodes`.
+/// Parses Linux `/proc/{pid}/net/*` column `tx_queue:rx_queue` hex byte counts.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn parse_linux_proc_net(
+pub(crate) fn parse_linux_proc_net_queues(token: &str) -> Option<(u32, u32)> {
+    let (tx_hex, rx_hex) = token.split_once(':')?;
+    let tx_q = u32::from_str_radix(tx_hex, 16).ok()?;
+    let rx_q = u32::from_str_radix(rx_hex, 16).ok()?;
+    Some((tx_q, rx_q))
+}
+
+/// Parses Linux `/proc/{pid}/net/{tcp,tcp6,udp,udp6}`, keeping only rows whose inode is in `inodes`
+/// and returning `(inode, socket)` pairs with queue depths populated for non-listening sockets.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_proc_net_with_inodes(
     content: &str,
     proto: SocketProtocol,
     inodes: &std::collections::HashSet<u64>,
-) -> Vec<ProcessSocket> {
+) -> Vec<(u64, ProcessSocket)> {
     if inodes.is_empty() {
         return Vec::new();
     }
@@ -2025,16 +2102,35 @@ pub(crate) fn parse_linux_proc_net(
         };
         let state = map_linux_socket_state(proto, cols[3], local_port);
         let (remote_addr, remote_port) = normalize_remote(state, rem_addr, rem_port);
-        out.push(ProcessSocket {
+        let mut sock = ProcessSocket {
             protocol: proto,
             local_addr,
             local_port,
             remote_addr,
             remote_port,
             state,
-        });
+            ..Default::default()
+        };
+        if let Some((tx_q, rx_q)) = parse_linux_proc_net_queues(cols[4]) {
+            apply_socket_queues(&mut sock, rx_q, tx_q);
+        }
+        out.push((inode, sock));
     }
     out
+}
+
+/// Parses Linux `/proc/{pid}/net/{tcp,tcp6,udp,udp6}`, keeping only rows whose inode is in `inodes`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+pub(crate) fn parse_linux_proc_net(
+    content: &str,
+    proto: SocketProtocol,
+    inodes: &std::collections::HashSet<u64>,
+) -> Vec<ProcessSocket> {
+    parse_linux_proc_net_with_inodes(content, proto, inodes)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
 }
 
 /// Decodes a Linux `UNIX_DIAG_NAME` payload (filesystem path or abstract `@...` name).
@@ -2372,6 +2468,399 @@ struct UnixDiagMsg {
     udiag_cookie: [u32; 2],
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+#[allow(dead_code)]
+struct InetDiagReqV2 {
+    sdiag_family: u8,
+    sdiag_protocol: u8,
+    idiag_ext: u8,
+    pad: u8,
+    idiag_states: u32,
+    id: [u8; 48],
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+#[allow(dead_code)]
+struct InetDiagMsg {
+    idiag_family: u8,
+    idiag_state: u8,
+    idiag_timer: u8,
+    idiag_retrans: u8,
+    id: [u8; 48],
+    idiag_expires: u32,
+    idiag_rqueue: u32,
+    idiag_wqueue: u32,
+    idiag_uid: u32,
+    idiag_inode: u32,
+}
+
+/// Decoded per-socket TCP diagnostics from Linux `NETLINK_SOCK_DIAG`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LinuxTcpDiagStats {
+    pub bytes_sent: Option<u64>,
+    pub bytes_received: Option<u64>,
+    pub rtt_us: Option<u32>,
+    pub retransmits: Option<u32>,
+    pub recv_queue_bytes: u32,
+    pub send_queue_bytes: u32,
+}
+
+/// Extracts `(bytes_sent, bytes_received, rtt_us, retransmits)` from a Linux `tcp_info` attribute.
+///
+/// Prefers `tcpi_bytes_sent` (offset 200, Linux 4.19+) over `tcpi_bytes_acked` (offset 120).
+/// Returns `None` for `rtt_us` when zero (unmeasured).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_tcp_info(
+    payload: &[u8],
+) -> (Option<u64>, Option<u64>, Option<u32>, Option<u32>) {
+    let rtt_us = (payload.len() >= 72)
+        .then(|| u32::from_ne_bytes([payload[68], payload[69], payload[70], payload[71]]))
+        .filter(|&v| v > 0);
+    let retransmits = (payload.len() >= 104)
+        .then(|| u32::from_ne_bytes([payload[100], payload[101], payload[102], payload[103]]));
+    let bytes_sent = if payload.len() >= 208 {
+        Some(u64::from_ne_bytes([
+            payload[200],
+            payload[201],
+            payload[202],
+            payload[203],
+            payload[204],
+            payload[205],
+            payload[206],
+            payload[207],
+        ]))
+    } else if payload.len() >= 128 {
+        Some(u64::from_ne_bytes([
+            payload[120],
+            payload[121],
+            payload[122],
+            payload[123],
+            payload[124],
+            payload[125],
+            payload[126],
+            payload[127],
+        ]))
+    } else {
+        None
+    };
+    let bytes_received = (payload.len() >= 136).then(|| {
+        u64::from_ne_bytes([
+            payload[128],
+            payload[129],
+            payload[130],
+            payload[131],
+            payload[132],
+            payload[133],
+            payload[134],
+            payload[135],
+        ])
+    });
+    (bytes_sent, bytes_received, rtt_us, retransmits)
+}
+
+/// Parses one `NETLINK_SOCK_DIAG` (`AF_INET`/`AF_INET6` `IPPROTO_TCP`) response chunk.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_inet_diag_chunk(
+    buf: &[u8],
+    out: &mut Vec<(u32, LinuxTcpDiagStats)>,
+) -> NetlinkChunkStatus {
+    const NLMSG_HDRLEN: usize = 16;
+    const NLMSG_NOOP: u16 = 1;
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const NLM_F_DUMP_INTR: u16 = 0x0010;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const INET_DIAG_MSG_LEN: usize = 72;
+    const INET_DIAG_INFO: u16 = 2;
+    const TCP_LISTEN: u8 = 10;
+
+    let mut off = 0usize;
+    while off.saturating_add(NLMSG_HDRLEN) <= buf.len() {
+        let nlmsg_len =
+            u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+        let nlmsg_flags = u16::from_ne_bytes([buf[off + 6], buf[off + 7]]);
+        if nlmsg_len < NLMSG_HDRLEN || buf.len() - off < nlmsg_len {
+            return NetlinkChunkStatus::Error;
+        }
+        if (nlmsg_flags & NLM_F_DUMP_INTR) != 0 {
+            return NetlinkChunkStatus::Error;
+        }
+        let msg_end = off + nlmsg_len;
+        match nlmsg_type {
+            NLMSG_NOOP => {}
+            NLMSG_DONE => {
+                if nlmsg_len >= NLMSG_HDRLEN + 4 {
+                    let status = i32::from_ne_bytes([
+                        buf[off + 16],
+                        buf[off + 17],
+                        buf[off + 18],
+                        buf[off + 19],
+                    ]);
+                    if status != 0 {
+                        return NetlinkChunkStatus::Error;
+                    }
+                } else if nlmsg_len > NLMSG_HDRLEN {
+                    return NetlinkChunkStatus::Error;
+                }
+                return NetlinkChunkStatus::Done;
+            }
+            NLMSG_ERROR => {
+                if nlmsg_len < NLMSG_HDRLEN + 4 {
+                    return NetlinkChunkStatus::Error;
+                }
+                let err = i32::from_ne_bytes([
+                    buf[off + 16],
+                    buf[off + 17],
+                    buf[off + 18],
+                    buf[off + 19],
+                ]);
+                if err != 0 {
+                    return NetlinkChunkStatus::Error;
+                }
+            }
+            SOCK_DIAG_BY_FAMILY => {
+                if nlmsg_len < NLMSG_HDRLEN + INET_DIAG_MSG_LEN {
+                    return NetlinkChunkStatus::Error;
+                }
+                let state = buf[off + 17];
+                if state != TCP_LISTEN {
+                    let recv_queue_bytes = u32::from_ne_bytes([
+                        buf[off + 72],
+                        buf[off + 73],
+                        buf[off + 74],
+                        buf[off + 75],
+                    ]);
+                    let send_queue_bytes = u32::from_ne_bytes([
+                        buf[off + 76],
+                        buf[off + 77],
+                        buf[off + 78],
+                        buf[off + 79],
+                    ]);
+                    let inode = u32::from_ne_bytes([
+                        buf[off + 84],
+                        buf[off + 85],
+                        buf[off + 86],
+                        buf[off + 87],
+                    ]);
+                    let mut stats = LinuxTcpDiagStats {
+                        recv_queue_bytes,
+                        send_queue_bytes,
+                        ..Default::default()
+                    };
+                    let mut aoff = off + NLMSG_HDRLEN + INET_DIAG_MSG_LEN;
+                    while aoff.saturating_add(4) <= msg_end {
+                        let nla_len = u16::from_ne_bytes([buf[aoff], buf[aoff + 1]]) as usize;
+                        let nla_type = u16::from_ne_bytes([buf[aoff + 2], buf[aoff + 3]]) & 0x3FFF;
+                        if nla_len < 4 || msg_end - aoff < nla_len {
+                            break;
+                        }
+                        if nla_type == INET_DIAG_INFO {
+                            let payload = &buf[aoff + 4..aoff + nla_len];
+                            let (bytes_sent, bytes_received, rtt_us, retransmits) =
+                                parse_linux_tcp_info(payload);
+                            stats.bytes_sent = bytes_sent;
+                            stats.bytes_received = bytes_received;
+                            stats.rtt_us = rtt_us;
+                            stats.retransmits = retransmits;
+                        }
+                        let aligned = (nla_len.saturating_add(3)) & !3;
+                        if aligned == 0 || aligned > msg_end - aoff {
+                            break;
+                        }
+                        aoff += aligned;
+                    }
+                    out.push((inode, stats));
+                }
+            }
+            _ => {}
+        }
+        let aligned = (nlmsg_len.saturating_add(3)) & !3;
+        if aligned == 0 || aligned > buf.len() - off {
+            break;
+        }
+        off += aligned;
+    }
+    NetlinkChunkStatus::Continue
+}
+
+/// Applies decoded `NETLINK_SOCK_DIAG` TCP telemetry onto matching non-listening TCP sockets.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn apply_linux_tcp_diag(
+    entries: &mut [(u64, ProcessSocket)],
+    diag: &std::collections::HashMap<u32, LinuxTcpDiagStats>,
+) {
+    if diag.is_empty() {
+        return;
+    }
+    for (inode, sock) in entries {
+        if !matches!(sock.protocol, SocketProtocol::Tcp | SocketProtocol::Tcp6)
+            || sock.state == SocketState::Listen
+        {
+            continue;
+        }
+        if let Some(stats) = u32::try_from(*inode).ok().and_then(|ino| diag.get(&ino)) {
+            sock.bytes_sent = stats.bytes_sent;
+            sock.bytes_received = stats.bytes_received;
+            sock.rtt_us = stats.rtt_us;
+            sock.retransmits = stats.retransmits;
+            sock.recv_queue_bytes = Some(stats.recv_queue_bytes);
+            sock.send_queue_bytes = Some(stats.send_queue_bytes);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_tcp_diag_family(
+    family: u8,
+    wanted_inodes: &std::collections::HashSet<u64>,
+    out: &mut std::collections::HashMap<u32, LinuxTcpDiagStats>,
+) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const INET_DIAG_INFO: u8 = 2;
+    const TCP_LISTEN: u32 = 10;
+    const MAX_RECV_CHUNKS: usize = 1024;
+    const MAX_RECORDS: usize = 131_072;
+
+    // SAFETY: `socket` opens a new unprivileged netlink diag descriptor with `SOCK_CLOEXEC`.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::NETLINK_SOCK_DIAG,
+        )
+    };
+    if raw_fd < 0 {
+        return;
+    }
+    // SAFETY: `raw_fd` is a newly created valid file descriptor with unique ownership.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 250_000,
+    };
+    // SAFETY: `tv` points to an initialized `libc::timeval` matching the passed option length.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+
+    let mut req = [0u8; 72];
+    let nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+    let idiag_states = !(1u32 << TCP_LISTEN);
+    req[0..4].copy_from_slice(&72u32.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&nlmsg_flags.to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    req[16] = family;
+    req[17] = libc::IPPROTO_TCP as u8;
+    req[18] = 1u8 << (INET_DIAG_INFO - 1);
+    req[19] = 0;
+    req[20..24].copy_from_slice(&idiag_states.to_ne_bytes());
+
+    let sent = loop {
+        // SAFETY: `req` is a readable 72-byte buffer for the duration of `send`.
+        let n = unsafe {
+            libc::send(
+                sock.as_raw_fd(),
+                req.as_ptr().cast::<libc::c_void>(),
+                req.len(),
+                0,
+            )
+        };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break n;
+    };
+    if sent != req.len() as isize {
+        return;
+    }
+
+    let mut buf = vec![0u8; 65_536];
+    let mut records = Vec::new();
+    let mut done = false;
+    for _ in 0..MAX_RECV_CHUNKS {
+        let got = loop {
+            // SAFETY: `buf` is a writable `buf.len()`-byte buffer for the duration of `recv`.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break n;
+        };
+        if got <= 0 {
+            return;
+        }
+        match parse_linux_inet_diag_chunk(&buf[..got as usize], &mut records) {
+            NetlinkChunkStatus::Continue => {
+                if records.len() > MAX_RECORDS {
+                    return;
+                }
+            }
+            NetlinkChunkStatus::Done => {
+                if records.len() > MAX_RECORDS {
+                    return;
+                }
+                done = true;
+                break;
+            }
+            NetlinkChunkStatus::Error => return,
+        }
+    }
+    if done {
+        for (inode, stats) in records {
+            if wanted_inodes.contains(&u64::from(inode)) {
+                out.insert(inode, stats);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_tcp_diag_netlink(
+    need_v4: bool,
+    need_v6: bool,
+    tcp_inodes: &std::collections::HashSet<u64>,
+) -> std::collections::HashMap<u32, LinuxTcpDiagStats> {
+    let mut out = std::collections::HashMap::new();
+    if (!need_v4 && !need_v6)
+        || tcp_inodes.is_empty()
+        || !tcp_inodes.iter().all(|&ino| ino <= u64::from(u32::MAX))
+    {
+        return out;
+    }
+    if need_v4 {
+        query_linux_tcp_diag_family(libc::AF_INET as u8, tcp_inodes, &mut out);
+    }
+    if need_v6 {
+        query_linux_tcp_diag_family(libc::AF_INET6 as u8, tcp_inodes, &mut out);
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 fn is_same_linux_netns(proc_dir: &str) -> bool {
     match (
@@ -2514,6 +3003,31 @@ fn query_linux_unix_sockets_netlink(
         }
     }
     done.then(|| resolve_linux_unix_diag(&records, inodes))
+}
+
+/// Decoded result of macOS `proc_pidinfo(..., PROC_PIDLISTFDS, ...)`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacosFdListResult {
+    Error,
+    Empty,
+    Bytes(usize),
+}
+
+/// Classifies a macOS `proc_pidinfo(..., PROC_PIDLISTFDS, ...)` return value and cleared `errno`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_pidlistfds(ret: i32, errno: i32) -> MacosFdListResult {
+    if ret < 0 {
+        MacosFdListResult::Error
+    } else if ret == 0 {
+        if errno != 0 {
+            MacosFdListResult::Error
+        } else {
+            MacosFdListResult::Empty
+        }
+    } else {
+        MacosFdListResult::Bytes(ret as usize)
+    }
 }
 
 /// Decodes a macOS `sockaddr_un` byte buffer (`sun_len`, `sun_family`, `sun_path`) into a path.
@@ -2677,6 +3191,7 @@ pub(crate) fn decode_macos_socket_fields(
         remote_addr,
         remote_port,
         state,
+        ..Default::default()
     })
 }
 
@@ -2722,6 +3237,7 @@ pub(crate) fn decode_windows_tcp4_row(
         remote_addr,
         remote_port,
         state,
+        ..Default::default()
     }
 }
 
@@ -2747,6 +3263,7 @@ pub(crate) fn decode_windows_tcp6_row(
         remote_addr,
         remote_port,
         state,
+        ..Default::default()
     }
 }
 
@@ -2762,6 +3279,7 @@ pub(crate) fn decode_windows_udp4_row(dw_local_addr: u32, dw_local_port: u32) ->
         remote_addr: None,
         remote_port: None,
         state: SocketState::Bound,
+        ..Default::default()
     }
 }
 
@@ -2780,6 +3298,7 @@ pub(crate) fn decode_windows_udp6_row(
         remote_addr: None,
         remote_port: None,
         state: SocketState::Bound,
+        ..Default::default()
     }
 }
 
@@ -3015,15 +3534,17 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
             }
             count
         });
+    let sockets_readable = Some(open_fds.is_some());
     let (sockets, unix_sockets, unix_socket_entries) = if socket_inodes.is_empty() {
         (Vec::new(), open_fds.map(|_| 0), Vec::new())
     } else {
+        let same_netns = is_same_linux_netns(&proc_dir);
         let read_net = |name: &str| {
             std::fs::read_to_string(format!("{proc_dir}/net/{name}"))
                 .or_else(|_| std::fs::read_to_string(format!("/proc/net/{name}")))
                 .ok()
         };
-        let mut socks = Vec::new();
+        let mut entries = Vec::new();
         for (name, proto) in [
             ("tcp", SocketProtocol::Tcp),
             ("tcp6", SocketProtocol::Tcp6),
@@ -3031,11 +3552,41 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
             ("udp6", SocketProtocol::Udp6),
         ] {
             if let Some(content) = read_net(name) {
-                socks.extend(parse_linux_proc_net(&content, proto, &socket_inodes));
+                entries.extend(parse_linux_proc_net_with_inodes(
+                    &content,
+                    proto,
+                    &socket_inodes,
+                ));
             }
         }
+        if same_netns {
+            let mut tcp_inodes = std::collections::HashSet::new();
+            let mut need_v4 = false;
+            let mut need_v6 = false;
+            for (inode, sock) in &entries {
+                if sock.state == SocketState::Listen {
+                    continue;
+                }
+                match sock.protocol {
+                    SocketProtocol::Tcp => {
+                        need_v4 = true;
+                        tcp_inodes.insert(*inode);
+                    }
+                    SocketProtocol::Tcp6 => {
+                        need_v6 = true;
+                        tcp_inodes.insert(*inode);
+                    }
+                    SocketProtocol::Udp | SocketProtocol::Udp6 => {}
+                }
+            }
+            if need_v4 || need_v6 {
+                let diag = query_linux_tcp_diag_netlink(need_v4, need_v6, &tcp_inodes);
+                apply_linux_tcp_diag(&mut entries, &diag);
+            }
+        }
+        let mut socks: Vec<ProcessSocket> = entries.into_iter().map(|(_, s)| s).collect();
         sort_and_dedup_sockets(&mut socks);
-        let unix_res = if is_same_linux_netns(&proc_dir) {
+        let unix_res = if same_netns {
             query_linux_unix_sockets_netlink(&socket_inodes)
         } else {
             None
@@ -3121,6 +3672,7 @@ fn inspect_process_linux(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         sockets,
         unix_sockets,
         unix_socket_entries,
+        sockets_readable,
     })
 }
 
@@ -3174,6 +3726,7 @@ fn inspect_process_macos(pid: u32, expected_start_id: Option<u64>) -> Option<Pro
         sockets: raw.sockets,
         unix_sockets: raw.unix_sockets,
         unix_socket_entries: raw.unix_socket_entries,
+        sockets_readable: raw.sockets_readable,
         ..Default::default()
     })
 }
@@ -4456,6 +5009,383 @@ Num       RefCount Protocol Flags    Type St Inode Path
         assert!(legacy.sockets.is_empty());
         assert_eq!(legacy.unix_sockets, None);
         assert!(legacy.unix_socket_entries.is_empty());
+        assert_eq!(legacy.sockets_readable, None);
+
+        // Backwards compatibility: older ProcessSocket payloads without diag/queue fields
+        // still deserialize cleanly with all six optional fields defaulting to `None`.
+        struct LegacySocketMap<'a> {
+            fields: &'a [(&'static str, &'static str)],
+            idx: usize,
+        }
+        impl<'de> serde::de::MapAccess<'de> for LegacySocketMap<'_> {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                if let Some(&(k, _)) = self.fields.get(self.idx) {
+                    Ok(Some(
+                        seed.deserialize(serde::de::value::StrDeserializer::new(k))?,
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let &(k, v) = &self.fields[self.idx];
+                self.idx += 1;
+                match k {
+                    "local_port" => {
+                        seed.deserialize(serde::de::value::U16Deserializer::new(v.parse().unwrap()))
+                    }
+                    "remote_addr" | "remote_port" => {
+                        seed.deserialize(serde::de::value::UnitDeserializer::new())
+                    }
+                    _ => seed.deserialize(serde::de::value::StrDeserializer::new(v)),
+                }
+            }
+        }
+        struct LegacySocketDe(&'static [(&'static str, &'static str)]);
+        impl<'de> serde::Deserializer<'de> for LegacySocketDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(LegacySocketMap {
+                    fields: self.0,
+                    idx: 0,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        let legacy_sock = ProcessSocket::deserialize(LegacySocketDe(&[
+            ("protocol", "Tcp"),
+            ("local_addr", "127.0.0.1"),
+            ("local_port", "8080"),
+            ("remote_addr", ""),
+            ("remote_port", ""),
+            ("state", "Listen"),
+        ]))
+        .expect("legacy ProcessSocket deserialization");
+        assert_eq!(legacy_sock.protocol, SocketProtocol::Tcp);
+        assert_eq!(legacy_sock.local_port, 8080);
+        assert_eq!(legacy_sock.state, SocketState::Listen);
+        assert_eq!(legacy_sock.bytes_sent, None);
+        assert_eq!(legacy_sock.bytes_received, None);
+        assert_eq!(legacy_sock.rtt_us, None);
+        assert_eq!(legacy_sock.retransmits, None);
+        assert_eq!(legacy_sock.recv_queue_bytes, None);
+        assert_eq!(legacy_sock.send_queue_bytes, None);
+    }
+
+    #[test]
+    fn classify_macos_pidlistfds_distinguishes_empty_from_error() {
+        assert_eq!(classify_macos_pidlistfds(-1, 0), MacosFdListResult::Error);
+        assert_eq!(classify_macos_pidlistfds(0, 1), MacosFdListResult::Error);
+        assert_eq!(classify_macos_pidlistfds(0, 0), MacosFdListResult::Empty);
+        assert_eq!(
+            classify_macos_pidlistfds(24, 0),
+            MacosFdListResult::Bytes(24)
+        );
+    }
+
+    #[test]
+    fn linux_inet_diag_struct_layouts_match_kernel_abi() {
+        assert_eq!(std::mem::size_of::<InetDiagReqV2>(), 56);
+        assert_eq!(std::mem::offset_of!(InetDiagReqV2, sdiag_family), 0);
+        assert_eq!(std::mem::offset_of!(InetDiagReqV2, sdiag_protocol), 1);
+        assert_eq!(std::mem::offset_of!(InetDiagReqV2, idiag_ext), 2);
+        assert_eq!(std::mem::offset_of!(InetDiagReqV2, idiag_states), 4);
+        assert_eq!(std::mem::offset_of!(InetDiagReqV2, id), 8);
+
+        assert_eq!(std::mem::size_of::<InetDiagMsg>(), 72);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_family), 0);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_state), 1);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, id), 4);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_expires), 52);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_rqueue), 56);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_wqueue), 60);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_uid), 64);
+        assert_eq!(std::mem::offset_of!(InetDiagMsg, idiag_inode), 68);
+    }
+
+    #[test]
+    fn linux_tcp_info_and_inet_diag_chunk_parsers_decode_stats_and_skip_listen() {
+        fn push_nlmsg(out: &mut Vec<u8>, nlmsg_type: u16, nlmsg_flags: u16, payload: &[u8]) {
+            let nlmsg_len = 16 + payload.len();
+            let aligned = (nlmsg_len + 3) & !3;
+            out.extend_from_slice(&(nlmsg_len as u32).to_ne_bytes());
+            out.extend_from_slice(&nlmsg_type.to_ne_bytes());
+            out.extend_from_slice(&nlmsg_flags.to_ne_bytes());
+            out.extend_from_slice(&1u32.to_ne_bytes());
+            out.extend_from_slice(&0u32.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len() + (aligned - nlmsg_len), 0);
+        }
+        fn push_nla(out: &mut Vec<u8>, nla_type: u16, payload: &[u8]) {
+            let nla_len = 4 + payload.len();
+            let aligned = (nla_len + 3) & !3;
+            out.extend_from_slice(&(nla_len as u16).to_ne_bytes());
+            out.extend_from_slice(&nla_type.to_ne_bytes());
+            out.extend_from_slice(payload);
+            out.resize(out.len() + (aligned - nla_len), 0);
+        }
+        fn make_diag_payload(
+            state: u8,
+            rqueue: u32,
+            wqueue: u32,
+            inode: u32,
+            info: Option<&[u8]>,
+        ) -> Vec<u8> {
+            let mut p = vec![0u8; 72];
+            p[0] = 2; // AF_INET
+            p[1] = state;
+            p[56..60].copy_from_slice(&rqueue.to_ne_bytes());
+            p[60..64].copy_from_slice(&wqueue.to_ne_bytes());
+            p[68..72].copy_from_slice(&inode.to_ne_bytes());
+            if let Some(ti) = info {
+                push_nla(&mut p, 2, ti); // INET_DIAG_INFO
+            }
+            p
+        }
+
+        // Full 280-byte tcp_info prefers tcpi_bytes_sent (offset 200) over tcpi_bytes_acked (120).
+        let mut ti_full = vec![0u8; 280];
+        ti_full[68..72].copy_from_slice(&12_345u32.to_ne_bytes());
+        ti_full[100..104].copy_from_slice(&7u32.to_ne_bytes());
+        ti_full[120..128].copy_from_slice(&1_000u64.to_ne_bytes());
+        ti_full[128..136].copy_from_slice(&2_000u64.to_ne_bytes());
+        ti_full[200..208].copy_from_slice(&1_234u64.to_ne_bytes());
+        assert_eq!(
+            parse_linux_tcp_info(&ti_full),
+            (Some(1_234), Some(2_000), Some(12_345), Some(7))
+        );
+
+        // Older 160-byte tcp_info falls back to tcpi_bytes_acked and treats rtt == 0 as None.
+        let mut ti_old = vec![0u8; 160];
+        ti_old[68..72].copy_from_slice(&0u32.to_ne_bytes());
+        ti_old[100..104].copy_from_slice(&2u32.to_ne_bytes());
+        ti_old[120..128].copy_from_slice(&500u64.to_ne_bytes());
+        ti_old[128..136].copy_from_slice(&900u64.to_ne_bytes());
+        assert_eq!(
+            parse_linux_tcp_info(&ti_old),
+            (Some(500), Some(900), None, Some(2))
+        );
+
+        // Minimal 104-byte tcp_info yields only rtt/retransmits.
+        let mut ti_min = vec![0u8; 104];
+        ti_min[68..72].copy_from_slice(&420u32.to_ne_bytes());
+        ti_min[100..104].copy_from_slice(&1u32.to_ne_bytes());
+        assert_eq!(
+            parse_linux_tcp_info(&ti_min),
+            (None, None, Some(420), Some(1))
+        );
+
+        let mut chunk = Vec::new();
+        // TCP_LISTEN (10) must be skipped.
+        push_nlmsg(
+            &mut chunk,
+            20,
+            0,
+            &make_diag_payload(10, 0, 4096, 100, Some(&ti_full)),
+        );
+        // TCP_ESTABLISHED (1) with full tcp_info.
+        push_nlmsg(
+            &mut chunk,
+            20,
+            0,
+            &make_diag_payload(1, 16, 32, 200, Some(&ti_full)),
+        );
+        // TCP_TIME_WAIT (6) without INET_DIAG_INFO keeps queues with None counters.
+        push_nlmsg(&mut chunk, 20, 0, &make_diag_payload(6, 4, 8, 300, None));
+        push_nlmsg(&mut chunk, 3, 0, &0i32.to_ne_bytes()); // NLMSG_DONE ok
+
+        let mut recs = Vec::new();
+        assert_eq!(
+            parse_linux_inet_diag_chunk(&chunk, &mut recs),
+            NetlinkChunkStatus::Done
+        );
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].0, 200);
+        assert_eq!(
+            recs[0].1,
+            LinuxTcpDiagStats {
+                bytes_sent: Some(1_234),
+                bytes_received: Some(2_000),
+                rtt_us: Some(12_345),
+                retransmits: Some(7),
+                recv_queue_bytes: 16,
+                send_queue_bytes: 32,
+            }
+        );
+        assert_eq!(recs[1].0, 300);
+        assert_eq!(
+            recs[1].1,
+            LinuxTcpDiagStats {
+                bytes_sent: None,
+                bytes_received: None,
+                rtt_us: None,
+                retransmits: None,
+                recv_queue_bytes: 4,
+                send_queue_bytes: 8,
+            }
+        );
+
+        // NLM_F_DUMP_INTR and nonzero NLMSG_DONE status return Error.
+        let mut intr = Vec::new();
+        push_nlmsg(
+            &mut intr,
+            20,
+            0x0010,
+            &make_diag_payload(1, 0, 0, 200, None),
+        );
+        assert_eq!(
+            parse_linux_inet_diag_chunk(&intr, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+        let mut done_err = Vec::new();
+        push_nlmsg(&mut done_err, 3, 0, &(-5i32).to_ne_bytes());
+        assert_eq!(
+            parse_linux_inet_diag_chunk(&done_err, &mut Vec::new()),
+            NetlinkChunkStatus::Error
+        );
+
+        // apply_linux_tcp_diag enriches TCP/TCP6 non-Listen sockets while leaving Listen/UDP intact.
+        let diag_map: std::collections::HashMap<u32, LinuxTcpDiagStats> =
+            recs.into_iter().collect();
+        let mut entries = vec![
+            (
+                200,
+                ProcessSocket {
+                    protocol: SocketProtocol::Tcp,
+                    state: SocketState::Established,
+                    ..Default::default()
+                },
+            ),
+            (
+                200,
+                ProcessSocket {
+                    protocol: SocketProtocol::Tcp6,
+                    state: SocketState::Listen,
+                    ..Default::default()
+                },
+            ),
+            (
+                200,
+                ProcessSocket {
+                    protocol: SocketProtocol::Udp,
+                    state: SocketState::Bound,
+                    recv_queue_bytes: Some(12),
+                    send_queue_bytes: Some(24),
+                    ..Default::default()
+                },
+            ),
+            (
+                300,
+                ProcessSocket {
+                    protocol: SocketProtocol::Tcp6,
+                    state: SocketState::TimeWait,
+                    ..Default::default()
+                },
+            ),
+        ];
+        apply_linux_tcp_diag(&mut entries, &diag_map);
+        assert_eq!(entries[0].1.bytes_sent, Some(1_234));
+        assert_eq!(entries[0].1.bytes_received, Some(2_000));
+        assert_eq!(entries[0].1.rtt_us, Some(12_345));
+        assert_eq!(entries[0].1.retransmits, Some(7));
+        assert_eq!(entries[0].1.recv_queue_bytes, Some(16));
+        assert_eq!(entries[0].1.send_queue_bytes, Some(32));
+        // Listen socket untouched.
+        assert_eq!(entries[1].1.bytes_sent, None);
+        assert_eq!(entries[1].1.recv_queue_bytes, None);
+        assert_eq!(entries[1].1.send_queue_bytes, None);
+        // UDP socket untouched.
+        assert_eq!(entries[2].1.bytes_sent, None);
+        assert_eq!(entries[2].1.recv_queue_bytes, Some(12));
+        assert_eq!(entries[2].1.send_queue_bytes, Some(24));
+        // TIME_WAIT gets queues only.
+        assert_eq!(entries[3].1.bytes_sent, None);
+        assert_eq!(entries[3].1.recv_queue_bytes, Some(4));
+        assert_eq!(entries[3].1.send_queue_bytes, Some(8));
+    }
+
+    #[test]
+    fn linux_proc_net_parses_queues_and_skips_listen() {
+        assert_eq!(
+            parse_linux_proc_net_queues("0000002A:00000010"),
+            Some((42, 16))
+        );
+        assert_eq!(parse_linux_proc_net_queues("invalid"), None);
+
+        let tcp_table = "\
+  sl  local_address rem_address   st tx_queue:rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00001000:00000005 00:00000000 00000000  1000        0 100 1 0 100 0 0 10 0
+   1: 50010A0A:C350 01010101:01BB 01 00000020:00000010 00:00000000 00000000  1000        0 200 1 0 100 0 0 10 0
+";
+        let udp_table = "\
+  sl  local_address rem_address   st tx_queue:rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 0100007F:14E9 00000000:0000 07 00000004:00000008 00:00000000 00000000  1000        0 300 2 0 0
+";
+        let inodes: std::collections::HashSet<u64> = [100, 200, 300].into_iter().collect();
+        let tcp = parse_linux_proc_net_with_inodes(tcp_table, SocketProtocol::Tcp, &inodes);
+        assert_eq!(tcp.len(), 2);
+        assert_eq!(tcp[0].1.state, SocketState::Listen);
+        assert_eq!(tcp[0].1.recv_queue_bytes, None);
+        assert_eq!(tcp[0].1.send_queue_bytes, None);
+        assert_eq!(tcp[1].1.state, SocketState::Established);
+        assert_eq!(tcp[1].1.send_queue_bytes, Some(0x20));
+        assert_eq!(tcp[1].1.recv_queue_bytes, Some(0x10));
+
+        let udp = parse_linux_proc_net_with_inodes(udp_table, SocketProtocol::Udp, &inodes);
+        assert_eq!(udp.len(), 1);
+        assert_eq!(udp[0].1.state, SocketState::Bound);
+        assert_eq!(udp[0].1.send_queue_bytes, Some(4));
+        assert_eq!(udp[0].1.recv_queue_bytes, Some(8));
+    }
+
+    #[test]
+    fn sort_and_dedup_sockets_merges_richer_telemetry() {
+        let bare = ProcessSocket {
+            protocol: SocketProtocol::Tcp,
+            local_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            local_port: 50000,
+            remote_addr: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            remote_port: Some(443),
+            state: SocketState::Established,
+            ..Default::default()
+        };
+        let rich = ProcessSocket {
+            bytes_sent: Some(128),
+            bytes_received: Some(256),
+            rtt_us: Some(500),
+            retransmits: Some(1),
+            recv_queue_bytes: Some(16),
+            send_queue_bytes: Some(32),
+            ..bare.clone()
+        };
+        let mid = ProcessSocket {
+            bytes_sent: Some(512),
+            recv_queue_bytes: Some(0),
+            ..bare.clone()
+        };
+        let mut list = vec![bare, rich, mid];
+        sort_and_dedup_sockets(&mut list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].bytes_sent, Some(512));
+        assert_eq!(list[0].bytes_received, Some(256));
+        assert_eq!(list[0].rtt_us, Some(500));
+        assert_eq!(list[0].retransmits, Some(1));
+        assert_eq!(list[0].recv_queue_bytes, Some(16));
+        assert_eq!(list[0].send_queue_bytes, Some(32));
     }
 
     #[test]
@@ -4767,10 +5697,21 @@ Num       RefCount Protocol Flags    Type St Inode Path
 
     #[test]
     fn inspect_process_detects_live_loopback_sockets() {
+        use std::io::{Read, Write};
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
         let listen_port = listener.local_addr().expect("listener addr").port();
-        let client = std::net::TcpStream::connect(("127.0.0.1", listen_port)).expect("connect tcp");
-        let (_server, _peer) = listener.accept().expect("accept tcp");
+        let mut client =
+            std::net::TcpStream::connect(("127.0.0.1", listen_port)).expect("connect tcp");
+        let (mut server, _peer) = listener.accept().expect("accept tcp");
+        let payload = b"tach-diag-probe-payload";
+        client.write_all(payload).expect("write loopback payload");
+        let mut received = vec![0u8; payload.len()];
+        server
+            .read_exact(&mut received)
+            .expect("read loopback payload");
+        assert_eq!(received.as_slice(), payload);
+
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
         let udp_port = udp.local_addr().expect("udp addr").port();
 
@@ -4783,26 +5724,67 @@ Num       RefCount Protocol Flags    Type St Inode Path
             .find(|p| p.pid == own_pid)
             .expect("current test process present");
         let detail = inspect_process(own_pid, Some(own.start_id)).expect("inspect self");
+        assert_eq!(detail.sockets_readable, Some(true));
 
-        assert!(
-            detail.sockets.iter().any(|s| {
+        let listen_sock = detail
+            .sockets
+            .iter()
+            .find(|s| {
                 s.protocol == SocketProtocol::Tcp
                     && s.local_port == listen_port
                     && s.state == SocketState::Listen
                     && s.remote_port.is_none()
-            }),
-            "expected listening TCP socket on port {listen_port}, got: {:?}",
-            detail.sockets
-        );
-        assert!(
-            detail.sockets.iter().any(|s| {
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected listening TCP socket on port {listen_port}, got: {:?}",
+                    detail.sockets
+                )
+            });
+        assert_eq!(listen_sock.bytes_sent, None);
+        assert_eq!(listen_sock.bytes_received, None);
+        assert_eq!(listen_sock.rtt_us, None);
+        assert_eq!(listen_sock.retransmits, None);
+        assert_eq!(listen_sock.recv_queue_bytes, None);
+        assert_eq!(listen_sock.send_queue_bytes, None);
+
+        let est_socks: Vec<_> = detail
+            .sockets
+            .iter()
+            .filter(|s| {
                 s.protocol == SocketProtocol::Tcp
                     && s.state == SocketState::Established
                     && (s.local_port == listen_port || s.remote_port == Some(listen_port))
-            }),
+            })
+            .collect();
+        assert!(
+            !est_socks.is_empty(),
             "expected established TCP socket for port {listen_port}, got: {:?}",
             detail.sockets
         );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                est_socks
+                    .iter()
+                    .any(|s| s.bytes_sent.is_some_and(|b| b >= payload.len() as u64)),
+                "expected TCP bytes_sent >= {}, got: {est_socks:?}",
+                payload.len()
+            );
+            assert!(
+                est_socks
+                    .iter()
+                    .any(|s| s.bytes_received.is_some_and(|b| b >= payload.len() as u64)),
+                "expected TCP bytes_received >= {}, got: {est_socks:?}",
+                payload.len()
+            );
+            assert!(
+                est_socks.iter().all(|s| s.retransmits.is_some()
+                    && s.recv_queue_bytes.is_some()
+                    && s.send_queue_bytes.is_some()),
+                "expected retransmits and queue fields on established TCP sockets: {est_socks:?}"
+            );
+        }
         assert!(
             detail.sockets.iter().any(|s| {
                 s.protocol == SocketProtocol::Udp
