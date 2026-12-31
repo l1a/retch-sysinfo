@@ -3005,6 +3005,31 @@ fn query_linux_unix_sockets_netlink(
     done.then(|| resolve_linux_unix_diag(&records, inodes))
 }
 
+/// Decoded result of macOS `proc_pidinfo(..., PROC_PIDLISTFDS, ...)`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacosFdListResult {
+    Error,
+    Empty,
+    Bytes(usize),
+}
+
+/// Classifies a macOS `proc_pidinfo(..., PROC_PIDLISTFDS, ...)` return value and cleared `errno`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_pidlistfds(ret: i32, errno: i32) -> MacosFdListResult {
+    if ret < 0 {
+        MacosFdListResult::Error
+    } else if ret == 0 {
+        if errno != 0 {
+            MacosFdListResult::Error
+        } else {
+            MacosFdListResult::Empty
+        }
+    } else {
+        MacosFdListResult::Bytes(ret as usize)
+    }
+}
+
 /// Decodes a macOS `sockaddr_un` byte buffer (`sun_len`, `sun_family`, `sun_path`) into a path.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_macos_sockaddr_un_path(raw: &[u8]) -> Option<String> {
@@ -5059,6 +5084,17 @@ Num       RefCount Protocol Flags    Type St Inode Path
         assert_eq!(legacy_sock.retransmits, None);
         assert_eq!(legacy_sock.recv_queue_bytes, None);
         assert_eq!(legacy_sock.send_queue_bytes, None);
+    }
+
+    #[test]
+    fn classify_macos_pidlistfds_distinguishes_empty_from_error() {
+        assert_eq!(classify_macos_pidlistfds(-1, 0), MacosFdListResult::Error);
+        assert_eq!(classify_macos_pidlistfds(0, 1), MacosFdListResult::Error);
+        assert_eq!(classify_macos_pidlistfds(0, 0), MacosFdListResult::Empty);
+        assert_eq!(
+            classify_macos_pidlistfds(24, 0),
+            MacosFdListResult::Bytes(24)
+        );
     }
 
     #[test]

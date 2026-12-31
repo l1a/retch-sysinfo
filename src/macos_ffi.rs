@@ -5250,19 +5250,35 @@ fn get_proc_fds_and_sockets(
     const SOCKINFO_TCP: i32 = 2;
     const SOCKINFO_UN: i32 = 3;
 
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    unsafe {
+        *libc::__error() = 0;
+    }
     // SAFETY: Passing a null buffer and size 0 asks `proc_pidinfo` for required buffer bytes.
     let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return (None, Vec::new(), None, Vec::new(), Some(false));
-    }
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    let needed_err = unsafe { *libc::__error() };
+    let needed_bytes = match crate::live::process::classify_macos_pidlistfds(needed, needed_err) {
+        crate::live::process::MacosFdListResult::Error => {
+            return (None, Vec::new(), None, Vec::new(), Some(false));
+        }
+        crate::live::process::MacosFdListResult::Empty => {
+            return (Some(0), Vec::new(), Some(0), Vec::new(), Some(true));
+        }
+        crate::live::process::MacosFdListResult::Bytes(n) => n,
+    };
     let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
     if entry_size == 0 {
         return (None, Vec::new(), None, Vec::new(), Some(false));
     }
-    let fd_count_est = (needed as usize / entry_size).min(MAX_FDS);
+    let fd_count_est = (needed_bytes / entry_size).min(MAX_FDS);
     let cap = fd_count_est.saturating_add(16).min(MAX_FDS);
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(cap);
     let buf_bytes = (cap * entry_size) as libc::c_int;
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    unsafe {
+        *libc::__error() = 0;
+    }
     // SAFETY: `fds` has capacity for `cap` `proc_fdinfo` entries (`buf_bytes` writable bytes).
     let got = unsafe {
         libc::proc_pidinfo(
@@ -5273,16 +5289,24 @@ fn get_proc_fds_and_sockets(
             buf_bytes,
         )
     };
-    if got <= 0 {
-        return (
-            Some(fd_count_est as u32),
-            Vec::new(),
-            None,
-            Vec::new(),
-            Some(false),
-        );
-    }
-    let actual = (got as usize / entry_size).min(cap);
+    // SAFETY: `__error()` returns a valid thread-local pointer to `errno` on Darwin.
+    let got_err = unsafe { *libc::__error() };
+    let got_bytes = match crate::live::process::classify_macos_pidlistfds(got, got_err) {
+        crate::live::process::MacosFdListResult::Error => {
+            return (
+                Some(fd_count_est as u32),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Some(false),
+            );
+        }
+        crate::live::process::MacosFdListResult::Empty => {
+            return (Some(0), Vec::new(), Some(0), Vec::new(), Some(true));
+        }
+        crate::live::process::MacosFdListResult::Bytes(n) => n,
+    };
+    let actual = (got_bytes / entry_size).min(cap);
     // SAFETY: `proc_pidinfo` wrote `actual` initialized `proc_fdinfo` entries.
     unsafe {
         fds.set_len(actual);
