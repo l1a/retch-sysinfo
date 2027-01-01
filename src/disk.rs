@@ -94,7 +94,7 @@ pub fn macos_volume_entry(m: &crate::macos_ffi::MacMount) -> Option<(String, u64
 }
 
 /// Filesystem types that are virtual/pseudo and should never appear in disk output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn is_skip_fs(fs_type: &str, include_fuse: bool) -> bool {
     const SKIP: &[&str] = &[
         "sysfs",
@@ -840,7 +840,6 @@ mod tests {
         assert!(is_skip_fs("fusectl", true)); // even with include_fuse
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn test_filter_and_select_mount_candidates_for_path() {
         let btrfs_mounts = "\

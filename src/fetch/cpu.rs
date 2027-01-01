@@ -1050,19 +1050,24 @@ pub(super) fn format_cpu_cores_plain(logical: usize, physical: Option<usize>) ->
     }
 }
 
-/// Reads a short sysfs CPU list file (such as `cpu_core/cpus`) into a small stack buffer,
-/// falling back to a full read only if the file fills the stack buffer.
+/// Reads a short sysfs CPU list file (such as `cpu_core/cpus`) into a small stack buffer until
+/// EOF, falling back to a full read only if the file reaches the stack buffer size.
 #[cfg(any(target_os = "linux", test))]
 fn read_cpu_list_file(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 256];
-    let n = file.read(&mut buf).ok()?;
-    if n < buf.len() {
-        return std::str::from_utf8(&buf[..n]).ok().map(str::to_string);
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => return std::str::from_utf8(&buf[..len]).ok().map(str::to_string),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
     let mut full = Vec::with_capacity(512);
-    full.extend_from_slice(&buf[..n]);
+    full.extend_from_slice(&buf[..len]);
     file.read_to_end(&mut full).ok()?;
     String::from_utf8(full).ok()
 }
@@ -1119,6 +1124,7 @@ fn open_dir_fd(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
     if fd < 0 {
         None
     } else {
+        // SAFETY: `fd >= 0` is a freshly opened descriptor uniquely owned here.
         Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 }

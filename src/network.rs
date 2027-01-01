@@ -305,19 +305,24 @@ fn parse_sysfs_u64(bytes: &[u8]) -> u64 {
     val
 }
 
-/// Reads a small Linux procfs file using a 4 KiB stack buffer (falling back to a heap read
-/// only if the file fills the stack buffer).
+/// Reads a small Linux procfs file into a 4 KiB stack buffer until EOF (spilling to a heap
+/// buffer only if the file reaches 4 KiB) so short `seq_file` reads never truncate output.
 #[cfg(target_os = "linux")]
 fn read_proc_file_small(path: &str) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 4096];
-    let n = file.read(&mut buf).ok()?;
-    if n < buf.len() {
-        return std::str::from_utf8(&buf[..n]).ok().map(str::to_string);
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => return std::str::from_utf8(&buf[..len]).ok().map(str::to_string),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
     let mut full = Vec::with_capacity(8192);
-    full.extend_from_slice(&buf[..n]);
+    full.extend_from_slice(&buf[..len]);
     file.read_to_end(&mut full).ok()?;
     String::from_utf8(full).ok()
 }
@@ -339,6 +344,7 @@ fn open_dir_fd(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
     if fd < 0 {
         None
     } else {
+        // SAFETY: `fd >= 0` is a freshly opened descriptor uniquely owned here.
         Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     }
 }
@@ -600,10 +606,19 @@ fn linux_netlink_ipv4_addrs() -> Option<Vec<(u32, std::net::Ipv4Addr)>> {
     }
 
     let mut addrs = Vec::new();
-    let mut buf = [0u8; 8 * 1024];
+    let mut buf = [0u8; 32 * 1024];
     for _ in 0..64 {
-        // SAFETY: `buf` is a writable 32 KiB stack buffer; `fd` is open.
-        let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        // SAFETY: `buf` is a writable 32 KiB stack buffer; `fd` is open. `MSG_TRUNC` makes
+        // `recv` report the untruncated datagram length so oversized dumps return `None`
+        // rather than silently dropping addresses.
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_TRUNC,
+            )
+        };
         if n < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -612,6 +627,9 @@ fn linux_netlink_ipv4_addrs() -> Option<Vec<(u32, std::net::Ipv4Addr)>> {
         }
         if n == 0 {
             break;
+        }
+        if (n as usize) > buf.len() {
+            return None;
         }
         match parse_netlink_ipv4_batch(&buf[..n as usize], &mut addrs) {
             NetlinkParseState::More => {}

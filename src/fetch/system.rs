@@ -1395,21 +1395,28 @@ pub(super) fn parse_linux_meminfo_summary(content: &str) -> Option<LinuxMeminfoS
     })
 }
 
-/// Reads Linux `/proc/meminfo` using a single 4 KiB stack buffer read (falling back to a heap
-/// read only if `/proc/meminfo` fills the buffer) so `--short` and `Standard` avoid creating
-/// `sysinfo::System`.
+/// Reads Linux `/proc/meminfo` into a 4 KiB stack buffer until EOF (spilling to a heap buffer
+/// only if the file reaches 4 KiB) so short `seq_file` reads never truncate output and
+/// `--short` / `Standard` avoid creating `sysinfo::System`.
 #[cfg(target_os = "linux")]
 pub(super) fn read_linux_meminfo_summary() -> Option<LinuxMeminfoSummary> {
     use std::io::Read;
     let mut file = std::fs::File::open("/proc/meminfo").ok()?;
     let mut buf = [0u8; 4096];
-    let n = file.read(&mut buf).ok()?;
-    if n < buf.len() {
-        let text = std::str::from_utf8(&buf[..n]).ok()?;
-        return parse_linux_meminfo_summary(text);
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => {
+                let text = std::str::from_utf8(&buf[..len]).ok()?;
+                return parse_linux_meminfo_summary(text);
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
     let mut full = Vec::with_capacity(8192);
-    full.extend_from_slice(&buf[..n]);
+    full.extend_from_slice(&buf[..len]);
     file.read_to_end(&mut full).ok()?;
     let text = std::str::from_utf8(&full).ok()?;
     parse_linux_meminfo_summary(text)
