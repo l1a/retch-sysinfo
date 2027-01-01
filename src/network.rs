@@ -872,18 +872,47 @@ pub(crate) fn lookup_pci_vendor(vendor_id: &str) -> Option<String> {
 pub fn detect_wifi() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let mut wifi_interface = None;
+        let mut wifi_ifaces = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
             for entry in entries.filter_map(|e| e.ok()) {
                 let path = entry.path();
                 if path.join("wireless").exists() || path.join("phy80211").exists() {
-                    wifi_interface = Some(entry.file_name().to_string_lossy().to_string());
-                    break;
+                    wifi_ifaces.push(entry.file_name().to_string_lossy().to_string());
                 }
             }
         }
+        wifi_ifaces.sort_by(|a, b| interface_sort_key(a).cmp(&interface_sort_key(b)));
+        if let Some(default_iface) = default_route_interface() {
+            if let Some(pos) = wifi_ifaces.iter().position(|n| n == &default_iface) {
+                let iface = wifi_ifaces.remove(pos);
+                wifi_ifaces.insert(0, iface);
+            }
+        }
 
-        if let Some(ref iface) = wifi_interface {
+        let mut no_ssid_fallback: Option<String> = None;
+        for iface in &wifi_ifaces {
+            if let Some(data) = crate::nl80211::query_interface_by_name(iface) {
+                let card_model = get_wifi_card_model(iface);
+                let prefix = if let Some(m) = card_model {
+                    format!("{m} [{iface}] - ")
+                } else {
+                    format!("[{iface}] - ")
+                };
+                let link_str = format_wifi_link_data(&data);
+                if let Some(ref ssid) = data.ssid {
+                    return Some(match link_str {
+                        Some(s) => format!("{prefix}{ssid} ({s})"),
+                        None => format!("{prefix}{ssid}"),
+                    });
+                }
+                if no_ssid_fallback.is_none() {
+                    if let Some(s) = link_str {
+                        no_ssid_fallback = Some(format!("{prefix}Connected ({s})"));
+                    }
+                }
+                continue;
+            }
+
             if let Ok(output) = std::process::Command::new("iw")
                 .args(["dev", iface, "link"])
                 .output()
@@ -904,7 +933,6 @@ pub fn detect_wifi() -> Option<String> {
                             if !link_strs.is_empty() {
                                 return Some(format!("{}{} ({})", prefix, s, link_strs.join(", ")));
                             }
-                            return Some(format!("{}{}", prefix, s));
                         }
                         return Some(format!("{}{}", prefix, s));
                     }
@@ -917,7 +945,7 @@ pub fn detect_wifi() -> Option<String> {
             .args([
                 "-t",
                 "-f",
-                "active,ssid,rate",
+                "active,ssid,rate,signal",
                 "device",
                 "wifi",
                 "list",
@@ -928,26 +956,8 @@ pub fn detect_wifi() -> Option<String> {
         {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 for line in stdout.lines() {
-                    let line = line.trim();
-                    if let Some(rest) = line.strip_prefix("yes:") {
-                        if let Some(colon_idx) = rest.rfind(':') {
-                            let ssid = &rest[..colon_idx];
-                            let rate = rest[colon_idx + 1..].trim();
-                            if !ssid.is_empty() {
-                                if !rate.is_empty()
-                                    && rate != "0"
-                                    && !rate.starts_with("0 ")
-                                    && rate != "0 Mbit/s"
-                                    && rate != "0 Mbps"
-                                {
-                                    return Some(format!("{} ({})", ssid, clean_rate(rate)));
-                                } else {
-                                    return Some(ssid.to_string());
-                                }
-                            }
-                        } else if !rest.is_empty() {
-                            return Some(rest.to_string());
-                        }
+                    if let Some(parsed) = parse_nmcli_wifi_line(line) {
+                        return Some(parsed);
                     }
                 }
             }
@@ -962,7 +972,7 @@ pub fn detect_wifi() -> Option<String> {
                 }
             }
         }
-        None
+        no_ssid_fallback
     }
 
     #[cfg(target_os = "macos")]
@@ -972,6 +982,9 @@ pub fn detect_wifi() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        if let Some(native) = crate::win_wlan::detect_wifi_windows() {
+            return Some(native);
+        }
         if let Ok(output) = std::process::Command::new("netsh")
             .args(["wlan", "show", "interfaces"])
             .output()
@@ -1006,13 +1019,13 @@ pub fn parse_proc_net_route(content: &str) -> Option<String> {
     None
 }
 
+/// Maps an IEEE 802.11 center frequency in MHz (2.4 / 5 / 6 GHz) to its channel number.
 #[allow(
     clippy::manual_is_multiple_of,
     clippy::manual_range_contains,
     dead_code
 )]
-fn freq_to_channel(freq_mhz: f64) -> Option<u32> {
-    let freq = freq_mhz.round() as u32;
+pub(crate) fn freq_mhz_to_channel(freq: u32) -> Option<u32> {
     if freq >= 2412 && freq <= 2472 {
         Some((freq - 2407) / 5)
     } else if freq == 2484 {
@@ -1035,15 +1048,56 @@ fn freq_to_channel(freq_mhz: f64) -> Option<u32> {
 }
 
 #[allow(dead_code)]
-fn get_wifi_card_model(iface: &str) -> Option<String> {
-    let vendor = std::fs::read_to_string(format!("/sys/class/net/{}/device/vendor", iface)).ok()?;
-    let device = std::fs::read_to_string(format!("/sys/class/net/{}/device/device", iface)).ok()?;
-    let vendor_clean = vendor.trim().trim_start_matches("0x").to_lowercase();
-    let device_clean = device.trim().trim_start_matches("0x").to_lowercase();
+fn freq_to_channel(freq_mhz: f64) -> Option<u32> {
+    if !freq_mhz.is_finite() || freq_mhz < 0.0 {
+        return None;
+    }
+    freq_mhz_to_channel(freq_mhz.round() as u32)
+}
 
-    let vendor_name = lookup_pci_vendor(&vendor_clean);
-    let model_name = crate::gpu::lookup_pci_device(&vendor_clean, &device_clean);
+/// Derives an integer Mbit/s link speed from optional RX/TX bitrates, filtering non-positive
+/// or non-finite values on each side.
+#[allow(dead_code)]
+pub(crate) fn derive_wifi_link_speed_mbps(
+    rx_mbps: Option<f32>,
+    tx_mbps: Option<f32>,
+) -> Option<u64> {
+    let valid = |v: Option<f32>| v.filter(|x| x.is_finite() && *x > 0.0);
+    let best = match (valid(rx_mbps), valid(tx_mbps)) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let rounded = best.round() as u64;
+    (rounded > 0).then_some(rounded)
+}
 
+/// Extracts `(vendor, model)` strings from `/run/udev/data/+pci:<slot>` contents.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_udev_pci_vendor_model(data: &str) -> (Option<String>, Option<String>) {
+    let mut vendor = None;
+    let mut model = None;
+    for line in data.lines() {
+        if let Some(v) = line.strip_prefix("E:ID_VENDOR_FROM_DATABASE=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                vendor = Some(trimmed.to_string());
+            }
+        } else if let Some(m) = line.strip_prefix("E:ID_MODEL_FROM_DATABASE=") {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                model = Some(trimmed.to_string());
+            }
+        }
+    }
+    (vendor, model)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_wifi_card_name(
+    vendor_name: Option<String>,
+    model_name: Option<String>,
+) -> Option<String> {
     match (vendor_name, model_name) {
         (Some(v), Some(m)) => {
             let v_clean = v.replace(", Inc.", "").replace(" Corporation", "");
@@ -1067,10 +1121,118 @@ fn get_wifi_card_model(iface: &str) -> Option<String> {
 }
 
 #[allow(dead_code)]
+fn get_wifi_card_model(iface: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(target) = std::fs::read_link(format!("/sys/class/net/{iface}/device")) {
+            if let Some(slot) = target.file_name().and_then(|s| s.to_str()) {
+                if let Ok(data) = std::fs::read_to_string(format!("/run/udev/data/+pci:{slot}")) {
+                    let (vendor, model) = parse_udev_pci_vendor_model(&data);
+                    if let Some(formatted) = format_wifi_card_name(vendor, model) {
+                        return Some(formatted);
+                    }
+                }
+            }
+        }
+        let vendor =
+            std::fs::read_to_string(format!("/sys/class/net/{iface}/device/vendor")).ok()?;
+        let device =
+            std::fs::read_to_string(format!("/sys/class/net/{iface}/device/device")).ok()?;
+        let vendor_clean = vendor.trim().trim_start_matches("0x").to_lowercase();
+        let device_clean = device.trim().trim_start_matches("0x").to_lowercase();
+        let vendor_name = lookup_pci_vendor(&vendor_clean);
+        let model_name = crate::gpu::lookup_pci_device(&vendor_clean, &device_clean);
+        format_wifi_card_name(vendor_name, model_name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = iface;
+        None
+    }
+}
+
+/// Splits a terse `nmcli -t` line on unescaped `:` separators.
+#[cfg(any(target_os = "linux", test))]
+fn split_nmcli_terse(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            } else {
+                cur.push('\\');
+            }
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Parses one line of `nmcli -t -f active,ssid,rate,signal device wifi list --rescan no`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_nmcli_wifi_line(line: &str) -> Option<String> {
+    let fields = split_nmcli_terse(line.trim());
+    if fields.first().map(String::as_str) != Some("yes") {
+        return None;
+    }
+    let ssid = fields.get(1)?.trim();
+    if ssid.is_empty() {
+        return None;
+    }
+    let mut details = Vec::new();
+    if let Some(rate) = fields.get(2).map(|r| r.trim()) {
+        if !rate.is_empty()
+            && rate != "0"
+            && !rate.starts_with("0 ")
+            && rate != "0 Mbit/s"
+            && rate != "0 Mbps"
+        {
+            details.push(clean_rate(rate));
+        }
+    }
+    if let Some(sig) = fields.get(3).and_then(|s| s.trim().parse::<u8>().ok()) {
+        if sig <= 100 {
+            details.push(format!("{sig}%"));
+        }
+    }
+    if details.is_empty() {
+        Some(ssid.to_string())
+    } else {
+        Some(format!("{ssid} ({})", details.join(", ")))
+    }
+}
+
+#[allow(dead_code)]
 fn clean_rate(rate: &str) -> String {
     rate.replace("MBit/s", "Mbps")
         .replace("GBit/s", "Gbps")
         .replace("Bit/s", "bps")
+}
+
+/// Structured, feature-independent Wi-Fi link telemetry shared across OS backends,
+/// `detect_wifi()`, and `live::WifiLinkSnapshot`.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct WifiLinkData {
+    pub ssid: Option<String>,
+    pub signal_dbm: Option<i32>,
+    pub signal_pct: Option<u8>,
+    pub rx_bitrate_mbps: Option<f32>,
+    pub tx_bitrate_mbps: Option<f32>,
+    pub freq_mhz: Option<u32>,
+    pub channel: Option<u32>,
+    pub channel_width_mhz: Option<u16>,
+    pub phy_standard: Option<String>,
+    pub expected_throughput_mbps: Option<f32>,
+    pub tx_retries: Option<u32>,
+    pub tx_failed: Option<u32>,
+    pub beacon_loss: Option<u32>,
 }
 
 /// Wi-Fi radio and link telemetry parsed for a connected wireless interface.
@@ -1079,6 +1241,8 @@ fn clean_rate(rate: &str) -> String {
 pub struct WifiLink {
     /// Channel center frequency in MHz (when reported).
     pub freq: Option<f64>,
+    /// Channel bandwidth in MHz (when reported, e.g. `80`, `160`, `320`).
+    pub channel_width_mhz: Option<u16>,
     /// Receive link rate string (e.g. `"1200 Mbps"`).
     pub rx_rate: Option<String>,
     /// Transmit link rate string (e.g. `"1200 Mbps"`).
@@ -1087,6 +1251,24 @@ pub struct WifiLink {
     pub signal_dbm: Option<i32>,
     /// 802.11 PHY generation standard (e.g. `"802.11ax"`).
     pub phy_standard: Option<String>,
+}
+
+/// Extract the channel width in MHz from an `iw dev <iface> link` bitrate line.
+#[allow(dead_code)]
+pub(crate) fn parse_iw_width_mhz(bitrate_line: &str) -> Option<u16> {
+    for tok in bitrate_line.split_whitespace() {
+        match tok {
+            "5MHz" => return Some(5),
+            "10MHz" => return Some(10),
+            "20MHz" => return Some(20),
+            "40MHz" => return Some(40),
+            "80MHz" => return Some(80),
+            "80+80MHz" | "160MHz" => return Some(160),
+            "320MHz" => return Some(320),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Extract the 802.11 PHY generation standard from an `iw dev <iface> link` bitrate line.
@@ -1111,54 +1293,111 @@ pub(crate) fn dbm_to_signal_pct(dbm: i32) -> u32 {
     (2 * (dbm + 100)).clamp(0, 100) as u32
 }
 
-/// Format a single [`WifiLink`] into its parenthesised link summary
-/// (e.g. `"802.11ax, 5.2 GHz ch36 [↓960.7 Mbps ↑1081.7 Mbps], 72%"`).
-#[allow(dead_code)]
-pub(crate) fn format_wifi_link(link: &WifiLink) -> Option<String> {
-    let freq_str = link.freq.map(|f| {
-        let ghz_mhz = if f >= 1000.0 {
-            format!("{:.1} GHz", f / 1000.0)
+/// Formats shared Wi-Fi link parameters without nested parentheses so downstream SSID
+/// redaction (`rsplit_once(" (")`) keeps working cleanly.
+#[allow(dead_code, clippy::too_many_arguments)]
+fn format_wifi_link_parts(
+    phy_standard: Option<&str>,
+    freq_mhz: Option<f64>,
+    channel: Option<u32>,
+    channel_width_mhz: Option<u16>,
+    rx_rate: Option<&str>,
+    tx_rate: Option<&str>,
+    signal_dbm: Option<i32>,
+    signal_pct: Option<u8>,
+) -> Option<String> {
+    let mut radio_parts = Vec::new();
+    if let Some(f) = freq_mhz {
+        if f >= 1000.0 {
+            radio_parts.push(format!("{:.1} GHz", f / 1000.0));
         } else {
-            format!("{} MHz", f)
-        };
-        if let Some(ch) = freq_to_channel(f) {
-            format!("{} ch{}", ghz_mhz, ch)
-        } else {
-            ghz_mhz
+            radio_parts.push(format!("{f} MHz"));
         }
-    });
+    }
+    if let Some(ch) = channel.or_else(|| freq_mhz.and_then(freq_to_channel)) {
+        radio_parts.push(format!("ch{ch}"));
+    }
+    if let Some(w) = channel_width_mhz.filter(|&w| w > 0) {
+        radio_parts.push(format!("{w}MHz"));
+    }
+    let freq_str = (!radio_parts.is_empty()).then(|| radio_parts.join(" "));
 
     let mut rx_tx = Vec::new();
-    if let Some(ref rx) = link.rx_rate {
+    if let Some(rx) = rx_rate {
         if rx != "0" && !rx.starts_with("0 ") && rx != "0 Mbps" && rx != "0 MBit/s" {
             rx_tx.push(format!("↓{}", clean_rate(rx)));
         }
     }
-    if let Some(ref tx) = link.tx_rate {
+    if let Some(tx) = tx_rate {
         if tx != "0" && !tx.starts_with("0 ") && tx != "0 Mbps" && tx != "0 MBit/s" {
             rx_tx.push(format!("↑{}", clean_rate(tx)));
         }
     }
 
     let band_rates = match (freq_str, rx_tx.is_empty()) {
-        (Some(f), false) => Some(format!("{} [{}]", f, rx_tx.join(" "))),
+        (Some(f), false) => Some(format!("{f} [{}]", rx_tx.join(" "))),
         (Some(f), true) => Some(f),
         (None, false) => Some(rx_tx.join(" ")),
         (None, true) => None,
     };
 
     let mut parts = Vec::new();
-    if let Some(ref phy) = link.phy_standard {
-        parts.push(phy.clone());
+    if let Some(phy) = phy_standard {
+        parts.push(phy.to_string());
     }
     if let Some(br) = band_rates {
         parts.push(br);
     }
-    if let Some(dbm) = link.signal_dbm {
-        parts.push(format!("{}%", dbm_to_signal_pct(dbm)));
+    match (signal_dbm, signal_pct) {
+        (Some(dbm), pct) => {
+            let p = pct.unwrap_or_else(|| dbm_to_signal_pct(dbm) as u8);
+            parts.push(format!("{dbm} dBm / {p}%"));
+        }
+        (None, Some(p)) => parts.push(format!("{p}%")),
+        (None, None) => {}
     }
 
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Format a [`WifiLinkData`] into its parenthesised link summary
+/// (e.g. `"802.11ax, 5.7 GHz ch149 160MHz [↓2161.3 Mbps ↑1921.5 Mbps], -48 dBm / 100%"`).
+#[allow(dead_code)]
+pub(crate) fn format_wifi_link_data(link: &WifiLinkData) -> Option<String> {
+    let rx = link
+        .rx_bitrate_mbps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| format!("{v:.1} Mbps"));
+    let tx = link
+        .tx_bitrate_mbps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| format!("{v:.1} Mbps"));
+    format_wifi_link_parts(
+        link.phy_standard.as_deref(),
+        link.freq_mhz.map(f64::from),
+        link.channel,
+        link.channel_width_mhz,
+        rx.as_deref(),
+        tx.as_deref(),
+        link.signal_dbm,
+        link.signal_pct,
+    )
+}
+
+/// Format a single [`WifiLink`] into its parenthesised link summary
+/// (e.g. `"802.11ax, 5.2 GHz ch36 160MHz [↓960.7 Mbps ↑1081.7 Mbps], -64 dBm / 72%"`).
+#[allow(dead_code)]
+pub(crate) fn format_wifi_link(link: &WifiLink) -> Option<String> {
+    format_wifi_link_parts(
+        link.phy_standard.as_deref(),
+        link.freq,
+        None,
+        link.channel_width_mhz,
+        link.rx_rate.as_deref(),
+        link.tx_rate.as_deref(),
+        link.signal_dbm,
+        None,
+    )
 }
 
 /// Parses connected SSID and link metrics from `iw dev <iface> link` output.
@@ -1201,6 +1440,9 @@ pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
                 if link.phy_standard.is_none() {
                     link.phy_standard = parse_iw_phy_standard(rx_str).map(str::to_string);
                 }
+                if link.channel_width_mhz.is_none() {
+                    link.channel_width_mhz = parse_iw_width_mhz(rx_str);
+                }
             }
         } else if trimmed.starts_with("tx bitrate:") {
             if let Some(ref mut link) = current_link {
@@ -1213,6 +1455,9 @@ pub fn parse_iw_link_output(stdout: &str) -> (Option<String>, Vec<WifiLink>) {
                 link.tx_rate = Some(rate);
                 if let Some(phy) = parse_iw_phy_standard(tx_str) {
                     link.phy_standard = Some(phy.to_string());
+                }
+                if let Some(w) = parse_iw_width_mhz(tx_str) {
+                    link.channel_width_mhz = Some(w);
                 }
             }
         }
@@ -2493,13 +2738,14 @@ mod tests {
         assert_eq!(ssid, Some("OfficeNet".to_string()));
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].freq, Some(6135.0));
+        assert_eq!(links[0].channel_width_mhz, Some(160));
         assert_eq!(links[0].rx_rate, Some("6.0 MBit/s".to_string()));
         assert_eq!(links[0].tx_rate, Some("864.6 MBit/s".to_string()));
         assert_eq!(links[0].signal_dbm, Some(-64));
         assert_eq!(links[0].phy_standard.as_deref(), Some("802.11ax"));
         assert_eq!(
             format_wifi_link(&links[0]).as_deref(),
-            Some("802.11ax, 6.1 GHz ch37 [↓6.0 Mbps ↑864.6 Mbps], 72%")
+            Some("802.11ax, 6.1 GHz ch37 160MHz [↓6.0 Mbps ↑864.6 Mbps], -64 dBm / 72%")
         );
 
         // MLO multi-link mock output
@@ -2509,6 +2755,68 @@ mod tests {
         assert_eq!(links_mlo.len(), 2);
         assert_eq!(links_mlo[0].freq, Some(5180.0));
         assert_eq!(links_mlo[1].freq, Some(6135.0));
+    }
+
+    #[test]
+    fn test_derive_wifi_link_speed_mbps_and_format_data() {
+        assert_eq!(
+            derive_wifi_link_speed_mbps(Some(2161.3), Some(1921.5)),
+            Some(2161)
+        );
+        assert_eq!(derive_wifi_link_speed_mbps(None, Some(866.7)), Some(867));
+        assert_eq!(derive_wifi_link_speed_mbps(Some(f32::NAN), Some(0.0)), None);
+        assert_eq!(derive_wifi_link_speed_mbps(Some(0.2), None), None);
+
+        let data = WifiLinkData {
+            ssid: Some("TestWiFi".to_string()),
+            signal_dbm: Some(-48),
+            signal_pct: Some(100),
+            rx_bitrate_mbps: Some(2161.3),
+            tx_bitrate_mbps: Some(1921.5),
+            freq_mhz: Some(5745),
+            channel: Some(149),
+            channel_width_mhz: Some(160),
+            phy_standard: Some("802.11ax".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_wifi_link_data(&data).as_deref(),
+            Some("802.11ax, 5.7 GHz ch149 160MHz [↓2161.3 Mbps ↑1921.5 Mbps], -48 dBm / 100%")
+        );
+
+        let ch_only = WifiLinkData {
+            channel: Some(149),
+            signal_pct: Some(85),
+            tx_bitrate_mbps: Some(866.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_wifi_link_data(&ch_only).as_deref(),
+            Some("ch149 [↑866.0 Mbps], 85%")
+        );
+    }
+
+    #[test]
+    fn test_parse_udev_pci_vendor_model_and_nmcli() {
+        let udev = "\
+E:ID_PCI_CLASS_FROM_DATABASE=Network controller
+E:ID_VENDOR_FROM_DATABASE=MEDIATEK Corp.
+E:ID_MODEL_FROM_DATABASE=MT7925 802.11be 160MHz 2x2 PCIe Wireless Network Adapter [Filogic 360]
+";
+        let (v, m) = parse_udev_pci_vendor_model(udev);
+        assert_eq!(
+            format_wifi_card_name(v, m).as_deref(),
+            Some("MEDIATEK Corp. MT7925 802.11be 160MHz 2x2 PCIe Wireless Network Adapter [Filogic 360]")
+        );
+        assert_eq!(
+            parse_nmcli_wifi_line(r"yes:Cafe\:5G:270 Mbit/s:82").as_deref(),
+            Some("Cafe:5G (270 Mbit/s, 82%)")
+        );
+        assert_eq!(
+            parse_nmcli_wifi_line("yes:HomeNet:0 Mbit/s:65").as_deref(),
+            Some("HomeNet (65%)")
+        );
+        assert_eq!(parse_nmcli_wifi_line("no:OtherNet:540 Mbit/s:90"), None);
     }
 
     #[test]

@@ -334,7 +334,7 @@ pub(crate) fn sample_net_io_with_loopback(include_loopback: bool) -> Vec<IoCount
 
 /// Detailed network interface counters and link state for live telemetry consumers.
 #[cfg(any(target_os = "macos", all(not(target_os = "linux"), feature = "live")))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NetInterfaceSample {
     pub interface: String,
     pub is_up: bool,
@@ -345,6 +345,8 @@ pub(crate) struct NetInterfaceSample {
     pub rx_errors: Option<u64>,
     pub tx_errors: Option<u64>,
     pub link_speed_mbps: Option<u64>,
+    #[cfg(feature = "live")]
+    pub wifi: Option<crate::network::WifiLinkData>,
 }
 
 /// Samples detailed network interface stats off Linux, optionally including loopback.
@@ -357,7 +359,7 @@ pub(crate) fn sample_net_stats_with_loopback(include_loopback: bool) -> Vec<NetI
 
     #[cfg(target_os = "macos")]
     {
-        mac_ffi::sample_interfaces_detailed(include_loopback)
+        mac_ffi::sample_interfaces_detailed(include_loopback, true)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -542,21 +544,38 @@ mod win_ffi {
             .collect()
     }
 
-    /// Reads detailed per-interface counters and operational state via `GetIfTable2`.
+    /// Reads detailed per-interface counters and operational state via `GetIfTable2`,
+    /// enriched with native `wlanapi.dll` Wi-Fi telemetry when connected.
     #[cfg(feature = "live")]
     pub fn sample_interfaces_detailed(include_loopback: bool) -> Vec<super::NetInterfaceSample> {
+        let mut wlan_links = crate::win_wlan::query_all_wifi_links();
         crate::win_iftable::interfaces_with_loopback(include_loopback)
             .into_iter()
-            .map(|row| super::NetInterfaceSample {
-                interface: row.name,
-                is_up: row.is_up,
-                rx_bytes: row.in_octets,
-                tx_bytes: row.out_octets,
-                rx_packets: Some(row.in_packets),
-                tx_packets: Some(row.out_packets),
-                rx_errors: Some(row.in_errors),
-                tx_errors: Some(row.out_errors),
-                link_speed_mbps: row.link_speed_mbps,
+            .map(|row| {
+                let wifi = wlan_links
+                    .iter()
+                    .position(|(guid, _)| *guid == row.interface_guid)
+                    .map(|idx| wlan_links.swap_remove(idx).1);
+                let link_speed_mbps = row.link_speed_mbps.or_else(|| {
+                    wifi.as_ref().and_then(|w| {
+                        crate::network::derive_wifi_link_speed_mbps(
+                            w.rx_bitrate_mbps,
+                            w.tx_bitrate_mbps,
+                        )
+                    })
+                });
+                super::NetInterfaceSample {
+                    interface: row.name,
+                    is_up: row.is_up,
+                    rx_bytes: row.in_octets,
+                    tx_bytes: row.out_octets,
+                    rx_packets: Some(row.in_packets),
+                    tx_packets: Some(row.out_packets),
+                    rx_errors: Some(row.in_errors),
+                    tx_errors: Some(row.out_errors),
+                    link_speed_mbps,
+                    wifi,
+                }
             })
             .collect()
     }
@@ -618,7 +637,7 @@ mod mac_ffi {
     /// against the live `Net` field) without this module having to know the sockaddr
     /// layout at all.
     pub(super) fn sample_interfaces_with_loopback(include_loopback: bool) -> Vec<IoCounters> {
-        sample_interfaces_detailed(include_loopback)
+        sample_interfaces_detailed(include_loopback, false)
             .into_iter()
             .map(|s| IoCounters {
                 device: s.interface,
@@ -630,7 +649,14 @@ mod mac_ffi {
 
     pub(super) fn sample_interfaces_detailed(
         include_loopback: bool,
+        include_wifi: bool,
     ) -> Vec<super::NetInterfaceSample> {
+        #[cfg(feature = "live")]
+        let mut mac_wifi = include_wifi
+            .then(crate::macos_ffi::get_wifi_link_raw)
+            .flatten();
+        #[cfg(not(feature = "live"))]
+        let _ = include_wifi;
         let mut out = Vec::new();
         let mut mib: [i32; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0];
 
@@ -689,6 +715,27 @@ mod mac_ffi {
                         if include_loopback || !is_loopback(&name) {
                             let flags = hdr.ifm_flags;
                             let bps = hdr.ifm_data.ifi_baudrate;
+                            #[cfg(feature = "live")]
+                            let wifi = if mac_wifi.as_ref().is_some_and(|(ifn, _)| ifn == &name) {
+                                mac_wifi.take().map(|(_, data)| data)
+                            } else {
+                                None
+                            };
+                            #[cfg(feature = "live")]
+                            let link_speed_mbps = (bps > 0)
+                                .then_some(bps / 1_000_000)
+                                .filter(|&m| m > 0)
+                                .or_else(|| {
+                                    wifi.as_ref().and_then(|w| {
+                                        crate::network::derive_wifi_link_speed_mbps(
+                                            w.rx_bitrate_mbps,
+                                            w.tx_bitrate_mbps,
+                                        )
+                                    })
+                                });
+                            #[cfg(not(feature = "live"))]
+                            let link_speed_mbps =
+                                (bps > 0).then_some(bps / 1_000_000).filter(|&m| m > 0);
                             out.push(super::NetInterfaceSample {
                                 interface: name,
                                 is_up: (flags & (libc::IFF_UP | libc::IFF_RUNNING))
@@ -699,9 +746,9 @@ mod mac_ffi {
                                 tx_packets: Some(hdr.ifm_data.ifi_opackets),
                                 rx_errors: Some(hdr.ifm_data.ifi_ierrors),
                                 tx_errors: Some(hdr.ifm_data.ifi_oerrors),
-                                link_speed_mbps: (bps > 0)
-                                    .then_some(bps / 1_000_000)
-                                    .filter(|&m| m > 0),
+                                link_speed_mbps,
+                                #[cfg(feature = "live")]
+                                wifi,
                             });
                         }
                     }
