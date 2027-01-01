@@ -357,16 +357,39 @@ pub(super) fn format_macos_cpu_cache(levels: &[MacosPerfLevelCache]) -> Option<S
     format_cpu_cache_entries(&entries)
 }
 
-/// Parses Linux `/proc/cpuinfo` in a single pass, returning
-/// `(brand_override, logical_cpus, physical_cores)`.
+/// Parsed summary of Linux `/proc/cpuinfo`, including optional SMT core-group representatives
+/// so `detect_hybrid_cores_with_groups` only reads one `cpufreq` policy per physical core.
+#[cfg(any(target_os = "linux", test))]
+pub(super) struct LinuxCpuinfo {
+    pub(super) brand: Option<String>,
+    pub(super) logical: usize,
+    pub(super) physical: Option<usize>,
+    /// `(representative_cpu_id, thread_count)` pairs when every logical CPU had valid
+    /// `processor`, `core id`, and `physical id` fields.
+    pub(super) core_groups: Option<Vec<(usize, usize)>>,
+}
+
+/// Reads Linux `/proc/cpuinfo` into a pre-sized buffer to avoid `std::fs::read_to_string`'s
+/// 32-byte doubling ramp on `st_size == 0` procfs pseudo-files.
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_cpuinfo() -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/proc/cpuinfo").ok()?;
+    let mut buf = String::with_capacity(64 * 1024);
+    file.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Parses Linux `/proc/cpuinfo` in a single pass with zero per-CPU string allocations,
+/// returning brand, logical count, physical count, and optional SMT core-group representatives.
 ///
 /// Matches `sysinfo`'s `get_physical_core_count()` logic (`(core_id, physical_id)` pairs,
 /// falling back to per-`processor` entries when `core id` / `physical id` are absent).
-/// Leaves `brand_override` as `None` when ARM `CPU implementer` + `CPU part` IDs are
-/// present so callers still defer to `sysinfo`'s ARM part-number lookup table.
+/// Leaves `brand` as `None` when ARM `CPU implementer` + `CPU part` IDs are present so callers
+/// still defer to `sysinfo`'s ARM part-number lookup table.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usize, Option<usize>)> {
-    use std::collections::HashSet;
+pub(super) fn parse_linux_cpuinfo_detailed(content: &str) -> Option<LinuxCpuinfo> {
+    use std::collections::{HashMap, HashSet};
 
     let mut logical = 0usize;
     let mut seen_first_proc = false;
@@ -375,30 +398,66 @@ pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usiz
     let mut first_has_impl = false;
     let mut first_has_part = false;
 
-    let mut physical_set: HashSet<String> = HashSet::new();
-    let mut proc_id = "";
-    let mut core_id = "";
-    let mut physical_id = "";
+    let mut hw_groups: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut fallback_set: HashSet<&str> = HashSet::new();
+    let mut all_have_hw_ids = true;
 
-    let flush_core =
-        |set: &mut HashSet<String>, core: &mut &str, phys: &mut &str, cpu: &mut &str| {
-            if !core.is_empty() && !phys.is_empty() {
-                set.insert(format!("{core} {phys}"));
-            } else if !cpu.is_empty() {
-                set.insert((*cpu).to_string());
+    struct ProcEntry<'a> {
+        id: &'a str,
+        num: Option<usize>,
+        core: &'a str,
+        phys: &'a str,
+    }
+
+    let mut cur = ProcEntry {
+        id: "",
+        num: None,
+        core: "",
+        phys: "",
+    };
+
+    fn flush_core<'a>(
+        hw: &mut HashMap<(&'a str, &'a str), usize>,
+        grp: &mut Vec<(usize, usize)>,
+        fb: &mut HashSet<&'a str>,
+        all_hw: &mut bool,
+        cur: &mut ProcEntry<'a>,
+    ) {
+        if !cur.core.is_empty() && !cur.phys.is_empty() {
+            if let Some(&idx) = hw.get(&(cur.core, cur.phys)) {
+                grp[idx].1 += 1;
+                if cur.num.is_none() {
+                    *all_hw = false;
+                }
+            } else {
+                let idx = grp.len();
+                hw.insert((cur.core, cur.phys), idx);
+                if let Some(num) = cur.num {
+                    grp.push((num, 1));
+                } else {
+                    *all_hw = false;
+                    grp.push((0, 1));
+                }
             }
-            *core = "";
-            *phys = "";
-            *cpu = "";
-        };
+        } else if !cur.id.is_empty() {
+            *all_hw = false;
+            fb.insert(cur.id);
+        }
+        cur.core = "";
+        cur.phys = "";
+        cur.id = "";
+        cur.num = None;
+    }
 
     for line in content.lines() {
         if line.is_empty() {
             flush_core(
-                &mut physical_set,
-                &mut core_id,
-                &mut physical_id,
-                &mut proc_id,
+                &mut hw_groups,
+                &mut groups,
+                &mut fallback_set,
+                &mut all_have_hw_ids,
+                &mut cur,
             );
             in_first_proc = false;
             continue;
@@ -410,8 +469,9 @@ pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usiz
         let val = raw_val.trim();
         match key {
             "processor" => {
-                proc_id = val;
-                if val.parse::<usize>().is_ok() {
+                cur.id = val;
+                if let Ok(num) = val.parse::<usize>() {
+                    cur.num = Some(num);
                     logical += 1;
                     if !seen_first_proc {
                         seen_first_proc = true;
@@ -419,10 +479,12 @@ pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usiz
                     } else {
                         in_first_proc = false;
                     }
+                } else {
+                    cur.num = None;
                 }
             }
-            "core id" => core_id = val,
-            "physical id" => physical_id = val,
+            "core id" => cur.core = val,
+            "physical id" => cur.phys = val,
             "model name" if in_first_proc && first_model_name.is_none() => {
                 first_model_name = trim_cpu_brand(val);
             }
@@ -432,10 +494,11 @@ pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usiz
         }
     }
     flush_core(
-        &mut physical_set,
-        &mut core_id,
-        &mut physical_id,
-        &mut proc_id,
+        &mut hw_groups,
+        &mut groups,
+        &mut fallback_set,
+        &mut all_have_hw_ids,
+        &mut cur,
     );
 
     if logical == 0 {
@@ -447,8 +510,24 @@ pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usiz
     } else {
         first_model_name
     };
-    let physical = (!physical_set.is_empty()).then_some(physical_set.len());
-    Some((brand, logical, physical))
+    let phys_count = hw_groups.len() + fallback_set.len();
+    let physical = (phys_count > 0).then_some(phys_count);
+    let core_groups = (all_have_hw_ids && !groups.is_empty()).then_some(groups);
+    Some(LinuxCpuinfo {
+        brand,
+        logical,
+        physical,
+        core_groups,
+    })
+}
+
+/// Parses Linux `/proc/cpuinfo` in a single pass, returning
+/// `(brand_override, logical_cpus, physical_cores)`.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+pub(super) fn parse_linux_cpuinfo(content: &str) -> Option<(Option<String>, usize, Option<usize>)> {
+    let ci = parse_linux_cpuinfo_detailed(content)?;
+    Some((ci.brand, ci.logical, ci.physical))
 }
 
 /// Parses a Linux sysfs cache `size` string (e.g. `"32K"`, `"16M"`, `"1280K"`) into KiB.
@@ -971,62 +1050,361 @@ pub(super) fn format_cpu_cores_plain(logical: usize, physical: Option<usize>) ->
     }
 }
 
-/// On Linux, detects hybrid topology (P-cores + E-cores) by grouping CPUs by their maximum
-/// cpufreq frequency. Returns `None` if not hybrid or unavailable.
+/// Reads a short sysfs CPU list file (such as `cpu_core/cpus`) into a small stack buffer until
+/// EOF, falling back to a full read only if the file reaches the stack buffer size.
+#[cfg(any(target_os = "linux", test))]
+fn read_cpu_list_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    while len < buf.len() {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => return std::str::from_utf8(&buf[..len]).ok().map(str::to_string),
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let mut full = Vec::with_capacity(512);
+    full.extend_from_slice(&buf[..len]);
+    file.read_to_end(&mut full).ok()?;
+    String::from_utf8(full).ok()
+}
+
+/// Fast-path Intel hybrid P/E detection from `/sys/devices/cpu_core/cpus` and
+/// `/sys/devices/cpu_atom/cpus` (2 reads instead of scanning every `cpufreq/policy*`).
+///
+/// Uses the kernel's authoritative Intel hybrid PMU split directly rather than inferring two
+/// `cpufreq` frequency tiers, improving P/E detection on Turbo Boost Max 3.0 favored-core CPUs,
+/// Meteor Lake (where LP E-cores are listed under `cpu_atom`), and hybrid hosts without `cpufreq`.
+/// Returns `None` on non-hybrid Intel, AMD, ARM, missing/malformed lists, overlapping IDs,
+/// or topologies whose `cpu_core` + `cpu_atom` counts do not sum to `logical`, so callers fall
+/// back to `cpufreq` scanning.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn hybrid_cores_from_intel_pmu(
+    devices_root: &std::path::Path,
+    logical: usize,
+) -> Option<String> {
+    let p_raw = read_cpu_list_file(&devices_root.join("cpu_core/cpus"))?;
+    let e_raw = read_cpu_list_file(&devices_root.join("cpu_atom/cpus"))?;
+    let p_cpus = parse_cpu_list_range(&p_raw);
+    let e_cpus = parse_cpu_list_range(&e_raw);
+    if p_cpus.is_empty() || e_cpus.is_empty() {
+        return None;
+    }
+    if p_cpus.len().saturating_add(e_cpus.len()) != logical {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(logical);
+    for &cpu in p_cpus.iter().chain(e_cpus.iter()) {
+        if !seen.insert(cpu) {
+            return None;
+        }
+    }
+    Some(format!(
+        "{}P + {}E / {}T",
+        p_cpus.len(),
+        e_cpus.len(),
+        logical
+    ))
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn detect_hybrid_cores(logical: usize) -> Option<String> {
-    hybrid_cores_in(
+fn open_dir_fd(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `fd >= 0` is wrapped immediately in
+    // `OwnedFd` so it is closed exactly once on drop.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        // SAFETY: `fd >= 0` is a freshly opened descriptor uniquely owned here.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_at_small(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    rel: &std::ffi::CStr,
+    buf: &mut [u8],
+) -> Option<usize> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `rel` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            rel.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw >= 0` is uniquely owned and closed on drop.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    loop {
+        // SAFETY: `fd` is open for reading and `buf` is valid writable storage.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        return Some(n as usize);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_at_to_string(dir_fd: std::os::fd::BorrowedFd<'_>, rel: &std::ffi::CStr) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `rel` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            rel.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw >= 0` is uniquely owned and transferred into `File`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    let mut s = String::with_capacity(64);
+    file.read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ascii_u64_trimmed(bytes: &[u8]) -> Option<u64> {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in trimmed {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+#[cfg(target_os = "linux")]
+fn format_rel_cstr<'a>(
+    stack_buf: &'a mut [u8; 64],
+    name: &str,
+    suffix: &str,
+) -> Option<std::borrow::Cow<'a, std::ffi::CStr>> {
+    let total = name.len().checked_add(suffix.len())?.checked_add(1)?;
+    if total <= stack_buf.len() {
+        let nb = name.as_bytes();
+        let sb = suffix.as_bytes();
+        stack_buf[..nb.len()].copy_from_slice(nb);
+        stack_buf[nb.len()..nb.len() + sb.len()].copy_from_slice(sb);
+        stack_buf[total - 1] = 0;
+        let cstr = std::ffi::CStr::from_bytes_with_nul(&stack_buf[..total]).ok()?;
+        Some(std::borrow::Cow::Borrowed(cstr))
+    } else {
+        let mut s = String::with_capacity(total - 1);
+        s.push_str(name);
+        s.push_str(suffix);
+        std::ffi::CString::new(s).ok().map(std::borrow::Cow::Owned)
+    }
+}
+
+/// On Linux, detects hybrid topology (P-cores + E-cores) via Intel PMU `cpu_core`/`cpu_atom`
+/// lists first, falling back to `cpufreq` maximum frequency grouping using `core_groups` to
+/// sample only one logical CPU per physical core on SMT systems.
+#[cfg(target_os = "linux")]
+pub(super) fn detect_hybrid_cores_with_groups(
+    logical: usize,
+    core_groups: Option<&[(usize, usize)]>,
+) -> Option<String> {
+    if let Some(label) = hybrid_cores_from_intel_pmu(std::path::Path::new("/sys/devices"), logical)
+    {
+        return Some(label);
+    }
+    hybrid_cores_in_with_groups(
         std::path::Path::new("/sys/devices/system/cpu/cpufreq"),
         logical,
+        core_groups,
     )
+}
+
+/// On Linux, detects hybrid topology (P-cores + E-cores) by checking Intel PMU lists first and
+/// then grouping CPUs by their maximum cpufreq frequency. Returns `None` if not hybrid or
+/// unavailable.
+#[cfg(target_os = "linux")]
+pub(super) fn detect_hybrid_cores(logical: usize) -> Option<String> {
+    detect_hybrid_cores_with_groups(logical, None)
+}
+
+/// The reading half of [`detect_hybrid_cores_with_groups`], against any cpufreq directory so
+/// tests can use a fixture tree.
+///
+/// Avoids unnecessary sysfs work on high-core-count machines:
+/// - On Linux with SMT `core_groups` and contiguous per-CPU policies `0..logical`, reads only
+///   one representative `policy<cpu>/cpuinfo_max_freq` per physical core (halving reads).
+/// - Uses `openat` + stack buffers on Linux to eliminate per-policy `PathBuf`/`String` allocs.
+/// - Only exactly two frequency tiers mean hybrid, so the scan stops at a third.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn hybrid_cores_in_with_groups(
+    cpufreq: &std::path::Path,
+    logical: usize,
+    core_groups: Option<&[(usize, usize)]>,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::fs;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+
+        let dir_fd = open_dir_fd(cpufreq)?;
+        let mut policy_names: Vec<String> = Vec::new();
+        for entry in fs::read_dir(cpufreq).ok()?.flatten() {
+            let is_dir = entry
+                .file_type()
+                .ok()
+                .map(|t| {
+                    if t.is_symlink() {
+                        entry.path().is_dir()
+                    } else {
+                        t.is_dir()
+                    }
+                })
+                .unwrap_or(false);
+            if is_dir {
+                if let Ok(name) = entry.file_name().into_string() {
+                    policy_names.push(name);
+                }
+            }
+        }
+        let one_cpu_each = policy_names.len() == logical;
+
+        let mut freq_to_count: HashMap<u64, usize> = HashMap::new();
+        let mut total_accounted = 0usize;
+        let mut rel_buf = [0u8; 64];
+        let mut data_buf = [0u8; 64];
+
+        // SMT fast path: when every `policy0..policy{logical-1}` exists and `core_groups`
+        // covers all logical threads in fewer groups than `logical`, read only one
+        // representative CPU per physical core.
+        if one_cpu_each {
+            if let Some(groups) = core_groups {
+                if groups.len() < logical
+                    && groups.iter().map(|&(_, cnt)| cnt).sum::<usize>() == logical
+                {
+                    let mut present = vec![false; logical];
+                    for name in &policy_names {
+                        if let Some(idx) = name
+                            .strip_prefix("policy")
+                            .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            if idx < logical {
+                                present[idx] = true;
+                            }
+                        }
+                    }
+                    if present.iter().all(|&b| b) {
+                        for &(rep_cpu, thread_count) in groups {
+                            use std::io::Write;
+                            let mut cursor = std::io::Cursor::new(&mut rel_buf[..]);
+                            write!(cursor, "policy{rep_cpu}/cpuinfo_max_freq\0").ok()?;
+                            let len = cursor.position() as usize;
+                            let rel = std::ffi::CStr::from_bytes_with_nul(&rel_buf[..len]).ok()?;
+                            let n = read_at_small(dir_fd.as_fd(), rel, &mut data_buf)?;
+                            let max_freq = parse_ascii_u64_trimmed(&data_buf[..n])?;
+                            *freq_to_count.entry(max_freq).or_insert(0) += thread_count;
+                            total_accounted += thread_count;
+                            if freq_to_count.len() > 2 {
+                                return None;
+                            }
+                        }
+                        return hybrid_label(&freq_to_count, total_accounted, logical);
+                    }
+                }
+            }
+        }
+
+        for name in &policy_names {
+            let max_rel = format_rel_cstr(&mut rel_buf, name, "/cpuinfo_max_freq")?;
+            let n = read_at_small(dir_fd.as_fd(), &max_rel, &mut data_buf)?;
+            let max_freq = parse_ascii_u64_trimmed(&data_buf[..n])?;
+            let count = if one_cpu_each {
+                1
+            } else {
+                let aff_rel = format_rel_cstr(&mut rel_buf, name, "/affected_cpus")?;
+                read_at_to_string(dir_fd.as_fd(), &aff_rel)?
+                    .split_whitespace()
+                    .count()
+            };
+            *freq_to_count.entry(max_freq).or_insert(0) += count;
+            total_accounted += count;
+            if freq_to_count.len() > 2 {
+                return None;
+            }
+        }
+        hybrid_label(&freq_to_count, total_accounted, logical)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = core_groups;
+        let policies: Vec<std::path::PathBuf> = fs::read_dir(cpufreq)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        let one_cpu_each = policies.len() == logical;
+
+        // Map max_freq -> number of CPUs in the policies at that frequency.
+        let mut freq_to_count: HashMap<u64, usize> = HashMap::new();
+        let mut total_accounted = 0usize;
+        for path in &policies {
+            let max_freq: u64 = fs::read_to_string(path.join("cpuinfo_max_freq"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            let count = if one_cpu_each {
+                1
+            } else {
+                fs::read_to_string(path.join("affected_cpus"))
+                    .ok()?
+                    .split_whitespace()
+                    .count()
+            };
+            *freq_to_count.entry(max_freq).or_insert(0) += count;
+            total_accounted += count;
+            if freq_to_count.len() > 2 {
+                return None;
+            }
+        }
+        hybrid_label(&freq_to_count, total_accounted, logical)
+    }
 }
 
 /// The reading half of [`detect_hybrid_cores`], against any cpufreq directory so tests can
 /// use a fixture tree.
-///
-/// Two costs are avoided, since a 32-thread machine made this the slowest part of the `CPU`
-/// field (~0.75 ms; v0.20.3):
-/// - cpufreq policies partition the CPUs, so when there are as many policies as logical
-///   CPUs each covers exactly one, and `affected_cpus` need not be read — half the reads on
-///   the common per-CPU-policy x86 layout.
-/// - Only exactly two frequency tiers mean hybrid, so the scan stops at a third.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn hybrid_cores_in(cpufreq: &std::path::Path, logical: usize) -> Option<String> {
-    use std::collections::HashMap;
-    use std::fs;
-
-    let policies: Vec<std::path::PathBuf> = fs::read_dir(cpufreq)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    let one_cpu_each = policies.len() == logical;
-
-    // Map max_freq -> number of CPUs in the policies at that frequency.
-    let mut freq_to_count: HashMap<u64, usize> = HashMap::new();
-    let mut total_accounted = 0usize;
-    for path in &policies {
-        let max_freq: u64 = fs::read_to_string(path.join("cpuinfo_max_freq"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        let count = if one_cpu_each {
-            1
-        } else {
-            fs::read_to_string(path.join("affected_cpus"))
-                .ok()?
-                .split_whitespace()
-                .count()
-        };
-        *freq_to_count.entry(max_freq).or_insert(0) += count;
-        total_accounted += count;
-        if freq_to_count.len() > 2 {
-            return None;
-        }
-    }
-    hybrid_label(&freq_to_count, total_accounted, logical)
+    hybrid_cores_in_with_groups(cpufreq, logical, None)
 }
 
 /// `"NP + ME / KT"` when exactly two frequency tiers account for every logical CPU; the

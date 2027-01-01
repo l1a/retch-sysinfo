@@ -27,7 +27,7 @@ use sysinfo::System;
 /// The walk stops at the first process that cannot be read (it exited, or the parent id
 /// is 0), matching the old `sys.process(pid)` walk returning `None`.
 #[cfg(target_os = "linux")]
-pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
+pub(crate) fn ancestors(_sys: Option<&System>, max: usize) -> Vec<(u32, String)> {
     ancestors_with(std::process::id(), max, |pid| {
         std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
     })
@@ -38,7 +38,7 @@ pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
 /// On macOS this walks ancestors via `PROC_PIDTBSDINFO` and `proc_pidpath` directly
 /// without loading the whole `sysinfo` process table (`KERN_PROCARGS2` across all PIDs).
 #[cfg(target_os = "macos")]
-pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
+pub(crate) fn ancestors(_sys: Option<&System>, max: usize) -> Vec<(u32, String)> {
     crate::macos_ffi::proc_ancestors(max)
 }
 
@@ -47,7 +47,10 @@ pub(crate) fn ancestors(_sys: &System, max: usize) -> Vec<(u32, String)> {
 /// Off Linux/macOS this walks sysinfo's process table, so `sys` must have been built with
 /// it (see `needs_process_list` in [`crate::fetch`]).
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn ancestors(sys: &System, max: usize) -> Vec<(u32, String)> {
+pub(crate) fn ancestors(sys: Option<&System>, max: usize) -> Vec<(u32, String)> {
+    let Some(sys) = sys else {
+        return Vec::new();
+    };
     let mut chain = Vec::new();
     let mut current = sys.process(sysinfo::Pid::from_u32(std::process::id()));
     while let Some(proc) = current {
@@ -577,8 +580,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn live_ancestors_start_at_this_process() {
-        let sys = System::new().expect("System::new");
-        let chain = ancestors(&sys, 64);
+        let chain = ancestors(None, 64);
         assert_eq!(chain.first().map(|(pid, _)| *pid), Some(std::process::id()));
         assert!(chain.len() >= 2, "the test runner has a parent: {chain:?}");
     }

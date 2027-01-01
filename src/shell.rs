@@ -129,7 +129,7 @@ fn is_safe_shell_executable_path_for(path_str: &str, windows: bool) -> bool {
     true
 }
 
-pub(crate) fn detect_shell(sys: &System) -> Option<String> {
+pub(crate) fn detect_shell(sys: Option<&System>) -> Option<String> {
     // Walk the process tree to find the actual running shell. The cap is a loop guard,
     // not a policy: real shells sit a few levels up, and the walk used to be unbounded.
     let mut detected: Option<(String, String)> = None;
