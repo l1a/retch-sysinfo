@@ -162,7 +162,9 @@ fn filter_linux_mount_candidates(mounts: &str, include_fuse: bool) -> Vec<(&str,
 }
 
 /// Returns matching `(mount_point, fs_type)` candidates for `target`, ordered from deepest
-/// (most specific) mount path to root.
+/// (most specific) mount path to root. Among equal-depth mounts (for example, a later mount
+/// covering an earlier mount on the same path), later `/proc/mounts` entries come first to
+/// match `Iterator::max_by_key` and Linux VFS top-mount semantics.
 #[cfg(any(target_os = "linux", test))]
 fn select_mount_candidates_for_path<'a>(
     candidates: &[(&'a str, &'a str)],
@@ -170,6 +172,7 @@ fn select_mount_candidates_for_path<'a>(
 ) -> Vec<(&'a str, &'a str)> {
     let mut matching: Vec<(&'a str, &'a str)> = candidates
         .iter()
+        .rev()
         .copied()
         .filter(|(mp, _)| target.starts_with(mp))
         .collect();
@@ -873,6 +876,21 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             std::path::Path::new("/home/user"),
         );
         assert_eq!(split_sel, vec![("/home", "ext4"), ("/", "ext4")]);
+
+        let overmounted_home = "\
+/dev/sda1 / ext4 rw 0 0
+/dev/sdb1 /home ext4 rw 0 0
+nas:/export/home /home nfs4 rw 0 0
+";
+        let over_cands = super::filter_linux_mount_candidates(overmounted_home, false);
+        let over_sel = super::select_mount_candidates_for_path(
+            &over_cands,
+            std::path::Path::new("/home/user"),
+        );
+        assert_eq!(
+            over_sel,
+            vec![("/home", "nfs4"), ("/home", "ext4"), ("/", "ext4")]
+        );
     }
 
     #[cfg(target_os = "linux")]
