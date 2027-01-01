@@ -5362,15 +5362,16 @@ fn get_proc_vnode_paths(pid: i32) -> (Option<String>, Option<String>) {
 }
 
 #[cfg(feature = "live")]
-fn get_proc_fds_and_sockets(
-    pid: i32,
-) -> (
+type MacosProcFdsAndSockets = (
     Option<u32>,
     Vec<crate::live::ProcessSocket>,
     Option<u32>,
     Vec<crate::live::ProcessUnixSocket>,
     Option<bool>,
-) {
+);
+
+#[cfg(feature = "live")]
+fn get_proc_fds_and_sockets(pid: i32) -> MacosProcFdsAndSockets {
     const MAX_FDS: usize = 65_536;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     const SOCKINFO_IN: i32 = 1;

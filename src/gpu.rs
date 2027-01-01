@@ -247,6 +247,7 @@ fn read_nvidia_proc_model(slot: &str) -> Option<String> {
 ///
 /// Slow: it reads and walks the whole ~1.6 MB file on every call. Prefer
 /// [`resolve_gpu_name`], which only falls back to this when udev has no name.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn lookup_pci_device(vendor_id: &str, device_id: &str) -> Option<String> {
     let vendor_id = vendor_id.trim_start_matches("0x").to_lowercase();
     let device_id = device_id.trim_start_matches("0x").to_lowercase();

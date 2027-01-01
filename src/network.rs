@@ -846,6 +846,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 /// Looks up a PCI vendor name from `/usr/share/hwdata/pci.ids` (or fallback paths).
 ///
 /// `vendor_id` should be a lowercase hex string without the `0x` prefix.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn lookup_pci_vendor(vendor_id: &str) -> Option<String> {
     let vendor_id = vendor_id.trim_start_matches("0x").to_lowercase();
     let paths = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"];
@@ -910,7 +911,6 @@ pub fn detect_wifi() -> Option<String> {
                         no_ssid_fallback = Some(format!("{prefix}Connected ({s})"));
                     }
                 }
-                continue;
             }
 
             if let Ok(output) = std::process::Command::new("iw")
