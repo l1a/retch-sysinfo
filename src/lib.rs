@@ -35,6 +35,8 @@ pub mod media;
 pub(crate) mod memory;
 pub(crate) mod motherboard;
 pub mod network;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod nl80211;
 pub(crate) mod npu;
 pub(crate) mod npu_usage;
 pub(crate) mod packages;
@@ -66,6 +68,8 @@ pub(crate) mod win_sensors;
 pub(crate) mod win_setupapi;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_users;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_wlan;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_ffi;
@@ -83,7 +87,7 @@ pub use live::{
     NetIoSnapshot, NpuLiveSnapshot, PowerReading, PressureSnapshot, ProcessDetail, ProcessEnvVar,
     ProcessSignal, ProcessSnapshot, ProcessSocket, ProcessState, ProcessUnixSocket, PsiAverages,
     PsiResource, SensorCategory, SensorsSnapshot, SignalError, SocketProtocol, SocketState,
-    StaticHardware, TempReading, ZramSnapshot,
+    StaticHardware, TempReading, WifiLinkSnapshot, ZramSnapshot,
 };
 pub use media::{detect_media, detect_media_info, MediaInfo};
 pub use network::NetworkInterface;

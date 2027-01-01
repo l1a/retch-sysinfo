@@ -47,6 +47,74 @@ pub struct FilesystemSnapshot {
     pub usage_pct: f32,
 }
 
+/// Live wireless link metrics for connected Wi-Fi interfaces.
+///
+/// Populated natively via `nl80211` on Linux, CoreWLAN on macOS, and `wlanapi.dll` on Windows.
+/// Every field is omitted from JSON when unavailable on the current OS, driver, or association.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct WifiLinkSnapshot {
+    /// Connected network SSID, when accessible to the calling process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    /// Received signal strength in dBm (e.g. `-48`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_dbm: Option<i32>,
+    /// Normalized signal quality percentage (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_pct: Option<u8>,
+    /// Negotiated receive PHY bitrate in Mbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bitrate_mbps: Option<f32>,
+    /// Negotiated transmit PHY bitrate in Mbit/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bitrate_mbps: Option<f32>,
+    /// Center frequency in MHz (for example `5745`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_mhz: Option<u32>,
+    /// IEEE 802.11 channel number (for example `149`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u32>,
+    /// Channel bandwidth in MHz (for example `80`, `160`, or `320`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_width_mhz: Option<u16>,
+    /// Short 802.11 PHY generation standard (for example `"802.11ax"` or `"802.11be"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phy_standard: Option<String>,
+    /// Driver-estimated TCP/IP throughput in Mbit/s (Linux `nl80211`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_throughput_mbps: Option<f32>,
+    /// Cumulative transmit retry count (Linux `nl80211`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_retries: Option<u32>,
+    /// Cumulative failed transmission count (Linux `nl80211`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_failed: Option<u32>,
+    /// Cumulative beacon loss event count (Linux `nl80211`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beacon_loss: Option<u32>,
+}
+
+impl From<crate::network::WifiLinkData> for WifiLinkSnapshot {
+    fn from(d: crate::network::WifiLinkData) -> Self {
+        Self {
+            ssid: d.ssid,
+            signal_dbm: d.signal_dbm,
+            signal_pct: d.signal_pct,
+            rx_bitrate_mbps: d.rx_bitrate_mbps,
+            tx_bitrate_mbps: d.tx_bitrate_mbps,
+            freq_mhz: d.freq_mhz,
+            channel: d.channel,
+            channel_width_mhz: d.channel_width_mhz,
+            phy_standard: d.phy_standard,
+            expected_throughput_mbps: d.expected_throughput_mbps,
+            tx_retries: d.tx_retries,
+            tx_failed: d.tx_failed,
+            beacon_loss: d.beacon_loss,
+        }
+    }
+}
+
 /// Live throughput, packet rates, errors, and link state for a network interface.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -75,6 +143,9 @@ pub struct NetIoSnapshot {
     pub tx_errors: Option<u64>,
     /// Negotiated link speed in Mbit/s, when known and positive.
     pub link_speed_mbps: Option<u64>,
+    /// Live Wi-Fi association metrics when this interface is a connected wireless link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi: Option<WifiLinkSnapshot>,
 }
 
 /// Raw cumulative disk counters captured at a single instant.
@@ -89,7 +160,7 @@ pub(crate) struct DiskRaw {
 }
 
 /// Raw cumulative network interface counters captured at a single instant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NetRaw {
     pub interface: String,
     pub is_up: bool,
@@ -100,6 +171,7 @@ pub(crate) struct NetRaw {
     pub rx_errors: Option<u64>,
     pub tx_errors: Option<u64>,
     pub link_speed_mbps: Option<u64>,
+    pub wifi: Option<WifiLinkSnapshot>,
 }
 
 /// Parses Linux `/proc/diskstats` including IOPS and `io_ticks` busy time.
@@ -267,6 +339,7 @@ pub(crate) fn compute_net_io_snapshots(
                 rx_errors: now.rx_errors,
                 tx_errors: now.tx_errors,
                 link_speed_mbps: now.link_speed_mbps,
+                wifi: now.wifi.clone(),
             }
         })
         .collect()
@@ -280,6 +353,10 @@ pub(crate) struct IoCollector {
     prev_net: Option<(Vec<NetRaw>, std::time::Instant)>,
     #[cfg(target_os = "linux")]
     scratch_buf: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    nl80211: Option<crate::nl80211::Nl80211Client>,
+    #[cfg(target_os = "linux")]
+    nl80211_init_attempted: bool,
     #[cfg(not(target_os = "linux"))]
     disks: Option<sysinfo::Disks>,
     #[cfg(target_os = "macos")]
@@ -295,6 +372,10 @@ impl IoCollector {
             prev_net: None,
             #[cfg(target_os = "linux")]
             scratch_buf: Vec::with_capacity(8192),
+            #[cfg(target_os = "linux")]
+            nl80211: None,
+            #[cfg(target_os = "linux")]
+            nl80211_init_attempted: false,
             #[cfg(not(target_os = "linux"))]
             disks: sysinfo::Disks::new_with_refreshed_list_specifics(
                 sysinfo::DiskRefreshKind::nothing().with_storage(),
@@ -324,6 +405,13 @@ impl IoCollector {
 
     pub(crate) fn sample_net_io(&mut self) -> Vec<NetIoSnapshot> {
         let now = std::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        let curr = sample_net_raw(
+            self.include_loopback,
+            &mut self.nl80211,
+            &mut self.nl80211_init_attempted,
+        );
+        #[cfg(not(target_os = "linux"))]
         let curr = sample_net_raw(self.include_loopback);
         let active_iface = self.active_interface(now);
         let snaps = match self.prev_net {
@@ -456,70 +544,98 @@ fn sample_disk_raw() -> Vec<DiskRaw> {
     }
 }
 
-fn sample_net_raw(include_loopback: bool) -> Vec<NetRaw> {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-            return Vec::new();
+#[cfg(target_os = "linux")]
+fn sample_net_raw(
+    include_loopback: bool,
+    nl80211: &mut Option<crate::nl80211::Nl80211Client>,
+    nl80211_init_attempted: &mut bool,
+) -> Vec<NetRaw> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let read_u64 =
+        |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_loopback && (name == "lo" || name.starts_with("lo:")) {
+            continue;
+        }
+        let path = entry.path();
+        let stats = path.join("statistics");
+        let (Some(rx_bytes), Some(tx_bytes)) = (
+            read_u64(stats.join("rx_bytes")),
+            read_u64(stats.join("tx_bytes")),
+        ) else {
+            continue;
         };
-        let read_u64 =
-            |p: std::path::PathBuf| std::fs::read_to_string(p).ok()?.trim().parse::<u64>().ok();
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !include_loopback && (name == "lo" || name.starts_with("lo:")) {
-                continue;
+        let operstate = std::fs::read_to_string(path.join("operstate")).ok();
+        let carrier = (operstate.as_deref().map(str::trim) == Some("unknown"))
+            .then(|| std::fs::read_to_string(path.join("carrier")).ok())
+            .flatten();
+        let is_up = parse_linux_iface_is_up(operstate.as_deref(), carrier.as_deref());
+        let mut link_speed_mbps = std::fs::read_to_string(path.join("speed"))
+            .ok()
+            .and_then(|s| parse_link_speed_mbps(&s));
+        let is_wireless = path.join("wireless").exists() || path.join("phy80211").exists();
+        let wifi = if is_up && is_wireless {
+            if !*nl80211_init_attempted {
+                *nl80211_init_attempted = true;
+                *nl80211 = crate::nl80211::Nl80211Client::open();
             }
-            let path = entry.path();
-            let stats = path.join("statistics");
-            let (Some(rx_bytes), Some(tx_bytes)) = (
-                read_u64(stats.join("rx_bytes")),
-                read_u64(stats.join("tx_bytes")),
-            ) else {
-                continue;
-            };
-            let operstate = std::fs::read_to_string(path.join("operstate")).ok();
-            let carrier = (operstate.as_deref().map(str::trim) == Some("unknown"))
-                .then(|| std::fs::read_to_string(path.join("carrier")).ok())
-                .flatten();
-            let is_up = parse_linux_iface_is_up(operstate.as_deref(), carrier.as_deref());
-            let link_speed_mbps = std::fs::read_to_string(path.join("speed"))
-                .ok()
-                .and_then(|s| parse_link_speed_mbps(&s));
-            out.push(NetRaw {
-                interface: name,
-                is_up,
-                rx_bytes,
-                tx_bytes,
-                rx_packets: read_u64(stats.join("rx_packets")),
-                tx_packets: read_u64(stats.join("tx_packets")),
-                rx_errors: read_u64(stats.join("rx_errors")),
-                tx_errors: read_u64(stats.join("tx_errors")),
-                link_speed_mbps,
+            let ifindex = read_u64(path.join("ifindex"))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0);
+            match (nl80211.as_mut(), ifindex) {
+                (Some(client), Some(idx)) => {
+                    client.query_interface(idx).map(WifiLinkSnapshot::from)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if link_speed_mbps.is_none() {
+            link_speed_mbps = wifi.as_ref().and_then(|w| {
+                crate::network::derive_wifi_link_speed_mbps(w.rx_bitrate_mbps, w.tx_bitrate_mbps)
             });
         }
-        out.sort_by(|a, b| a.interface.cmp(&b.interface));
-        out
+        out.push(NetRaw {
+            interface: name,
+            is_up,
+            rx_bytes,
+            tx_bytes,
+            rx_packets: read_u64(stats.join("rx_packets")),
+            tx_packets: read_u64(stats.join("tx_packets")),
+            rx_errors: read_u64(stats.join("rx_errors")),
+            tx_errors: read_u64(stats.join("tx_errors")),
+            link_speed_mbps,
+            wifi,
+        });
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut out: Vec<NetRaw> = crate::io::sample_net_stats_with_loopback(include_loopback)
-            .into_iter()
-            .map(|c| NetRaw {
-                interface: c.interface,
-                is_up: c.is_up,
-                rx_bytes: c.rx_bytes,
-                tx_bytes: c.tx_bytes,
-                rx_packets: c.rx_packets,
-                tx_packets: c.tx_packets,
-                rx_errors: c.rx_errors,
-                tx_errors: c.tx_errors,
-                link_speed_mbps: c.link_speed_mbps,
-            })
-            .collect();
-        out.sort_by(|a, b| a.interface.cmp(&b.interface));
-        out
-    }
+    out.sort_by(|a, b| a.interface.cmp(&b.interface));
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_net_raw(include_loopback: bool) -> Vec<NetRaw> {
+    let mut out: Vec<NetRaw> = crate::io::sample_net_stats_with_loopback(include_loopback)
+        .into_iter()
+        .map(|c| NetRaw {
+            interface: c.interface,
+            is_up: c.is_up,
+            rx_bytes: c.rx_bytes,
+            tx_bytes: c.tx_bytes,
+            rx_packets: c.rx_packets,
+            tx_packets: c.tx_packets,
+            rx_errors: c.rx_errors,
+            tx_errors: c.tx_errors,
+            link_speed_mbps: c.link_speed_mbps,
+            wifi: c.wifi.map(WifiLinkSnapshot::from),
+        })
+        .collect();
+    out.sort_by(|a, b| a.interface.cmp(&b.interface));
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -617,6 +733,7 @@ mod tests {
             rx_errors: Some(0),
             tx_errors: Some(1),
             link_speed_mbps: Some(1000),
+            wifi: None,
         }];
         let curr = vec![NetRaw {
             interface: "en0".to_string(),
@@ -628,6 +745,14 @@ mod tests {
             rx_errors: Some(0),
             tx_errors: Some(2),
             link_speed_mbps: Some(1000),
+            wifi: Some(WifiLinkSnapshot {
+                ssid: Some("TestWiFi".to_string()),
+                signal_dbm: Some(-48),
+                signal_pct: Some(100),
+                rx_bitrate_mbps: Some(2161.3),
+                tx_bitrate_mbps: Some(1921.5),
+                ..Default::default()
+            }),
         }];
         let snaps = compute_net_io_snapshots(Some(&prev), &curr, Some("en0"), 0.5);
         assert_eq!(snaps.len(), 1);
@@ -636,6 +761,26 @@ mod tests {
         assert_eq!(snaps[0].tx_bytes_per_sec, 1_000.0);
         assert_eq!(snaps[0].rx_packets_per_sec, Some(20.0));
         assert_eq!(snaps[0].tx_errors, Some(2));
+        assert_eq!(snaps[0].wifi.as_ref().and_then(|w| w.signal_dbm), Some(-48));
+    }
+
+    #[test]
+    fn net_io_and_wifi_snapshot_omit_absent_optional_keys() {
+        let wired = NetIoSnapshot {
+            interface: "eth0".to_string(),
+            is_up: true,
+            ..Default::default()
+        };
+        let wired_keys = crate::live::tests::serialized_struct_keys(&wired);
+        assert!(!wired_keys.contains(&"wifi"));
+
+        let wifi = WifiLinkSnapshot {
+            signal_dbm: Some(-52),
+            signal_pct: Some(96),
+            ..Default::default()
+        };
+        let wifi_keys = crate::live::tests::serialized_struct_keys(&wifi);
+        assert_eq!(wifi_keys, vec!["signal_dbm", "signal_pct"]);
     }
 
     #[test]

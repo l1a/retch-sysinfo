@@ -49,6 +49,8 @@ pub(crate) struct IfRow {
     pub in_errors: u64,
     /// Cumulative transmit errors (`OutErrors`).
     pub out_errors: u64,
+    /// Adapter GUID matching Windows Native Wifi `WLAN_INTERFACE_INFO.InterfaceGuid`.
+    pub interface_guid: [u8; 16],
     /// Negotiated link speed in Mbit/s, when known and positive.
     pub link_speed_mbps: Option<u64>,
 }
@@ -354,6 +356,7 @@ mod ffi {
                 out_packets: row.out_ucast_pkts.saturating_add(row.out_nucast_pkts),
                 in_errors: row.in_errors,
                 out_errors: row.out_errors,
+                interface_guid: row.interface_guid,
                 link_speed_mbps,
             })
         });

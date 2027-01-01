@@ -38,7 +38,7 @@ pub(crate) use gpu::{
 pub use gpu::{
     GpuEngineKind, GpuEngineSnapshot, GpuLiveSnapshot, GpuProcessKind, GpuProcessSnapshot,
 };
-pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot};
+pub use io::{DiskIoSnapshot, FilesystemSnapshot, NetIoSnapshot, WifiLinkSnapshot};
 pub use memory::{MemorySnapshot, ZramSnapshot};
 pub use npu::NpuLiveSnapshot;
 pub use pressure::{PressureSnapshot, PsiAverages, PsiResource};
@@ -675,6 +675,7 @@ mod tests {
         assert_default::<PsiResource>();
         assert_default::<SocketProtocol>();
         assert_default::<SocketState>();
+        assert_default::<WifiLinkSnapshot>();
         assert_eq!(crate::BatteryState::default(), crate::BatteryState::Unknown);
         assert_eq!(GpuEngineKind::default(), GpuEngineKind::Other);
         assert_eq!(GpuProcessKind::default(), GpuProcessKind::Unknown);
@@ -709,6 +710,7 @@ mod tests {
         assert_serialize::<PsiResource>();
         assert_serialize::<SocketProtocol>();
         assert_serialize::<SocketState>();
+        assert_serialize::<WifiLinkSnapshot>();
     }
 
     #[test]

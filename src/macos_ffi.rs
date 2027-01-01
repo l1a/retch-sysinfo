@@ -3239,12 +3239,53 @@ pub fn cw_phy_mode_label(phy: isize) -> Option<&'static str> {
     }
 }
 
+/// Map a CoreWLAN `CWPHYMode` enum value to a canonical short 802.11 standard string.
+pub fn cw_phy_standard_short(phy: isize) -> Option<&'static str> {
+    match phy {
+        1 => Some("802.11a"),
+        2 => Some("802.11b"),
+        3 => Some("802.11g"),
+        4 => Some("802.11n"),
+        5 => Some("802.11ac"),
+        6 => Some("802.11ax"),
+        7 => Some("802.11be"),
+        _ => None,
+    }
+}
+
 /// Map a CoreWLAN `CWChannelBand` enum value to a frequency band string.
 pub fn cw_channel_band_label(band: isize) -> Option<&'static str> {
     match band {
         1 => Some("2.4 GHz"),
         2 => Some("5 GHz"),
         3 => Some("6 GHz"),
+        _ => None,
+    }
+}
+
+/// Map a CoreWLAN `CWChannelWidth` enum value to a bandwidth in MHz.
+pub fn cw_channel_width_mhz(width: isize) -> Option<u16> {
+    match width {
+        1 => Some(20),
+        2 => Some(40),
+        3 => Some(80),
+        4 => Some(160),
+        5 => Some(320),
+        _ => None,
+    }
+}
+
+/// Convert a CoreWLAN `(channelBand, channelNumber)` pair to center frequency in MHz.
+pub fn cw_band_channel_to_freq_mhz(band: isize, channel: isize) -> Option<u32> {
+    if channel <= 0 {
+        return None;
+    }
+    let ch = channel as u32;
+    match band {
+        1 if (1..=13).contains(&ch) => Some(2407 + 5 * ch),
+        1 if ch == 14 => Some(2484),
+        2 if (32..=177).contains(&ch) => Some(5000 + 5 * ch),
+        3 if (1..=233).contains(&ch) => Some(5950 + 5 * ch),
         _ => None,
     }
 }
@@ -3283,13 +3324,15 @@ pub fn rssi_to_signal_percent(rssi: isize) -> Option<u8> {
 
 /// Pure helper: format macOS CoreWLAN association details into a single display string.
 ///
-/// Avoids `" - "` inside the connection summary so `split_wifi_line` in `src/display.rs`
-/// does not mistake connection attributes for an adapter-hardware / link split.
+/// Avoids `" - "` and nested parentheses inside the connection summary so `split_wifi_line`
+/// and `redact_wifi` in `retch` handle hardware splitting and SSID redaction cleanly.
+#[allow(clippy::too_many_arguments)]
 pub fn format_macos_wifi(
     ssid: Option<&str>,
     phy_mode: isize,
     channel_band: isize,
     channel_num: isize,
+    channel_width: isize,
     security: isize,
     rssi: isize,
     rate_mbps: Option<u64>,
@@ -3303,16 +3346,21 @@ pub fn format_macos_wifi(
     if let Some(phy) = cw_phy_mode_label(phy_mode) {
         attrs.push(phy.to_string());
     }
-    match (cw_channel_band_label(channel_band), channel_num > 0) {
-        (Some(band), true) => attrs.push(format!("{band} ch {channel_num}")),
-        (Some(band), false) => attrs.push(band.to_string()),
-        _ => {}
+    if let Some(band) = cw_channel_band_label(channel_band) {
+        let mut radio = vec![band.to_string()];
+        if channel_num > 0 {
+            radio.push(format!("ch {channel_num}"));
+        }
+        if let Some(width_mhz) = cw_channel_width_mhz(channel_width) {
+            radio.push(format!("{width_mhz}MHz"));
+        }
+        attrs.push(radio.join(" "));
     }
     if let Some(sec) = cw_security_label(security) {
         attrs.push(sec.to_string());
     }
     if let Some(pct) = rssi_to_signal_percent(rssi) {
-        attrs.push(format!("{pct}%"));
+        attrs.push(format!("{rssi} dBm / {pct}%"));
     }
     if let Some(rate) = rate_mbps.filter(|&r| r > 0) {
         attrs.push(format!("↑{rate} Mbps"));
@@ -3328,13 +3376,20 @@ pub fn format_macos_wifi(
     }
 }
 
-/// Return a formatted Wi-Fi connection summary for the active interface via CoreWLAN.
-///
-/// macOS 10.15+ restricts SSID access to processes with Location Services authorization
-/// (`CWInterface.ssid` returns nil). Even without Location Services, `activePHYMode`,
-/// `wlanChannel` (`channelBand`, `channelNumber`), `security`, `rssiValue`, and
-/// `transmitRate` are all readable without spawning any subprocesses.
-pub fn get_wifi_info() -> Option<String> {
+/// Raw structured CoreWLAN snapshot used by both `get_wifi_info()` and `live::io`.
+struct RawMacWifi {
+    interface_name: Option<String>,
+    ssid: Option<String>,
+    phy_mode: isize,
+    channel_band: isize,
+    channel_num: isize,
+    channel_width: isize,
+    security: isize,
+    rssi: isize,
+    rate_f64: f64,
+}
+
+fn query_macos_wifi_raw() -> Option<RawMacWifi> {
     // SAFETY: Each selector is invoked through the non-variadic `objc_msg_send_*` helper
     // matching its exact Objective-C return and argument types.
     unsafe {
@@ -3354,24 +3409,28 @@ pub fn get_wifi_info() -> Option<String> {
             return None;
         }
 
+        let name_sel = sel_registerName(CString::new("interfaceName").unwrap().as_ptr());
+        let interface_name = cf_string_to_rust(objc_msg_send_id(iface, name_sel) as CFStringRef);
+
         let rate_sel = sel_registerName(CString::new("transmitRate").unwrap().as_ptr());
-        let rate_f = objc_msg_send_f64(iface, rate_sel);
-        let rate = (rate_f > 0.0).then_some(rate_f as u64);
+        let rate_f64 = objc_msg_send_f64(iface, rate_sel);
 
         let phy_sel = sel_registerName(CString::new("activePHYMode").unwrap().as_ptr());
         let phy_mode = objc_msg_send_isize(iface, phy_sel);
 
         let ch_sel = sel_registerName(CString::new("wlanChannel").unwrap().as_ptr());
         let ch_obj = objc_msg_send_id(iface, ch_sel);
-        let (channel_band, channel_num) = if !ch_obj.is_null() {
+        let (channel_band, channel_num, channel_width) = if !ch_obj.is_null() {
             let band_sel = sel_registerName(CString::new("channelBand").unwrap().as_ptr());
             let num_sel = sel_registerName(CString::new("channelNumber").unwrap().as_ptr());
+            let width_sel = sel_registerName(CString::new("channelWidth").unwrap().as_ptr());
             (
                 objc_msg_send_isize(ch_obj, band_sel),
                 objc_msg_send_isize(ch_obj, num_sel),
+                objc_msg_send_isize(ch_obj, width_sel),
             )
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
 
         let sec_sel = sel_registerName(CString::new("security").unwrap().as_ptr());
@@ -3381,19 +3440,87 @@ pub fn get_wifi_info() -> Option<String> {
         let rssi = objc_msg_send_isize(iface, rssi_sel);
 
         let ssid_sel = sel_registerName(CString::new("ssid").unwrap().as_ptr());
-        let ssid_ns = objc_msg_send_id(iface, ssid_sel) as CFStringRef;
-        let ssid = cf_string_to_rust(ssid_ns);
+        let ssid = cf_string_to_rust(objc_msg_send_id(iface, ssid_sel) as CFStringRef)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "<redacted>");
 
-        format_macos_wifi(
-            ssid.as_deref(),
+        Some(RawMacWifi {
+            interface_name,
+            ssid,
             phy_mode,
             channel_band,
             channel_num,
+            channel_width,
             security,
             rssi,
-            rate,
-        )
+            rate_f64,
+        })
     }
+}
+
+/// Returns `(bsd_interface_name, WifiLinkData)` for the active CoreWLAN interface, or `None`
+/// when disconnected or unavailable.
+#[allow(dead_code)]
+pub(crate) fn get_wifi_link_raw() -> Option<(String, crate::network::WifiLinkData)> {
+    let raw = query_macos_wifi_raw()?;
+    let iface = raw.interface_name?;
+    let signal_pct = rssi_to_signal_percent(raw.rssi);
+    let signal_dbm = signal_pct.map(|_| raw.rssi as i32);
+    let tx_bitrate_mbps =
+        (raw.rate_f64.is_finite() && raw.rate_f64 > 0.0).then_some(raw.rate_f64 as f32);
+    let channel = (raw.channel_num > 0).then_some(raw.channel_num as u32);
+    let freq_mhz = cw_band_channel_to_freq_mhz(raw.channel_band, raw.channel_num);
+    let channel_width_mhz = cw_channel_width_mhz(raw.channel_width);
+    let phy_standard = cw_phy_standard_short(raw.phy_mode).map(str::to_string);
+
+    if raw.ssid.is_none()
+        && phy_standard.is_none()
+        && channel.is_none()
+        && signal_dbm.is_none()
+        && tx_bitrate_mbps.is_none()
+    {
+        return None;
+    }
+
+    Some((
+        iface,
+        crate::network::WifiLinkData {
+            ssid: raw.ssid,
+            signal_dbm,
+            signal_pct,
+            rx_bitrate_mbps: None,
+            tx_bitrate_mbps,
+            freq_mhz,
+            channel,
+            channel_width_mhz,
+            phy_standard,
+            expected_throughput_mbps: None,
+            tx_retries: None,
+            tx_failed: None,
+            beacon_loss: None,
+        },
+    ))
+}
+
+/// Return a formatted Wi-Fi connection summary for the active interface via CoreWLAN.
+///
+/// macOS 10.15+ restricts SSID access to processes with Location Services authorization
+/// (`CWInterface.ssid` returns nil). Even without Location Services, `activePHYMode`,
+/// `wlanChannel` (`channelBand`, `channelNumber`, `channelWidth`), `security`, `rssiValue`,
+/// and `transmitRate` are all readable without spawning any subprocesses.
+pub fn get_wifi_info() -> Option<String> {
+    let raw = query_macos_wifi_raw()?;
+    let rate = (raw.rate_f64.is_finite() && raw.rate_f64 > 0.0).then_some(raw.rate_f64 as u64);
+    format_macos_wifi(
+        raw.ssid.as_deref(),
+        raw.phy_mode,
+        raw.channel_band,
+        raw.channel_num,
+        raw.channel_width,
+        raw.security,
+        raw.rssi,
+        rate,
+    )
 }
 
 /// Parse the SSID from `ipconfig getsummary <iface>` output.
@@ -5235,15 +5362,16 @@ fn get_proc_vnode_paths(pid: i32) -> (Option<String>, Option<String>) {
 }
 
 #[cfg(feature = "live")]
-fn get_proc_fds_and_sockets(
-    pid: i32,
-) -> (
+type MacosProcFdsAndSockets = (
     Option<u32>,
     Vec<crate::live::ProcessSocket>,
     Option<u32>,
     Vec<crate::live::ProcessUnixSocket>,
     Option<bool>,
-) {
+);
+
+#[cfg(feature = "live")]
+fn get_proc_fds_and_sockets(pid: i32) -> MacosProcFdsAndSockets {
     const MAX_FDS: usize = 65_536;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
     const SOCKINFO_IN: i32 = 1;
@@ -5818,24 +5946,33 @@ mod tests {
 
     #[test]
     fn test_format_macos_wifi() {
-        // Redacted SSID on macOS Apple Silicon: 802.11ax (6), 5 GHz (2) ch 149, WPA3 Personal (11), -58 dBm (84%), 576 Mbps
+        // Redacted SSID on macOS Apple Silicon: 802.11ax (6), 5 GHz (2) ch 149 80MHz (3), WPA3 Personal (11), -58 dBm (84%), 576 Mbps
         assert_eq!(
-            format_macos_wifi(None, 6, 2, 149, 11, -58, Some(576)),
+            format_macos_wifi(None, 6, 2, 149, 3, 11, -58, Some(576)),
             Some(
-                "Connected (802.11ax (Wi-Fi 6), 5 GHz ch 149, WPA3 Personal, 84%, ↑576 Mbps)"
+                "Connected (802.11ax (Wi-Fi 6), 5 GHz ch 149 80MHz, WPA3 Personal, -58 dBm / 84%, ↑576 Mbps)"
                     .to_string()
             )
         );
-        // With known SSID
+        // With known SSID and unknown width
         assert_eq!(
-            format_macos_wifi(Some("HomeNet"), 6, 2, 36, 11, -50, Some(1200)),
+            format_macos_wifi(Some("HomeNet"), 6, 2, 36, 0, 11, -50, Some(1200)),
             Some(
-                "HomeNet (802.11ax (Wi-Fi 6), 5 GHz ch 36, WPA3 Personal, 100%, ↑1200 Mbps)"
+                "HomeNet (802.11ax (Wi-Fi 6), 5 GHz ch 36, WPA3 Personal, -50 dBm / 100%, ↑1200 Mbps)"
                     .to_string()
             )
         );
         // Disconnected
-        assert_eq!(format_macos_wifi(None, 0, 0, 0, -1, 0, None), None);
+        assert_eq!(format_macos_wifi(None, 0, 0, 0, 0, -1, 0, None), None);
+        assert_eq!(cw_channel_width_mhz(4), Some(160));
+        assert_eq!(cw_channel_width_mhz(5), Some(320));
+        assert_eq!(cw_channel_width_mhz(0), None);
+        assert_eq!(cw_phy_standard_short(6), Some("802.11ax"));
+        assert_eq!(cw_phy_standard_short(7), Some("802.11be"));
+        assert_eq!(cw_band_channel_to_freq_mhz(1, 6), Some(2437));
+        assert_eq!(cw_band_channel_to_freq_mhz(2, 149), Some(5745));
+        assert_eq!(cw_band_channel_to_freq_mhz(3, 37), Some(6135));
+        assert_eq!(cw_band_channel_to_freq_mhz(0, 37), None);
     }
 
     #[test]
