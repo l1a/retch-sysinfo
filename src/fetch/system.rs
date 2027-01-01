@@ -1317,6 +1317,134 @@ pub(crate) fn format_macos_os(os_version: Option<&str>, build: Option<&str>) -> 
     Some(out)
 }
 
+/// Direct Linux `/proc/meminfo` totals matching `sysinfo::System`'s memory and swap math.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LinuxMeminfoSummary {
+    pub(super) mem_total: u64,
+    pub(super) mem_used: u64,
+    pub(super) swap_total: u64,
+    pub(super) swap_used: u64,
+}
+
+/// Parses Linux `/proc/meminfo` KiB counters into bytes matching `sysinfo 0.40.5`'s
+/// `refresh_memory_specifics`, `used_memory`, and `used_swap` calculations.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_linux_meminfo_summary(content: &str) -> Option<LinuxMeminfoSummary> {
+    let mut saw_mem_total = false;
+    let mut saw_mem_available = false;
+    let mut mem_total = 0u64;
+    let mut mem_free = 0u64;
+    let mut mem_available = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut shmem = 0u64;
+    let mut sreclaimable = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+
+    for line in content.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(value_kib) = rest
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let bytes = value_kib.saturating_mul(1_024);
+        match key {
+            "MemTotal" => {
+                saw_mem_total = true;
+                mem_total = bytes;
+            }
+            "MemFree" => mem_free = bytes,
+            "MemAvailable" => {
+                saw_mem_available = true;
+                mem_available = bytes;
+            }
+            "Buffers" => buffers = bytes,
+            "Cached" => cached = bytes,
+            "Shmem" => shmem = bytes,
+            "SReclaimable" => sreclaimable = bytes,
+            "SwapTotal" => swap_total = bytes,
+            "SwapFree" => swap_free = bytes,
+            _ => {}
+        }
+    }
+
+    if !saw_mem_total {
+        return None;
+    }
+    if !saw_mem_available {
+        mem_available = mem_free
+            .saturating_add(buffers)
+            .saturating_add(cached)
+            .saturating_add(sreclaimable)
+            .saturating_sub(shmem);
+    }
+    let mem_used = mem_total.saturating_sub(mem_available.min(mem_total));
+    let swap_used = swap_total.saturating_sub(swap_free);
+    Some(LinuxMeminfoSummary {
+        mem_total,
+        mem_used,
+        swap_total,
+        swap_used,
+    })
+}
+
+/// Reads Linux `/proc/meminfo` using a single 4 KiB stack buffer read (falling back to a heap
+/// read only if `/proc/meminfo` fills the buffer) so `--short` and `Standard` avoid creating
+/// `sysinfo::System`.
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_meminfo_summary() -> Option<LinuxMeminfoSummary> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/proc/meminfo").ok()?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    if n < buf.len() {
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        return parse_linux_meminfo_summary(text);
+    }
+    let mut full = Vec::with_capacity(8192);
+    full.extend_from_slice(&buf[..n]);
+    file.read_to_end(&mut full).ok()?;
+    let text = std::str::from_utf8(&full).ok()?;
+    parse_linux_meminfo_summary(text)
+}
+
+/// Reads `(release, nodename)` from a single Linux `uname(2)` syscall instead of separate
+/// `System::kernel_version()` (`uname`) and `System::host_name()` (`sysconf` + `gethostname`)
+/// calls.
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_uname() -> Option<(String, String)> {
+    fn field_to_string(field: &[libc::c_char]) -> String {
+        let mut buf = [0u8; 256];
+        let mut len = 0usize;
+        for &c in field {
+            if c == 0 || len == buf.len() {
+                break;
+            }
+            buf[len] = c as u8;
+            len += 1;
+        }
+        String::from_utf8_lossy(&buf[..len]).into_owned()
+    }
+
+    // SAFETY: `libc::utsname` is a plain C struct of fixed char arrays valid when zeroed.
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut uts` points to live writable storage for the duration of `uname`.
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return None;
+    }
+    Some((
+        field_to_string(&uts.release),
+        field_to_string(&uts.nodename),
+    ))
+}
+
 /// Formats used and total memory/swap bytes as `"X.Y / Z.W GB (P%)"`.
 pub(crate) fn format_memory_usage(used_bytes: u64, total_bytes: u64) -> String {
     let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);

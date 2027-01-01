@@ -402,7 +402,7 @@ fn process_image_path(pid: u32) -> Option<String> {
 /// (the walk stopped short, or only `WT_SESSION` identified it) every running instance is
 /// consulted, and a version is reported only if they all agree.
 #[cfg(target_os = "windows")]
-fn windows_terminal_version(sys: &System, chain: &[(u32, String)]) -> Option<String> {
+fn windows_terminal_version(sys: Option<&System>, chain: &[(u32, String)]) -> Option<String> {
     let is_windows_terminal = |name: &str| {
         let name = name.to_ascii_lowercase();
         name.strip_suffix(".exe").unwrap_or(&name) == "windowsterminal"
@@ -413,6 +413,7 @@ fn windows_terminal_version(sys: &System, chain: &[(u32, String)]) -> Option<Str
     if let Some((pid, _)) = chain.iter().find(|(_, name)| is_windows_terminal(name)) {
         return version_of(*pid);
     }
+    let sys = sys?;
     let running: Vec<Option<String>> = sys
         .processes()
         .values()
@@ -472,7 +473,7 @@ fn macos_terminal_from_ancestors(chain: &[(u32, String)]) -> Option<String> {
 /// package version is appended when [`windows_terminal_version`] can establish it. On
 /// macOS, `.app` bundle ancestors and `TERM_PROGRAM_VERSION` provide the bundle name and
 /// version when available.
-pub(crate) fn detect_terminal(sys: &System) -> Option<String> {
+pub(crate) fn detect_terminal(sys: Option<&System>) -> Option<String> {
     let chain = crate::proc_tree::ancestors(sys, MAX_ANCESTORS);
     let names: Vec<String> = chain.iter().map(|(_, name)| name.clone()).collect();
     let resolved = resolve_terminal(|key| std::env::var(key).ok(), &names);

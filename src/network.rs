@@ -33,9 +33,9 @@ pub fn detect_active_interface_and_local_ip() -> (Option<String>, Option<String>
     let active_interface = {
         #[cfg(target_os = "linux")]
         {
-            let (route_read_ok, native_iface) = match std::fs::read_to_string("/proc/net/route") {
-                Ok(content) => (true, parse_proc_net_route(&content)),
-                Err(_) => (false, None),
+            let (route_read_ok, native_iface) = match read_proc_file_small("/proc/net/route") {
+                Some(content) => (true, parse_proc_net_route(&content)),
+                None => (false, None),
             };
 
             native_iface.or_else(|| {
@@ -305,8 +305,81 @@ fn parse_sysfs_u64(bytes: &[u8]) -> u64 {
     val
 }
 
+/// Reads a small Linux procfs file using a 4 KiB stack buffer (falling back to a heap read
+/// only if the file fills the stack buffer).
+#[cfg(target_os = "linux")]
+fn read_proc_file_small(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    if n < buf.len() {
+        return std::str::from_utf8(&buf[..n]).ok().map(str::to_string);
+    }
+    let mut full = Vec::with_capacity(8192);
+    full.extend_from_slice(&buf[..n]);
+    file.read_to_end(&mut full).ok()?;
+    String::from_utf8(full).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir_fd(path: &std::path::Path) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `fd >= 0` is wrapped immediately in
+    // `OwnedFd` so it is closed exactly once on drop.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        None
+    } else {
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_at_small<T>(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    rel: &std::ffi::CStr,
+    default: T,
+    parse: impl FnOnce(&[u8]) -> T,
+) -> T {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: `dir_fd` is a valid open directory descriptor and `rel` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            rel.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return default;
+    }
+    // SAFETY: `raw >= 0` is uniquely owned and closed on drop.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is open for reading and `buf` is valid writable storage.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return default;
+        }
+        return parse(&buf[..n as usize]);
+    }
+}
+
 /// Reads a single sysfs file into a small stack buffer and passes its bytes to `parse`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn read_sysfs_small<T>(path: &std::path::Path, default: T, parse: impl FnOnce(&[u8]) -> T) -> T {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -319,27 +392,30 @@ fn read_sysfs_small<T>(path: &std::path::Path, default: T, parse: impl FnOnce(&[
     }
 }
 
-/// Parses Linux `/proc/net/if_inet6` entries into per-interface IPv6 addresses.
+/// Parses Linux `/proc/net/if_inet6` entries into per-interface IPv6 addresses, optionally
+/// skipping lines for interfaces other than `only_iface` before hex decoding.
 ///
 /// Format: `<32-hex-char addr> <ifindex> <prefixlen> <scope> <flags> <ifname>`.
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_net_if_inet6(
+fn parse_proc_net_if_inet6_for(
     content: &str,
+    only_iface: Option<&str>,
 ) -> std::collections::HashMap<String, Vec<std::net::IpAddr>> {
     let mut map: std::collections::HashMap<String, Vec<std::net::IpAddr>> =
         std::collections::HashMap::new();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(hex), _, _, _, _, Some(ifname)) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
+        let Some(hex) = parts.next() else {
             continue;
         };
+        let Some(ifname) = parts.nth(4) else {
+            continue;
+        };
+        if let Some(target) = only_iface {
+            if ifname != target {
+                continue;
+            }
+        }
         if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -358,6 +434,14 @@ fn parse_proc_net_if_inet6(
         }
     }
     map
+}
+
+/// Parses all Linux `/proc/net/if_inet6` entries into per-interface IPv6 addresses.
+#[cfg(test)]
+fn parse_proc_net_if_inet6(
+    content: &str,
+) -> std::collections::HashMap<String, Vec<std::net::IpAddr>> {
+    parse_proc_net_if_inet6_for(content, None)
 }
 
 /// Queries the primary IPv4 address for Linux interface `name` via `SIOCGIFADDR` using stack
@@ -516,7 +600,7 @@ fn linux_netlink_ipv4_addrs() -> Option<Vec<(u32, std::net::Ipv4Addr)>> {
     }
 
     let mut addrs = Vec::new();
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = [0u8; 8 * 1024];
     for _ in 0..64 {
         // SAFETY: `buf` is a writable 32 KiB stack buffer; `fd` is open.
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -548,15 +632,17 @@ fn collect_linux_networks_native(
     local_ip: Option<&str>,
     only_active: bool,
 ) -> Vec<NetworkInterface> {
+    use std::os::fd::AsFd;
+
     if only_active {
         if let Some(active) = active_interface {
             if !active.is_empty() && !active.contains('/') && active != "." && active != ".." {
-                let iface_dir = sys_net.join(active);
-                if iface_dir.is_dir() {
-                    let mut iface_ips = collect_interface_ips_linux(sys_net, &[active]);
+                if let Some(dir_fd) = open_dir_fd(&sys_net.join(active)) {
+                    let mut iface_ips =
+                        collect_interface_ips_linux(&[(active, dir_fd.as_fd())], Some(active));
                     let ips = iface_ips.remove(active).unwrap_or_default();
-                    return vec![read_linux_net_iface(
-                        &iface_dir,
+                    return vec![read_linux_net_iface_at(
+                        dir_fd.as_fd(),
                         active,
                         ips,
                         active_interface,
@@ -570,21 +656,24 @@ fn collect_linux_networks_native(
     let Ok(entries) = std::fs::read_dir(sys_net) else {
         return Vec::new();
     };
-    let iface_dirs: Vec<(String, std::path::PathBuf)> = entries
+    let iface_dirs: Vec<(String, std::os::fd::OwnedFd)> = entries
         .flatten()
         .filter_map(|entry| {
-            let path = entry.path();
-            path.is_dir()
-                .then(|| (entry.file_name().to_string_lossy().into_owned(), path))
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let dir_fd = open_dir_fd(&entry.path())?;
+            Some((name, dir_fd))
         })
         .collect();
-    let names: Vec<&str> = iface_dirs.iter().map(|(n, _)| n.as_str()).collect();
-    let mut iface_ips = collect_interface_ips_linux(sys_net, &names);
+    let refs: Vec<(&str, std::os::fd::BorrowedFd<'_>)> = iface_dirs
+        .iter()
+        .map(|(n, fd)| (n.as_str(), fd.as_fd()))
+        .collect();
+    let mut iface_ips = collect_interface_ips_linux(&refs, None);
     let mut interfaces: Vec<NetworkInterface> = iface_dirs
         .iter()
-        .map(|(name, path)| {
+        .map(|(name, fd)| {
             let ips = iface_ips.remove(name).unwrap_or_default();
-            read_linux_net_iface(path, name, ips, active_interface, local_ip)
+            read_linux_net_iface_at(fd.as_fd(), name, ips, active_interface, local_ip)
         })
         .collect();
     interfaces.sort_by(|a, b| interface_sort_key(&a.name).cmp(&interface_sort_key(&b.name)));
@@ -593,28 +682,23 @@ fn collect_linux_networks_native(
 
 /// Collects per-interface IPv4/IPv6 addresses on Linux without raw linked-list pointers:
 /// IPv6 addresses come from `/proc/net/if_inet6`, and all IPv4 addresses come from
-/// `NETLINK_ROUTE` `RTM_GETADDR` mapped by `<sys_net>/<iface>/ifindex` (falling back to
-/// `SIOCGIFADDR` only if Netlink is unavailable).
+/// `NETLINK_ROUTE` `RTM_GETADDR` mapped by `<iface>/ifindex` (falling back to `SIOCGIFADDR`
+/// only if Netlink is unavailable).
 #[cfg(target_os = "linux")]
 fn collect_interface_ips_linux(
-    sys_net: &std::path::Path,
-    iface_names: &[&str],
+    ifaces: &[(&str, std::os::fd::BorrowedFd<'_>)],
+    only_iface: Option<&str>,
 ) -> std::collections::HashMap<String, Vec<std::net::IpAddr>> {
     use std::os::fd::AsRawFd;
 
-    let mut map = std::fs::read_to_string("/proc/net/if_inet6")
-        .ok()
-        .map(|content| parse_proc_net_if_inet6(&content))
+    let mut map = read_proc_file_small("/proc/net/if_inet6")
+        .map(|content| parse_proc_net_if_inet6_for(&content, only_iface))
         .unwrap_or_default();
 
     if let Some(netlink_v4) = linux_netlink_ipv4_addrs() {
-        for &name in iface_names {
-            let ifindex = u32::try_from(read_sysfs_small(
-                &sys_net.join(name).join("ifindex"),
-                0,
-                parse_sysfs_u64,
-            ))
-            .unwrap_or(0);
+        for &(name, dir_fd) in ifaces {
+            let ifindex =
+                u32::try_from(read_at_small(dir_fd, c"ifindex", 0, parse_sysfs_u64)).unwrap_or(0);
             if ifindex == 0 {
                 continue;
             }
@@ -641,7 +725,7 @@ fn collect_interface_ips_linux(
 
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
         let fd = sock.as_raw_fd();
-        for &name in iface_names {
+        for &(name, _) in ifaces {
             if let Some(v4) = linux_iface_ipv4(fd, name) {
                 let entry = map.entry(name.to_string()).or_default();
                 if !entry.contains(&v4) {
@@ -654,9 +738,33 @@ fn collect_interface_ips_linux(
     map
 }
 
+/// Builds one [`NetworkInterface`] from an open Linux `/sys/class/net/<iface>` directory fd
+/// reading only `operstate`, `statistics/rx_bytes`, and `statistics/tx_bytes` via `openat`.
+#[cfg(target_os = "linux")]
+fn read_linux_net_iface_at(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    ips: Vec<std::net::IpAddr>,
+    active_interface: Option<&str>,
+    local_ip: Option<&str>,
+) -> NetworkInterface {
+    let oper_up = read_at_small(dir_fd, c"operstate", false, |b| b.trim_ascii() == b"up");
+    let total_rx = read_at_small(dir_fd, c"statistics/rx_bytes", 0, parse_sysfs_u64);
+    let total_tx = read_at_small(dir_fd, c"statistics/tx_bytes", 0, parse_sysfs_u64);
+    build_network_interface(
+        name,
+        oper_up,
+        total_rx,
+        total_tx,
+        ips.into_iter(),
+        active_interface,
+        local_ip,
+    )
+}
+
 /// Builds one [`NetworkInterface`] from a Linux `/sys/class/net/<iface>` directory reading only
 /// `operstate`, `statistics/rx_bytes`, and `statistics/tx_bytes`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn read_linux_net_iface(
     iface_dir: &std::path::Path,
     name: &str,
@@ -1007,13 +1115,18 @@ pub fn detect_wifi() -> Option<String> {
 #[doc(hidden)]
 pub fn parse_proc_net_route(content: &str) -> Option<String> {
     for line in content.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 8 {
-            let dest = parts[1];
-            let mask = parts[7];
-            if dest == "00000000" && mask == "00000000" {
-                return Some(parts[0].to_string());
-            }
+        let mut parts = line.split_whitespace();
+        let Some(iface) = parts.next() else {
+            continue;
+        };
+        let Some(dest) = parts.next() else {
+            continue;
+        };
+        let Some(mask) = parts.nth(5) else {
+            continue;
+        };
+        if dest == "00000000" && mask == "00000000" {
+            return Some(iface.to_string());
         }
     }
     None
@@ -3345,6 +3458,11 @@ malformed_short 04 40 00 00 eth0
                 "fd5f:565d:81eb:3c2b:6c1d:8cc6:11f2:342a".parse().unwrap(),
             ])
         );
+
+        let filtered = parse_proc_net_if_inet6_for(sample, Some("eth0"));
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.contains_key("eth0"));
+        assert!(!filtered.contains_key("lo"));
     }
 
     #[test]

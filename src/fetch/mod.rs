@@ -462,6 +462,81 @@ use cpu::*;
 use system::*;
 use time::*;
 
+/// Runs a probe either inline on the current thread or on a freshly spawned OS thread.
+enum MaybeAsync<T> {
+    Ready(T),
+    Spawned(std::thread::JoinHandle<T>),
+}
+
+impl<T: Send + 'static> MaybeAsync<T> {
+    fn spawn_or_run(run_inline: bool, f: impl FnOnce() -> T + Send + 'static) -> Self {
+        if run_inline {
+            Self::Ready(f())
+        } else {
+            Self::Spawned(std::thread::spawn(f))
+        }
+    }
+
+    fn join(self) -> std::thread::Result<T> {
+        match self {
+            Self::Ready(val) => Ok(val),
+            Self::Spawned(handle) => handle.join(),
+        }
+    }
+}
+
+/// Returns `true` for fields whose Linux collection stays fast and in-process without thread
+/// spawning overhead.
+pub(super) fn is_fast_linux_inline_field(field: &str) -> bool {
+    let norm = field.to_lowercase().replace(['-', '_'], " ");
+    let compact = norm.replace(' ', "");
+    matches!(
+        compact.as_str(),
+        "os" | "kernel"
+            | "host"
+            | "arch"
+            | "cpu"
+            | "gpu"
+            | "memory"
+            | "swap"
+            | "disk"
+            | "net"
+            | "uptime"
+            | "boottime"
+            | "load"
+            | "locale"
+            | "user"
+            | "datetime"
+    )
+}
+
+/// Decides whether early workers (`cpu`, `gpu`, `net`) should execute inline instead of
+/// spawning OS threads.
+///
+/// - Full/long/unfiltered requests always run concurrently.
+/// - On Linux, `--short` and subsets of [`is_fast_linux_inline_field`] avoid `clone3`, thread
+///   stack mapping, and futex overhead.
+/// - Off Linux, only runs inline when at most one early worker would be spawned (so macOS and
+///   Windows `--short` keep `gpu` and `net` overlapped).
+pub(super) fn should_run_inline(
+    is_linux: bool,
+    opts: &CollectOptions,
+    active_early_workers: usize,
+    has_heavy_or_scoped_probe: bool,
+) -> bool {
+    let Some(fields) = opts.fields.as_deref() else {
+        return false;
+    };
+    if opts.long || opts.full || has_heavy_or_scoped_probe {
+        return false;
+    }
+    if is_linux {
+        fields.iter().all(|f| is_fast_linux_inline_field(f))
+    } else {
+        active_early_workers <= 1
+    }
+}
+
 #[doc(hidden)]
 pub use cpu::{detect_cpu_cache, detect_cpu_freq_range, format_cpu_cores};
 #[cfg(all(
@@ -693,64 +768,147 @@ impl SystemInfo {
         #[cfg(target_os = "windows")]
         let sys_want_cpu_usage = want_cpu_usage;
         let sys_needs_cpus = cpu_refresh_kind(want_cpu_freq, sys_want_cpu_usage).is_some();
+        let want_gpu = should_collect("gpu");
+        let long_mode = opts.long;
+        let need_active_iface = needs_active_interface(want_net, want_net_io);
+        let active_early_workers = usize::from(want_cpu && !sys_needs_cpus)
+            + usize::from(want_gpu)
+            + usize::from(need_active_iface);
+        let has_heavy_or_scoped_probe = weather_handle.is_some()
+            || public_ip_handle.is_some()
+            || gpu_apis_handle.is_some()
+            || sys_needs_cpus
+            || want_cpu_usage
+            || want_cpu_cache
+            || want_disk_io
+            || want_net_io
+            || want_npu_usage
+            || want_domain
+            || want_domain_search
+            || want_battery
+            || want_init
+            || want_chassis
+            || want_bootmgr
+            || want_login_manager
+            || want_brightness
+            || want_power_adapter
+            || want_power_profile
+            || want_gpu_usage
+            || want_tpm
+            || want_virtualization
+            || want_security
+            || want_top
+            || want_codec
+            || want_editor
+            || want_terminal
+            || want_terminal_font
+            || want_terminal_theme
+            || want_terminal_size
+            || want_users
+            || want_wm
+            || want_desktop
+            || want_wm_theme
+            || want_wallpaper
+            || should_collect("shell")
+            || should_collect("npu")
+            || should_collect("packages")
+            || should_collect("motherboard")
+            || should_collect("bios")
+            || should_collect("display")
+            || should_collect("audio")
+            || should_collect("wifi")
+            || should_collect("bluetooth")
+            || should_collect("theme")
+            || should_collect("icons")
+            || should_collect("cursor")
+            || should_collect("font")
+            || should_collect("camera")
+            || should_collect("gamepad")
+            || should_collect("phys disk")
+            || should_collect("phys mem")
+            || should_collect("temp")
+            || should_collect("keyboard")
+            || should_collect("mouse")
+            || should_collect("dns")
+            || should_collect("btrfs")
+            || should_collect("zpool")
+            || should_collect("media")
+            || should_collect("player");
+        let run_inline = should_run_inline(
+            cfg!(target_os = "linux"),
+            &opts,
+            active_early_workers,
+            has_heavy_or_scoped_probe,
+        );
         // The `cpu` name/topology probe when `sys` will not load the CPU list anyway:
-        // - Linux parses `/proc/cpuinfo` in a single read (also extracting `physical`), falling
-        //   back to `sysinfo` only for ARM implementer/part names or malformed files.
+        // - Linux parses `/proc/cpuinfo` in a single pre-sized read (also extracting `physical`
+        //   and SMT `core_groups`), falling back to `sysinfo` only for ARM implementer/part
+        //   names or malformed files.
         // - Windows queries `RelationProcessorCore` once for both `physical` and hybrid tiers.
         let cpu_early_handle = (want_cpu && !sys_needs_cpus).then(|| {
-            std::thread::spawn(move || -> (String, usize, Option<usize>, Option<String>) {
-                crate::timing::timed("cpu", || {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if let Some((brand_opt, logical_ci, physical)) =
-                            std::fs::read_to_string("/proc/cpuinfo")
-                                .ok()
-                                .and_then(|c| parse_linux_cpuinfo(&c))
+            MaybeAsync::spawn_or_run(
+                run_inline,
+                move || -> (String, usize, Option<usize>, Option<String>) {
+                    crate::timing::timed("cpu", || {
+                        #[cfg(target_os = "linux")]
                         {
-                            let (brand, logical) = match brand_opt {
-                                Some(brand) => (brand, logical_ci),
-                                None => System::new_with_specifics(
-                                    sysinfo::RefreshKind::nothing()
-                                        .with_cpu(own_cpu_refresh_kind()),
-                                )
-                                .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
-                                .unwrap_or_else(|_| (cpu_brand(&[]), logical_ci)),
-                            };
-                            return (brand, logical, physical, hybrid_cores(logical));
+                            if let Some(ci) = read_linux_cpuinfo()
+                                .as_deref()
+                                .and_then(parse_linux_cpuinfo_detailed)
+                            {
+                                let (brand, logical) = match ci.brand {
+                                    Some(brand) => (brand, ci.logical),
+                                    None => System::new_with_specifics(
+                                        sysinfo::RefreshKind::nothing()
+                                            .with_cpu(own_cpu_refresh_kind()),
+                                    )
+                                    .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
+                                    .unwrap_or_else(|_| (cpu_brand(&[]), ci.logical)),
+                                };
+                                return (
+                                    brand,
+                                    logical,
+                                    ci.physical,
+                                    detect_hybrid_cores_with_groups(
+                                        logical,
+                                        ci.core_groups.as_deref(),
+                                    ),
+                                );
+                            }
+                            let (brand, logical) = System::new_with_specifics(
+                                sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
+                            )
+                            .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
+                            .unwrap_or_else(|_| (cpu_brand(&[]), 0));
+                            (
+                                brand,
+                                logical,
+                                System::physical_core_count().ok(),
+                                hybrid_cores(logical),
+                            )
                         }
-                        let (brand, logical) = System::new_with_specifics(
-                            sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
-                        )
-                        .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
-                        .unwrap_or_else(|_| (cpu_brand(&[]), 0));
-                        (
-                            brand,
-                            logical,
-                            System::physical_core_count().ok(),
-                            hybrid_cores(logical),
-                        )
-                    }
-                    #[cfg(target_os = "windows")]
-                    {
-                        let (brand, logical) = System::new_with_specifics(
-                            sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
-                        )
-                        .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
-                        .unwrap_or_else(|_| (cpu_brand(&[]), 0));
-                        let (physical, hybrid) = windows_physical_and_hybrid_cores(logical);
-                        (brand, logical, physical, hybrid)
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-                    {
-                        let (brand, logical) = System::new_with_specifics(
-                            sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
-                        )
-                        .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
-                        .unwrap_or_else(|_| (cpu_brand(&[]), 0));
-                        (brand, logical, None, hybrid_cores(logical))
-                    }
-                })
-            })
+                        #[cfg(target_os = "windows")]
+                        {
+                            let (brand, logical) = System::new_with_specifics(
+                                sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
+                            )
+                            .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
+                            .unwrap_or_else(|_| (cpu_brand(&[]), 0));
+                            let (physical, hybrid) = windows_physical_and_hybrid_cores(logical);
+                            (brand, logical, physical, hybrid)
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                        {
+                            let (brand, logical) = System::new_with_specifics(
+                                sysinfo::RefreshKind::nothing().with_cpu(own_cpu_refresh_kind()),
+                            )
+                            .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
+                            .unwrap_or_else(|_| (cpu_brand(&[]), 0));
+                            (brand, logical, None, hybrid_cores(logical))
+                        }
+                    })
+                },
+            )
         });
         let cpu_physical_handle = if want_cpu
             && ((sys_needs_cpus && !cfg!(target_os = "windows"))
@@ -765,8 +923,8 @@ impl SystemInfo {
         let cpu_cache_handle = want_cpu_cache.then(|| {
             std::thread::spawn(move || crate::timing::timed("cpu-cache", detect_cpu_cache))
         });
-        let gpu_handle = if should_collect("gpu") {
-            Some(std::thread::spawn(move || {
+        let gpu_handle = if want_gpu {
+            Some(MaybeAsync::spawn_or_run(run_inline, move || {
                 crate::timing::timed("gpu", || {
                     gpu::detect_gpus()
                         .into_iter()
@@ -788,11 +946,9 @@ impl SystemInfo {
         };
         // The active interface (and `--long`/`--full` domain queries that depend on `active_interface`,
         // plus interface enumeration when `net` itself is selected) run together on one worker thread
-        // inside the concurrent scope.
-        let long_mode = opts.long;
-        let need_active_iface = needs_active_interface(want_net, want_net_io);
+        // (or inline for lightweight Linux requests).
         let network_ips_handle = if need_active_iface {
-            Some(std::thread::spawn(move || {
+            Some(MaybeAsync::spawn_or_run(run_inline, move || {
                 let (detected_local_ip, active_interface) = crate::timing::timed(
                     "net",
                     crate::network::detect_active_interface_and_local_ip,
@@ -1234,22 +1390,36 @@ impl SystemInfo {
             }
             None => false,
         };
-        if should_collect("memory")
-            || should_collect("swap")
-            || should_collect("phys mem")
-            || should_collect("phys-mem")
-        {
+        let want_memory = should_collect("memory");
+        let want_swap = should_collect("swap");
+        #[cfg(target_os = "linux")]
+        let linux_mem = if want_memory || want_swap {
+            crate::timing::timed("memory", read_linux_meminfo_summary)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let sys_needs_memory = (want_memory || want_swap) && linux_mem.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let sys_needs_memory = want_memory || want_swap;
+        if sys_needs_memory {
             refresh_kind = refresh_kind.with_memory(sysinfo::MemoryRefreshKind::everything());
         }
-        if needs_process_list(should_collect) {
+        let sys_needs_procs = needs_process_list(should_collect);
+        if sys_needs_procs {
             refresh_kind = refresh_kind.with_processes(sysinfo::ProcessRefreshKind::nothing());
         }
 
         // `mut` is only needed off-Windows (refresh_cpu_usage below); on Windows CPU usage
         // comes from GetSystemTimes, so `sys` is never mutated there.
-        #[cfg_attr(target_os = "windows", allow(unused_mut))]
-        let mut sys =
-            crate::timing::timed("sys-init", || System::new_with_specifics(refresh_kind))?;
+        let need_sys = sys_has_cpus || sys_needs_memory || sys_needs_procs;
+        let sys: Option<System> = if need_sys {
+            Some(crate::timing::timed("sys-init", || {
+                System::new_with_specifics(refresh_kind)
+            })?)
+        } else {
+            None
+        };
         // On Unix, `sys-init` just took the first CPU-usage sample (see `cpu_refresh_kind`).
         // Mark when, so the `cpu_usage` block only waits for whatever part of sysinfo's
         // minimum interval the probes in between have not already spent.
@@ -1284,25 +1454,70 @@ impl SystemInfo {
                 .unwrap_or_else(|_| "Unknown".to_string())
         });
 
+        #[cfg(target_os = "linux")]
+        let (kernel, hostname) = match crate::timing::timed("uname", read_linux_uname) {
+            Some((rel, node)) => (Some(rel), Some(node)),
+            None => (
+                crate::timing::timed("kernel", || System::kernel_version().ok()),
+                crate::timing::timed("host", || System::host_name().ok()),
+            ),
+        };
+        #[cfg(not(target_os = "linux"))]
         let kernel = crate::timing::timed("kernel", || System::kernel_version().ok());
+        #[cfg(not(target_os = "linux"))]
         let hostname = crate::timing::timed("host", || System::host_name().ok());
 
         // `cpu`'s name and logical count: from `sys` when it already loaded the CPU list
         // for `cpu-freq`/`cpu-usage` (free here), otherwise read by the concurrent `cpu`
         // probe below, off the serial path.
-        let cpu_from_sys: Option<(String, usize)> =
-            (want_cpu && sys_has_cpus).then(|| (cpu_brand(sys.cpus()), sys.cpus().len()));
-        let memory = if should_collect("memory") {
-            format_memory_usage(sys.used_memory(), sys.total_memory())
+        let cpu_from_sys: Option<(String, usize)> = (want_cpu && sys_has_cpus)
+            .then(|| sys.as_ref().map(|s| (cpu_brand(s.cpus()), s.cpus().len())))
+            .flatten();
+        let memory = if want_memory {
+            #[cfg(target_os = "linux")]
+            if let Some(m) = linux_mem {
+                format_memory_usage(m.mem_used, m.mem_total)
+            } else if let Some(ref s) = sys {
+                format_memory_usage(s.used_memory(), s.total_memory())
+            } else {
+                String::new()
+            }
+            #[cfg(not(target_os = "linux"))]
+            if let Some(ref s) = sys {
+                format_memory_usage(s.used_memory(), s.total_memory())
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
 
-        let swap = if should_collect("swap") {
-            if sys.total_swap() > 0 {
-                format_memory_usage(sys.used_swap(), sys.total_swap())
+        let swap = if want_swap {
+            #[cfg(target_os = "linux")]
+            if let Some(m) = linux_mem {
+                if m.swap_total > 0 {
+                    format_memory_usage(m.swap_used, m.swap_total)
+                } else {
+                    "No swap".to_string()
+                }
+            } else if let Some(ref s) = sys {
+                if s.total_swap() > 0 {
+                    format_memory_usage(s.used_swap(), s.total_swap())
+                } else {
+                    "No swap".to_string()
+                }
             } else {
-                "No swap".to_string()
+                String::new()
+            }
+            #[cfg(not(target_os = "linux"))]
+            if let Some(ref s) = sys {
+                if s.total_swap() > 0 {
+                    format_memory_usage(s.used_swap(), s.total_swap())
+                } else {
+                    "No swap".to_string()
+                }
+            } else {
+                String::new()
             }
         } else {
             String::new()
@@ -1318,14 +1533,18 @@ impl SystemInfo {
         };
 
         let disks: Vec<String> = if should_collect("disk") {
-            let disks_list =
-                crate::timing::timed("disk", || crate::disk::detect_logical_disks(opts.full));
+            let home = if !opts.long {
+                Some(dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")))
+            } else {
+                None
+            };
+            let disks_list = crate::timing::timed("disk", || {
+                crate::disk::detect_logical_disks_for_path(opts.full, home.as_deref())
+            });
             let format_disk = |(mount, total, avail, fs): &(String, u64, u64, String)| {
                 format_logical_disk(mount, *total, *avail, fs)
             };
-            if !opts.long {
-                let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
-                let home_path = std::path::Path::new(&home);
+            if let Some(home_path) = home.as_deref() {
                 let best = disks_list
                     .iter()
                     .filter(|(mp, ..)| home_path.starts_with(mp))
@@ -1359,7 +1578,7 @@ impl SystemInfo {
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
-                sys.processes().len()
+                sys.as_ref().map_or(0, |s| s.processes().len())
             }
         } else {
             0
@@ -1381,6 +1600,13 @@ impl SystemInfo {
         };
 
         // Compute slow system queries concurrently in parallel threads
+        let has_scoped_probe = (want_cpu && sys_has_cpus)
+            || should_collect("shell")
+            || want_terminal
+            || want_terminal_font
+            || want_terminal_theme
+            || want_wm_theme
+            || want_wallpaper;
         let (
             gpu,
             packages,
@@ -1429,204 +1655,292 @@ impl SystemInfo {
             codec,
             gpu_usage,
             npu,
-        ) = crate::timing::timed("scope", || {
-            let mut wm_h = wm_handle;
-            let mut dp_h = desktop_proc_handle;
-            let mut de_env = desktop_from_env;
-            std::thread::scope(|s| {
-                // With `cpu-freq`/`cpu-usage`, `sys` already holds the CPU list, so the
-                // name comes from it and only the hybrid/topology check runs here.
-                let cpu_cores_handle = if want_cpu && sys_has_cpus {
-                    let known = cpu_from_sys.clone();
-                    Some(
-                        s.spawn(move || -> (String, usize, Option<usize>, Option<String>) {
-                            crate::timing::timed("cpu", || {
-                                let (brand, logical) = known.unwrap_or_else(|| {
-                                    System::new_with_specifics(
-                                        sysinfo::RefreshKind::nothing()
-                                            .with_cpu(own_cpu_refresh_kind()),
-                                    )
-                                    .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
-                                    .unwrap_or_else(|_| (cpu_brand(&[]), 0))
+        ) = if has_scoped_probe {
+            crate::timing::timed("scope", || {
+                let mut wm_h = wm_handle;
+                let mut dp_h = desktop_proc_handle;
+                let mut de_env = desktop_from_env;
+                let sys_ref = sys.as_ref();
+                std::thread::scope(|s| {
+                    // With `cpu-freq`/`cpu-usage`, `sys` already holds the CPU list, so the
+                    // name comes from it and only the hybrid/topology check runs here.
+                    let cpu_cores_handle = if want_cpu && sys_has_cpus {
+                        let known = cpu_from_sys.clone();
+                        Some(
+                            s.spawn(move || -> (String, usize, Option<usize>, Option<String>) {
+                                crate::timing::timed("cpu", || {
+                                    let (brand, logical) = known.unwrap_or_else(|| {
+                                        System::new_with_specifics(
+                                            sysinfo::RefreshKind::nothing()
+                                                .with_cpu(own_cpu_refresh_kind()),
+                                        )
+                                        .map(|own| (cpu_brand(own.cpus()), own.cpus().len()))
+                                        .unwrap_or_else(|_| (cpu_brand(&[]), 0))
+                                    });
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        let (physical, hybrid) =
+                                            windows_physical_and_hybrid_cores(logical);
+                                        (brand, logical, physical, hybrid)
+                                    }
+                                    #[cfg(not(target_os = "windows"))]
+                                    {
+                                        (brand, logical, None, hybrid_cores(logical))
+                                    }
+                                })
+                            }),
+                        )
+                    } else {
+                        None
+                    };
+                    // `shell` reports the running shell's version by spawning the shell to ask it,
+                    // which on Windows means starting PowerShell — measured at ~570 ms on Windows 11.
+                    // Until v0.17.6 that ran serially after this scope and was the largest single
+                    // cost in `--long` and `--full`; here it overlaps the other probes instead. It
+                    // only reads `sys`.
+                    let shell_handle = if should_collect("shell") {
+                        Some(s.spawn(|| {
+                            crate::timing::timed("shell", || crate::shell::detect_shell(sys_ref))
+                        }))
+                    } else {
+                        None
+                    };
+                    let terminal_handle =
+                        if want_terminal || want_terminal_font || want_terminal_theme {
+                            Some(s.spawn(|| {
+                                let detected = crate::timing::timed("terminal", || {
+                                    crate::terminal::detect_terminal(sys_ref)
                                 });
-                                #[cfg(target_os = "windows")]
-                                {
-                                    let (physical, hybrid) =
-                                        windows_physical_and_hybrid_cores(logical);
-                                    (brand, logical, physical, hybrid)
-                                }
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    (brand, logical, None, hybrid_cores(logical))
-                                }
-                            })
-                        }),
-                    )
-                } else {
-                    None
-                };
-                // `shell` reports the running shell's version by spawning the shell to ask it,
-                // which on Windows means starting PowerShell — measured at ~570 ms on Windows 11.
-                // Until v0.17.6 that ran serially after this scope and was the largest single
-                // cost in `--long` and `--full`; here it overlaps the other probes instead. It
-                // only reads `sys`.
-                let shell_handle = if should_collect("shell") {
-                    Some(s.spawn(|| {
-                        crate::timing::timed("shell", || crate::shell::detect_shell(&sys))
-                    }))
-                } else {
-                    None
-                };
-                let terminal_handle = if want_terminal || want_terminal_font || want_terminal_theme
-                {
-                    Some(s.spawn(|| {
-                        let detected = crate::timing::timed("terminal", || {
-                            crate::terminal::detect_terminal(&sys)
-                        });
-                        let term_font = if want_terminal_font {
-                            crate::timing::timed("terminal-font", || {
-                                crate::terminal::detect_terminal_font(detected.as_deref())
-                            })
+                                let term_font = if want_terminal_font {
+                                    crate::timing::timed("terminal-font", || {
+                                        crate::terminal::detect_terminal_font(detected.as_deref())
+                                    })
+                                } else {
+                                    None
+                                };
+                                let term_theme = if want_terminal_theme {
+                                    crate::timing::timed("terminal-theme", || {
+                                        crate::terminal::detect_terminal_theme(detected.as_deref())
+                                    })
+                                } else {
+                                    None
+                                };
+                                let term = if want_terminal { detected } else { None };
+                                (term, term_font, term_theme)
+                            }))
                         } else {
                             None
                         };
-                        let term_theme = if want_terminal_theme {
-                            crate::timing::timed("terminal-theme", || {
-                                crate::terminal::detect_terminal_theme(detected.as_deref())
+                    let cosmetic_handle = if want_wm_theme || want_wallpaper {
+                        let wm_h = wm_h.take();
+                        let dp_h = dp_h.take();
+                        let de_env = de_env.take();
+                        Some(s.spawn(move || {
+                            let det_wm = wm_h.and_then(|h| h.join().ok().flatten());
+                            let det_desktop =
+                                de_env.or_else(|| dp_h.and_then(|h| h.join().ok().flatten()));
+                            let wm_theme = if want_wm_theme {
+                                crate::timing::timed("wm-theme", || {
+                                    crate::theme::detect_wm_theme(
+                                        det_wm.as_deref(),
+                                        det_desktop.as_deref(),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            let wallpaper = if want_wallpaper {
+                                crate::timing::timed("wallpaper", || {
+                                    crate::theme::detect_wallpaper(
+                                        det_desktop.as_deref(),
+                                        det_wm.as_deref(),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
+                            (det_wm, det_desktop, wm_theme, wallpaper)
+                        }))
+                    } else {
+                        None
+                    };
+                    (
+                        gpu_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        packages_handle.and_then(|h| h.join().ok().flatten()),
+                        public_ip_handle.and_then(|h| h.join().ok().flatten()),
+                        network_ips_handle
+                            .map(|h| {
+                                h.join()
+                                    .unwrap_or(((None, None), Vec::new(), None, Vec::new()))
                             })
-                        } else {
-                            None
-                        };
-                        let term = if want_terminal { detected } else { None };
-                        (term, term_font, term_theme)
-                    }))
-                } else {
-                    None
-                };
-                let cosmetic_handle = if want_wm_theme || want_wallpaper {
-                    let wm_h = wm_h.take();
-                    let dp_h = dp_h.take();
-                    let de_env = de_env.take();
-                    Some(s.spawn(move || {
-                        let det_wm = wm_h.and_then(|h| h.join().ok().flatten());
-                        let det_desktop =
-                            de_env.or_else(|| dp_h.and_then(|h| h.join().ok().flatten()));
-                        let wm_theme = if want_wm_theme {
-                            crate::timing::timed("wm-theme", || {
-                                crate::theme::detect_wm_theme(
-                                    det_wm.as_deref(),
-                                    det_desktop.as_deref(),
-                                )
+                            .unwrap_or(((None, None), Vec::new(), None, Vec::new())),
+                        domain_early_handle
+                            .map(|h| h.join().unwrap_or((None, Vec::new())))
+                            .unwrap_or((None, Vec::new())),
+                        motherboard_handle.and_then(|h| h.join().ok().flatten()),
+                        bios_handle.and_then(|h| h.join().ok().flatten()),
+                        displays_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        audio_handle.and_then(|h| h.join().ok().flatten()),
+                        wifi_handle.and_then(|h| h.join().ok().flatten()),
+                        bluetooth_handle.and_then(|h| h.join().ok().flatten()),
+                        ui_theme_and_fonts_handle
+                            .map(|h| h.join().unwrap_or((None, None, None, None)))
+                            .unwrap_or((None, None, None, None)),
+                        camera_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        gamepad_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        physical_disks_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        physical_memory_handle.and_then(|h| h.join().ok().flatten()),
+                        weather_handle.and_then(|h| h.join().ok().flatten()),
+                        btrfs_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        zpool_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        media_handle
+                            .map(|h| h.join().unwrap_or((None, None)))
+                            .unwrap_or((None, None)),
+                        gpu_apis_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        shell_handle.and_then(|h| h.join().ok().flatten()),
+                        cpu_early_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .or_else(|| cpu_cores_handle.map(|h| h.join().unwrap_or_default()))
+                            .unwrap_or_default(),
+                        cpu_physical_handle.and_then(|h| h.join().ok().flatten()),
+                        cpu_cache_handle.and_then(|h| h.join().ok().flatten()),
+                        battery_handle.and_then(|h| h.join().ok().flatten()),
+                        cpu_freq_range_handle.and_then(|h| h.join().ok().flatten()),
+                        misc_long_handle
+                            .map(|h| {
+                                h.join().unwrap_or((
+                                    None, None, None, None, None, None, None, None, None, None,
+                                    None, 0,
+                                ))
                             })
-                        } else {
-                            None
-                        };
-                        let wallpaper = if want_wallpaper {
-                            crate::timing::timed("wallpaper", || {
-                                crate::theme::detect_wallpaper(
-                                    det_desktop.as_deref(),
-                                    det_wm.as_deref(),
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        (det_wm, det_desktop, wm_theme, wallpaper)
-                    }))
-                } else {
-                    None
-                };
-                (
-                    gpu_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    packages_handle.and_then(|h| h.join().ok().flatten()),
-                    public_ip_handle.and_then(|h| h.join().ok().flatten()),
-                    network_ips_handle
-                        .map(|h| {
-                            h.join()
-                                .unwrap_or(((None, None), Vec::new(), None, Vec::new()))
-                        })
-                        .unwrap_or(((None, None), Vec::new(), None, Vec::new())),
-                    domain_early_handle
-                        .map(|h| h.join().unwrap_or((None, Vec::new())))
-                        .unwrap_or((None, Vec::new())),
-                    motherboard_handle.and_then(|h| h.join().ok().flatten()),
-                    bios_handle.and_then(|h| h.join().ok().flatten()),
-                    displays_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    audio_handle.and_then(|h| h.join().ok().flatten()),
-                    wifi_handle.and_then(|h| h.join().ok().flatten()),
-                    bluetooth_handle.and_then(|h| h.join().ok().flatten()),
-                    ui_theme_and_fonts_handle
-                        .map(|h| h.join().unwrap_or((None, None, None, None)))
-                        .unwrap_or((None, None, None, None)),
-                    camera_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    gamepad_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    physical_disks_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    physical_memory_handle.and_then(|h| h.join().ok().flatten()),
-                    weather_handle.and_then(|h| h.join().ok().flatten()),
-                    btrfs_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    zpool_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    media_handle
-                        .map(|h| h.join().unwrap_or((None, None)))
-                        .unwrap_or((None, None)),
-                    gpu_apis_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    shell_handle.and_then(|h| h.join().ok().flatten()),
-                    cpu_early_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .or_else(|| cpu_cores_handle.map(|h| h.join().unwrap_or_default()))
-                        .unwrap_or_default(),
-                    cpu_physical_handle.and_then(|h| h.join().ok().flatten()),
-                    cpu_cache_handle.and_then(|h| h.join().ok().flatten()),
-                    battery_handle.and_then(|h| h.join().ok().flatten()),
-                    cpu_freq_range_handle.and_then(|h| h.join().ok().flatten()),
-                    misc_long_handle
-                        .map(|h| {
-                            h.join().unwrap_or((
+                            .unwrap_or((
                                 None, None, None, None, None, None, None, None, None, None, None, 0,
-                            ))
-                        })
-                        .unwrap_or((
-                            None, None, None, None, None, None, None, None, None, None, None, 0,
-                        )),
-                    terminal_handle
-                        .map(|h| h.join().unwrap_or((None, None, None)))
-                        .unwrap_or((None, None, None)),
-                    cosmetic_handle
-                        .map(|h| h.join().unwrap_or((None, None, None, None)))
-                        .unwrap_or_else(|| {
-                            (
-                                wm_h.and_then(|h| h.join().ok().flatten()),
-                                de_env.or_else(|| dp_h.and_then(|h| h.join().ok().flatten())),
-                                None,
-                                None,
-                            )
-                        }),
-                    security_handle.and_then(|h| h.join().ok().flatten()),
-                    codec_handle.and_then(|h| h.join().ok().flatten()),
-                    gpu_usage_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                    npu_handle
-                        .map(|h| h.join().unwrap_or_default())
-                        .unwrap_or_default(),
-                )
+                            )),
+                        terminal_handle
+                            .map(|h| h.join().unwrap_or((None, None, None)))
+                            .unwrap_or((None, None, None)),
+                        cosmetic_handle
+                            .map(|h| h.join().unwrap_or((None, None, None, None)))
+                            .unwrap_or_else(|| {
+                                (
+                                    wm_h.and_then(|h| h.join().ok().flatten()),
+                                    de_env.or_else(|| dp_h.and_then(|h| h.join().ok().flatten())),
+                                    None,
+                                    None,
+                                )
+                            }),
+                        security_handle.and_then(|h| h.join().ok().flatten()),
+                        codec_handle.and_then(|h| h.join().ok().flatten()),
+                        gpu_usage_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                        npu_handle
+                            .map(|h| h.join().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                })
             })
-        });
+        } else {
+            (
+                gpu_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                packages_handle.and_then(|h| h.join().ok().flatten()),
+                public_ip_handle.and_then(|h| h.join().ok().flatten()),
+                network_ips_handle
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or(((None, None), Vec::new(), None, Vec::new()))
+                    })
+                    .unwrap_or(((None, None), Vec::new(), None, Vec::new())),
+                domain_early_handle
+                    .map(|h| h.join().unwrap_or((None, Vec::new())))
+                    .unwrap_or((None, Vec::new())),
+                motherboard_handle.and_then(|h| h.join().ok().flatten()),
+                bios_handle.and_then(|h| h.join().ok().flatten()),
+                displays_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                audio_handle.and_then(|h| h.join().ok().flatten()),
+                wifi_handle.and_then(|h| h.join().ok().flatten()),
+                bluetooth_handle.and_then(|h| h.join().ok().flatten()),
+                ui_theme_and_fonts_handle
+                    .map(|h| h.join().unwrap_or((None, None, None, None)))
+                    .unwrap_or((None, None, None, None)),
+                camera_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                gamepad_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                physical_disks_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                physical_memory_handle.and_then(|h| h.join().ok().flatten()),
+                weather_handle.and_then(|h| h.join().ok().flatten()),
+                btrfs_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                zpool_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                media_handle
+                    .map(|h| h.join().unwrap_or((None, None)))
+                    .unwrap_or((None, None)),
+                gpu_apis_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                None,
+                cpu_early_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                cpu_physical_handle.and_then(|h| h.join().ok().flatten()),
+                cpu_cache_handle.and_then(|h| h.join().ok().flatten()),
+                battery_handle.and_then(|h| h.join().ok().flatten()),
+                cpu_freq_range_handle.and_then(|h| h.join().ok().flatten()),
+                misc_long_handle
+                    .map(|h| {
+                        h.join().unwrap_or((
+                            None, None, None, None, None, None, None, None, None, None, None, 0,
+                        ))
+                    })
+                    .unwrap_or((
+                        None, None, None, None, None, None, None, None, None, None, None, 0,
+                    )),
+                (None, None, None),
+                (
+                    wm_handle.and_then(|h| h.join().ok().flatten()),
+                    desktop_from_env
+                        .or_else(|| desktop_proc_handle.and_then(|h| h.join().ok().flatten())),
+                    None,
+                    None,
+                ),
+                security_handle.and_then(|h| h.join().ok().flatten()),
+                codec_handle.and_then(|h| h.join().ok().flatten()),
+                gpu_usage_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+                npu_handle
+                    .map(|h| h.join().unwrap_or_default())
+                    .unwrap_or_default(),
+            )
+        };
 
         let final_cpu_physical = early_cpu_physical.or(cpu_physical);
         let cpu_core_info = if want_cpu {
@@ -1652,7 +1966,7 @@ impl SystemInfo {
 
         // CPU frequency (current from sysinfo + min/max range computed concurrently above)
         let cpu_freq = if want_cpu_freq {
-            sys.cpus().first().map(|c| {
+            sys.as_ref().and_then(|s| s.cpus().first()).map(|c| {
                 let current = format!("{:.2} GHz", c.frequency() as f64 / 1000.0);
                 if let Some((min_khz, max_khz)) = cpu_freq_range {
                     let min_ghz = min_khz as f64 / 1_000_000.0;
@@ -1683,13 +1997,15 @@ impl SystemInfo {
                         st.cpu_sys = Some((cpu_sys, t1, own1));
                     }
                     formatted
-                } else {
+                } else if let Some(mut cpu_sys) = sys {
                     let (formatted, t1, own1) =
-                        finish_unix_cpu_usage(&mut sys, cpu_usage_t0, cpu_usage_own0);
+                        finish_unix_cpu_usage(&mut cpu_sys, cpu_usage_t0, cpu_usage_own0);
                     if let Some(st) = state.as_deref_mut() {
-                        st.cpu_sys = Some((sys, t1, own1));
+                        st.cpu_sys = Some((cpu_sys, t1, own1));
                     }
                     formatted
+                } else {
+                    None
                 }
             }
             #[cfg(target_os = "windows")]

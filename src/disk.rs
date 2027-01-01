@@ -12,15 +12,26 @@
 /// On Linux, reads /proc/mounts and calls statvfs ourselves so we can filter
 /// before the blocking call. On macOS, lists mounts with `getfsstat` and sizes them with
 /// `statfs` (see `macos_volume_entry`). Elsewhere, delegates to `sysinfo::Disks`.
+#[cfg(feature = "live")]
 pub fn detect_logical_disks(include_fuse: bool) -> Vec<(String, u64, u64, String)> {
+    detect_logical_disks_for_path(include_fuse, None)
+}
+
+/// Returns logical disk entries, optionally short-circuiting on Linux to the single best
+/// matching mount for `target_path` so only one `statvfs` syscall is issued in short/standard
+/// modes.
+pub(crate) fn detect_logical_disks_for_path(
+    include_fuse: bool,
+    target_path: Option<&std::path::Path>,
+) -> Vec<(String, u64, u64, String)> {
     #[cfg(target_os = "linux")]
     {
-        detect_logical_linux(include_fuse)
+        detect_logical_linux(include_fuse, target_path)
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = include_fuse;
+        let _ = (include_fuse, target_path);
         let vols: Vec<(String, u64, u64, String)> = crate::macos_ffi::get_mounts()
             .iter()
             .filter_map(macos_volume_entry)
@@ -30,7 +41,7 @@ pub fn detect_logical_disks(include_fuse: bool) -> Vec<(String, u64, u64, String
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = include_fuse;
+        let _ = (include_fuse, target_path);
         detect_logical_sysinfo()
     }
 }
@@ -87,6 +98,7 @@ pub fn macos_volume_entry(m: &crate::macos_ffi::MacMount) -> Option<(String, u64
 fn is_skip_fs(fs_type: &str, include_fuse: bool) -> bool {
     const SKIP: &[&str] = &[
         "sysfs",
+        "selinuxfs",
         "proc",
         "devtmpfs",
         "tmpfs",
@@ -120,53 +132,103 @@ fn is_skip_fs(fs_type: &str, include_fuse: bool) -> bool {
     SKIP.contains(&fs_type) || (fs_type.starts_with("fuse.") && !include_fuse)
 }
 
-#[cfg(target_os = "linux")]
-fn detect_logical_linux(include_fuse: bool) -> Vec<(String, u64, u64, String)> {
+/// Filters `/proc/mounts` lines to real mount candidates `(mount_point, fs_type)` while
+/// preserving first-mount-per-device deduplication and avoiding per-line allocations.
+#[cfg(any(target_os = "linux", test))]
+fn filter_linux_mount_candidates(mounts: &str, include_fuse: bool) -> Vec<(&str, &str)> {
     use std::collections::HashSet;
-    use std::ffi::CString;
 
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let mut results = Vec::new();
-    let mut seen_devs: HashSet<String> = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut seen_devs: HashSet<&str> = HashSet::new();
 
     for line in mounts.lines() {
-        let parts: Vec<&str> = line.splitn(4, ' ').collect();
-        if parts.len() < 3 {
+        let mut parts = line.splitn(4, ' ');
+        let (Some(device), Some(mount_point), Some(fs_type)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             continue;
-        }
-        let device = parts[0];
-        let mount_point = parts[1];
-        let fs_type = parts[2];
-
+        };
         if is_skip_fs(fs_type, include_fuse) {
             continue;
         }
-
         // Deduplicate bind mounts / multiple mounts of the same device.
-        if device.starts_with('/') && !seen_devs.insert(device.to_string()) {
+        if device.starts_with('/') && !seen_devs.insert(device) {
             continue;
         }
-
-        let Ok(mp_c) = CString::new(mount_point) else {
-            continue;
-        };
-
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(mp_c.as_ptr(), &mut stat) } != 0 {
-            continue;
-        }
-
-        let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
-        let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-
-        if total == 0 {
-            continue;
-        }
-
-        results.push((mount_point.to_string(), total, avail, fs_type.to_string()));
+        candidates.push((mount_point, fs_type));
     }
 
-    results
+    candidates
+}
+
+/// Returns matching `(mount_point, fs_type)` candidates for `target`, ordered from deepest
+/// (most specific) mount path to root.
+#[cfg(any(target_os = "linux", test))]
+fn select_mount_candidates_for_path<'a>(
+    candidates: &[(&'a str, &'a str)],
+    target: &std::path::Path,
+) -> Vec<(&'a str, &'a str)> {
+    let mut matching: Vec<(&'a str, &'a str)> = candidates
+        .iter()
+        .copied()
+        .filter(|(mp, _)| target.starts_with(mp))
+        .collect();
+    matching
+        .sort_by_key(|(mp, _)| std::cmp::Reverse(std::path::Path::new(mp).components().count()));
+    matching
+}
+
+#[cfg(target_os = "linux")]
+fn statvfs_linux_mount(mount_point: &str, fs_type: &str) -> Option<(String, u64, u64, String)> {
+    use std::ffi::CString;
+
+    let mp_c = CString::new(mount_point).ok()?;
+    // SAFETY: `libc::statvfs` is a plain C struct valid when zeroed.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `mp_c` is a valid NUL-terminated path and `&mut stat` is writable.
+    if unsafe { libc::statvfs(mp_c.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+
+    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
+    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+    if total == 0 {
+        return None;
+    }
+
+    Some((mount_point.to_string(), total, avail, fs_type.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_mounts() -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/proc/mounts").ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    file.read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_logical_linux(
+    include_fuse: bool,
+    target_path: Option<&std::path::Path>,
+) -> Vec<(String, u64, u64, String)> {
+    let mounts = read_proc_mounts().unwrap_or_default();
+    let candidates = filter_linux_mount_candidates(&mounts, include_fuse);
+
+    if let Some(target) = target_path {
+        let matching = select_mount_candidates_for_path(&candidates, target);
+        for &(mp, fs_type) in &matching {
+            if let Some(disk) = statvfs_linux_mount(mp, fs_type) {
+                return vec![disk];
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter_map(|(mp, fs_type)| statvfs_linux_mount(mp, fs_type))
+        .collect()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -771,10 +833,47 @@ mod tests {
     #[test]
     fn test_is_skip_fs_pseudo() {
         assert!(is_skip_fs("sysfs", false));
+        assert!(is_skip_fs("selinuxfs", false));
         assert!(is_skip_fs("proc", false));
         assert!(is_skip_fs("tmpfs", false));
         assert!(is_skip_fs("fusectl", false)); // fusectl is always skipped
         assert!(is_skip_fs("fusectl", true)); // even with include_fuse
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_filter_and_select_mount_candidates_for_path() {
+        let btrfs_mounts = "\
+/dev/mapper/luks-root / btrfs rw,relatime 0 0
+selinuxfs /sys/fs/selinux selinuxfs rw,nosuid 0 0
+/dev/mapper/luks-root /home btrfs rw,relatime 0 0
+/dev/nvme0n1p2 /boot ext4 rw,relatime 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime 0 0
+portal /run/user/1000/doc fuse.portal rw 0 0
+";
+        let cands = super::filter_linux_mount_candidates(btrfs_mounts, false);
+        assert_eq!(
+            cands,
+            vec![("/", "btrfs"), ("/boot", "ext4"), ("/boot/efi", "vfat")]
+        );
+        let selected =
+            super::select_mount_candidates_for_path(&cands, std::path::Path::new("/home/user"));
+        assert_eq!(selected, vec![("/", "btrfs")]);
+
+        let with_fuse = super::filter_linux_mount_candidates(btrfs_mounts, true);
+        assert!(with_fuse.contains(&("/run/user/1000/doc", "fuse.portal")));
+
+        let split_home = "\
+/dev/nvme0n1p2 / ext4 rw 0 0
+/dev/nvme0n1p3 /home ext4 rw 0 0
+/dev/nvme0n1p1 /boot ext4 rw 0 0
+";
+        let split_cands = super::filter_linux_mount_candidates(split_home, false);
+        let split_sel = super::select_mount_candidates_for_path(
+            &split_cands,
+            std::path::Path::new("/home/user"),
+        );
+        assert_eq!(split_sel, vec![("/home", "ext4"), ("/", "ext4")]);
     }
 
     #[cfg(target_os = "linux")]

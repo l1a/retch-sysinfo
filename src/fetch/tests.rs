@@ -1520,3 +1520,229 @@ fn finish_npu_usage_sample_restores_baseline_on_failed_resample() {
     let _ = finish_npu_usage_sample(before2, Some(after2), Some(&mut state));
     assert!(state.has_npu_usage_baseline());
 }
+
+#[test]
+fn hybrid_cores_from_intel_pmu_validates_disjoint_full_coverage() {
+    let base = std::env::temp_dir().join(format!("retch-intel-pmu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // Asymmetric P/E: 8 P-threads (0-7) + 12 E-threads (8-19) = 20T
+    let valid = base.join("valid");
+    std::fs::create_dir_all(valid.join("cpu_core")).unwrap();
+    std::fs::create_dir_all(valid.join("cpu_atom")).unwrap();
+    std::fs::write(valid.join("cpu_core/cpus"), "0-7\n").unwrap();
+    std::fs::write(valid.join("cpu_atom/cpus"), "8-19\n").unwrap();
+    assert_eq!(
+        hybrid_cores_from_intel_pmu(&valid, 20).as_deref(),
+        Some("8P + 12E / 20T")
+    );
+    // Count mismatch (e.g. 3-tier Meteor Lake with extra LP E-cores) falls back to None.
+    assert_eq!(hybrid_cores_from_intel_pmu(&valid, 22), None);
+
+    // Overlapping CPU IDs rejected.
+    let overlap = base.join("overlap");
+    std::fs::create_dir_all(overlap.join("cpu_core")).unwrap();
+    std::fs::create_dir_all(overlap.join("cpu_atom")).unwrap();
+    std::fs::write(overlap.join("cpu_core/cpus"), "0-7\n").unwrap();
+    std::fs::write(overlap.join("cpu_atom/cpus"), "6-13\n").unwrap();
+    assert_eq!(hybrid_cores_from_intel_pmu(&overlap, 16), None);
+
+    // Missing cpu_atom returns None.
+    let missing = base.join("missing");
+    std::fs::create_dir_all(missing.join("cpu_core")).unwrap();
+    std::fs::write(missing.join("cpu_core/cpus"), "0-7\n").unwrap();
+    assert_eq!(hybrid_cores_from_intel_pmu(&missing, 8), None);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hybrid_cores_in_with_groups_samples_smt_representatives() {
+    // 4 SMT P-cores (8T at 5.2 GHz) + 8 SMT E-cores (16T at 3.8 GHz) = 24T.
+    // Deliberately asymmetric so P/E swaps are caught.
+    let mut policies: Vec<(u64, Option<&str>)> = vec![(5_200_000, None); 8];
+    policies.extend(vec![(3_800_000, None); 16]);
+    let root = fake_cpufreq("smt-amd-hybrid", &policies);
+    let groups: Vec<(usize, usize)> = (0..12).map(|c| (c * 2, 2)).collect();
+    assert_eq!(
+        hybrid_cores_in_with_groups(&root, 24, Some(&groups)).as_deref(),
+        Some("8P + 16E / 24T")
+    );
+    // Cluster policies ignore core_groups and still read affected_cpus.
+    let cluster = fake_cpufreq(
+        "smt-cluster-fallback",
+        &[
+            (4_800_000, Some("0 1 2 3\n")),
+            (3_400_000, Some("4 5 6 7 8 9 10 11\n")),
+        ],
+    );
+    let bad_groups = [(0, 2), (2, 2), (4, 8)];
+    assert_eq!(
+        hybrid_cores_in_with_groups(&cluster, 12, Some(&bad_groups)).as_deref(),
+        Some("4P + 8E / 12T")
+    );
+    // Missing policy directory in contiguous range returns None.
+    let _ = std::fs::remove_dir_all(root.join("policy2"));
+    assert_eq!(hybrid_cores_in_with_groups(&root, 24, Some(&groups)), None);
+
+    // Non-contiguous policy naming falls back cleanly to per-policy scan.
+    let non_contig = fake_cpufreq("smt-noncontig", &[(5_000_000, None); 4]);
+    std::fs::rename(non_contig.join("policy0"), non_contig.join("policy100")).unwrap();
+    let _ = std::fs::write(non_contig.join("policy100/cpuinfo_max_freq"), "3000000\n");
+    std::fs::write(non_contig.join("policy1/cpuinfo_max_freq"), "3000000\n").unwrap();
+    assert_eq!(
+        hybrid_cores_in_with_groups(&non_contig, 4, Some(&[(0, 2), (2, 2)])).as_deref(),
+        Some("2P + 2E / 4T")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&cluster);
+    let _ = std::fs::remove_dir_all(&non_contig);
+}
+
+#[test]
+fn parse_linux_cpuinfo_detailed_builds_core_groups_when_complete() {
+    let x86_smt = "\
+processor\t: 0
+model name\t: Example x86 CPU
+physical id\t: 0
+core id\t\t: 0
+
+processor\t: 1
+model name\t: Example x86 CPU
+physical id\t: 0
+core id\t\t: 1
+
+processor\t: 2
+model name\t: Example x86 CPU
+physical id\t: 0
+core id\t\t: 0
+";
+    let ci = parse_linux_cpuinfo_detailed(x86_smt).expect("x86 cpuinfo");
+    assert_eq!(ci.brand.as_deref(), Some("Example x86 CPU"));
+    assert_eq!(ci.logical, 3);
+    assert_eq!(ci.physical, Some(2));
+    assert_eq!(ci.core_groups, Some(vec![(0, 2), (1, 1)]));
+
+    let arm64 = "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd0c
+
+processor\t: 1
+CPU implementer\t: 0x41
+CPU part\t: 0xd0c
+";
+    let ci_arm = parse_linux_cpuinfo_detailed(arm64).expect("arm64 cpuinfo");
+    assert_eq!(ci_arm.brand, None);
+    assert_eq!(ci_arm.logical, 2);
+    assert_eq!(ci_arm.physical, Some(2));
+    assert_eq!(ci_arm.core_groups, None);
+}
+
+#[test]
+fn parse_linux_meminfo_summary_matches_sysinfo_math() {
+    let modern = "\
+MemTotal:       32768000 kB
+MemFree:         8000000 kB
+MemAvailable:   20000000 kB
+Buffers:          500000 kB
+Cached:          9000000 kB
+Shmem:            400000 kB
+SReclaimable:    1200000 kB
+SwapTotal:       8388608 kB
+SwapFree:        6291456 kB
+";
+    let s = parse_linux_meminfo_summary(modern).expect("modern meminfo");
+    assert_eq!(s.mem_total, 32_768_000 * 1024);
+    assert_eq!(s.mem_used, 12_768_000 * 1024);
+    assert_eq!(s.swap_total, 8_388_608 * 1024);
+    assert_eq!(s.swap_used, 2_097_152 * 1024);
+
+    // Pre-3.14 kernel without MemAvailable subtracts Shmem (matching sysinfo).
+    let legacy = "\
+MemTotal:       1000 kB
+MemFree:         200 kB
+Buffers:         100 kB
+Cached:          250 kB
+Shmem:            50 kB
+SReclaimable:     80 kB
+SwapTotal:         0 kB
+SwapFree:          0 kB
+";
+    let l = parse_linux_meminfo_summary(legacy).expect("legacy meminfo");
+    assert_eq!(l.mem_total, 1000 * 1024);
+    assert_eq!(l.mem_used, (1000 - (200 + 100 + 250 + 80 - 50)) * 1024);
+    assert_eq!(l.swap_total, 0);
+    assert_eq!(l.swap_used, 0);
+
+    // Available > Total clamps used to 0; missing MemTotal returns None.
+    let overflow = "MemTotal: 100 kB\nMemAvailable: 200 kB\n";
+    let o = parse_linux_meminfo_summary(overflow).expect("clamped");
+    assert_eq!(o.mem_used, 0);
+    assert_eq!(parse_linux_meminfo_summary("MemFree: 100 kB\n"), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_linux_meminfo_and_uname_match_sysinfo() {
+    let mem = read_linux_meminfo_summary().expect("read_linux_meminfo_summary");
+    let sys = System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_memory(sysinfo::MemoryRefreshKind::everything()),
+    )
+    .expect("System::new");
+    assert_eq!(mem.mem_total, sys.total_memory());
+    assert_eq!(mem.swap_total, sys.total_swap());
+
+    let (kernel, host) = read_linux_uname().expect("read_linux_uname");
+    assert_eq!(Some(kernel), System::kernel_version().ok());
+    assert_eq!(Some(host), System::host_name().ok());
+}
+
+#[test]
+fn should_run_inline_handles_linux_short_standard_and_non_linux() {
+    let short_opts = CollectOptions {
+        fields: Some(
+            [
+                "os", "kernel", "host", "cpu", "gpu", "memory", "disk", "net",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        ),
+        ..Default::default()
+    };
+    assert!(should_run_inline(true, &short_opts, 3, false));
+    assert!(!should_run_inline(false, &short_opts, 3, false));
+
+    let tiny_opts = CollectOptions {
+        fields: Some(vec!["os".into(), "cpu".into()]),
+        ..Default::default()
+    };
+    assert!(should_run_inline(false, &tiny_opts, 1, false));
+    assert!(should_run_inline(true, &tiny_opts, 1, false));
+
+    // Standard/long/full/unfiltered/heavy always stay parallel.
+    assert!(!should_run_inline(true, &short_opts, 3, true));
+    let long_opts = CollectOptions {
+        long: true,
+        ..short_opts.clone()
+    };
+    assert!(!should_run_inline(true, &long_opts, 3, false));
+    let full_opts = CollectOptions {
+        full: true,
+        ..short_opts.clone()
+    };
+    assert!(!should_run_inline(true, &full_opts, 3, false));
+    assert!(!should_run_inline(
+        true,
+        &CollectOptions::default(),
+        0,
+        false
+    ));
+    let with_wifi = CollectOptions {
+        fields: Some(vec!["os".into(), "wifi".into()]),
+        ..Default::default()
+    };
+    assert!(!should_run_inline(true, &with_wifi, 0, false));
+}
