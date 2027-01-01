@@ -1075,9 +1075,12 @@ fn read_cpu_list_file(path: &std::path::Path) -> Option<String> {
 /// Fast-path Intel hybrid P/E detection from `/sys/devices/cpu_core/cpus` and
 /// `/sys/devices/cpu_atom/cpus` (2 reads instead of scanning every `cpufreq/policy*`).
 ///
+/// Uses the kernel's authoritative Intel hybrid PMU split directly rather than inferring two
+/// `cpufreq` frequency tiers, improving P/E detection on Turbo Boost Max 3.0 favored-core CPUs,
+/// Meteor Lake (where LP E-cores are listed under `cpu_atom`), and hybrid hosts without `cpufreq`.
 /// Returns `None` on non-hybrid Intel, AMD, ARM, missing/malformed lists, overlapping IDs,
-/// or 3-tier topologies whose P + E counts do not sum to `logical`, so callers fall back to
-/// `cpufreq` scanning.
+/// or topologies whose `cpu_core` + `cpu_atom` counts do not sum to `logical`, so callers fall
+/// back to `cpufreq` scanning.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn hybrid_cores_from_intel_pmu(
     devices_root: &std::path::Path,
